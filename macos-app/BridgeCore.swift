@@ -1,0 +1,545 @@
+import Foundation
+import Darwin
+
+func parsedPortOverride(_ value: String) -> Int? {
+    guard !value.isEmpty, value.utf8.count <= 5,
+          value.utf8.allSatisfy({ (48...57).contains($0) }),
+          let port = Int(value), (1024...65535).contains(port) else { return nil }
+    return port
+}
+
+func portArguments(_ value: String) -> [String]? {
+    if value.isEmpty { return [] }
+    return parsedPortOverride(value).map { ["--port", String($0)] }
+}
+
+// Non-secret bounded discovery of the configured loopback endpoint.
+// Never infer ownership or send credentials to an unknown listener.
+func configuredPort(_ path: String, missingDefault: Int? = nil) -> Int? {
+    let url = URL(fileURLWithPath: path)
+    guard FileManager.default.fileExists(atPath: path) else { return missingDefault }
+    guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+          let file = try? FileHandle(forReadingFrom: url) else { return nil }
+    defer { try? file.close() }
+    guard let raw = try? file.read(upToCount: 1024 * 1024 + 1), raw.count <= 1024 * 1024,
+          let value = (try? JSONSerialization.jsonObject(with: raw)) as? [String:Any] else { return nil }
+    guard let candidate = value["port"] else { return 3000 }
+    guard let number = candidate as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID(),
+          let port = Int(exactly: number.doubleValue), (0...65535).contains(port) else { return nil }
+    return port
+}
+
+func portOccupied(_ port: Int?) -> Bool {
+    guard let port, (1...65535).contains(port) else { return false }
+    let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { return false }
+    defer { Darwin.close(fd) }
+    guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { return false }
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_port = in_port_t(port).bigEndian
+    address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    let result = withUnsafePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    if result == 0 { return true }
+    guard errno == EINPROGRESS else { return false }
+    var ready = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+    guard Darwin.poll(&ready, 1, 250) > 0 else { return false }
+    var error: Int32 = 0
+    var length = socklen_t(MemoryLayout<Int32>.size)
+    return getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0 && error == 0
+}
+
+// Settings are launch-time overrides only. Never persist credential material
+// or change the selected configuration file.
+struct BridgeTuning: Codable, Equatable {
+    var enabled = false
+    var profile = "balanced"
+    var scanSlots = 8
+    var batchJobs = 6
+    var readJobs = 8
+    var literalIndexFiles = 4096
+    var repositoryIndexMib = 128
+    var lspIdleMax = 2
+    var lspIdleSeconds = 60
+    var maxToolOutputTokens = 32768
+    var adaptiveWorkers = true
+    var telemetry = false
+
+    mutating func preset(_ name: String) {
+        profile = name
+        switch name {
+        case "lightweight":
+            scanSlots = 4; batchJobs = 2; readJobs = 4
+            literalIndexFiles = 512; repositoryIndexMib = 32
+            lspIdleMax = 1; lspIdleSeconds = 30; maxToolOutputTokens = 16384
+        case "heavy":
+            scanSlots = 10; batchJobs = 8; readJobs = 10
+            literalIndexFiles = 8192; repositoryIndexMib = 256
+            lspIdleMax = 3; lspIdleSeconds = 90; maxToolOutputTokens = 65536
+        case "balanced":
+            scanSlots = 8; batchJobs = 6; readJobs = 8
+            literalIndexFiles = 4096; repositoryIndexMib = 128
+            lspIdleMax = 2; lspIdleSeconds = 60; maxToolOutputTokens = 32768
+        default: break
+        }
+        adaptiveWorkers = true
+    }
+
+    func arguments() -> [String] {
+        guard enabled else { return [] }
+        let values: [String: Any] = [
+            "workloadProfile": profile, "scanSlots": scanSlots,
+            "batchJobs": batchJobs, "readJobs": readJobs,
+            "literalIndexFiles": literalIndexFiles, "repositoryIndexMib": repositoryIndexMib,
+            "lspIdleMax": lspIdleMax, "lspIdleSeconds": lspIdleSeconds,
+            "maxToolOutputTokens": maxToolOutputTokens, "adaptiveWorkers": adaptiveWorkers,
+            "telemetry": telemetry
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: values, options: [.sortedKeys]),
+              let json = String(data: data, encoding: .utf8) else { return [] }
+        return ["--performance-overrides", json]
+    }
+}
+
+enum TranscriptAccess: String, CaseIterable, Identifiable {
+    case configured = "Use configuration"
+    case enabled = "Enable for this launch"
+    case disabled = "Disable for this launch"
+    var id: String { rawValue }
+    var arguments: [String] {
+        switch self {
+        case .configured: return []
+        case .enabled: return ["--transcript-access", "true"]
+        case .disabled: return ["--transcript-access", "false"]
+        }
+    }
+    var semanticArguments: [String] {
+        switch self {
+        case .configured: return []
+        case .enabled: return ["--automatic-semantic-recall", "true"]
+        case .disabled: return ["--automatic-semantic-recall", "false"]
+        }
+    }
+}
+
+struct BridgeReport: Codable, Equatable {
+    let valid: Bool
+    let version: String
+    let platform: String
+    let arch: String
+    let nativeTools: Int
+    let port: Int
+    let tunnelConfigured: Bool
+    let bearerConfigured: Bool
+    let executionMode: String
+    let allowedCommands: Int
+    let profile: String
+    let scanSlots: Int
+    let batchJobs: Int
+    let readJobs: Int
+    let literalIndexFiles: Int
+    let repositoryIndexMib: Int
+    let adaptiveWorkers: Bool
+    let maxToolOutputTokens: Int?
+    let transcriptAccess: Bool?
+    let automaticSemanticRecall: Bool?
+    let persistentMemoryEnabled: Bool?
+
+    var safeToLaunch: Bool { valid && (tunnelConfigured || bearerConfigured) }
+
+    static func parse(_ output: String) -> BridgeReport? {
+        for line in output.split(whereSeparator: \.isNewline).reversed() {
+            if line.hasPrefix("{"), let report = try? JSONDecoder().decode(BridgeReport.self, from: Data(line.utf8)) {
+                return report
+            }
+        }
+        return nil
+    }
+}
+
+struct RecallProbeReport: Decodable, Equatable {
+    struct EvidenceCounts: Decodable, Equatable {
+        let taskMatches: Int
+        let historyMatches: Int
+        let transcriptMatches: Int
+        let archiveNotes: Int
+        let terminologyMatches: Int?
+        let semanticMatches: Int?
+        var valid: Bool {
+            [taskMatches, historyMatches, transcriptMatches, archiveNotes].allSatisfy { (0...64).contains($0) } &&
+                terminologyMatches.map { $0 >= 0 && $0 <= transcriptMatches } != false &&
+                semanticMatches.map { $0 >= 0 && $0 <= transcriptMatches } != false &&
+                (terminologyMatches ?? 0) + (semanticMatches ?? 0) <= transcriptMatches
+        }
+    }
+    let localOnly: Bool
+    let projectMemorySent: Bool
+    let projectMemoryInPreview: Bool
+    let contextBytes: Int
+    let encodedInputBytes: Int
+    let omittedPriorTurns: Int
+    let compactedPriorTurns: Int
+    let evidenceScope: String?
+    let evidenceCounts: EvidenceCounts?
+    let stemStatus: String?
+    let semanticScanScope: String?
+    let semanticOlderCandidateChunks: Int?
+
+    private var validSemanticScope: Bool {
+        switch semanticScanScope {
+        case nil: return semanticOlderCandidateChunks == nil
+        case "recent_index_window": return (evidenceCounts?.semanticMatches ?? 0) > 0 && (semanticOlderCandidateChunks ?? 0) == 0
+        case "recent_and_lexical_candidates": return (evidenceCounts?.semanticMatches ?? 0) > 0 && (1...1024).contains(semanticOlderCandidateChunks ?? 0)
+        default: return false
+        }
+    }
+
+    static func parse(_ output: String, budget: Int) -> RecallProbeReport? {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        for line in output.split(whereSeparator: \.isNewline).reversed() {
+            guard line.hasPrefix("{"), let report = try? decoder.decode(Self.self, from: Data(line.utf8)),
+                  report.localOnly, !report.projectMemorySent, report.contextBytes == budget,
+                  report.encodedInputBytes >= 2, report.encodedInputBytes <= budget,
+                  report.omittedPriorTurns >= 0, report.compactedPriorTurns >= 0,
+                  report.evidenceCounts?.valid != false,
+                  report.validSemanticScope,
+                  report.stemStatus == nil || (report.stemStatus == "unavailable" && report.projectMemoryInPreview &&
+                    ["transcript","context"].contains(report.evidenceScope ?? "")),
+                  report.evidenceScope.map({ ["none","transcript","context"].contains($0) }) != false else { continue }
+            return report
+        }
+        return nil
+    }
+}
+
+struct MemoryHealth: Decodable, Equatable {
+    struct Archive: Decodable, Equatable {
+        let directory: String
+        let exists: Bool
+    }
+    struct Working: Decodable, Equatable {
+        let quotaBytes: Int64
+        let payloadBytes: Int64?
+        let recoverableNotes: Int?
+        let hasPlan: Bool?
+        let hasHandoff: Bool?
+    }
+    let transcriptsEnabled: Bool
+    let persistentMemoryEnabled: Bool
+    let recallAllowed: Bool
+    let archiveRecallAllowed: Bool?
+    let working: Working?
+    let archive: Archive
+    let transcriptRecords: Int?
+    let conversations: Int?
+    let browserRecords: Int?
+    let browserConversations: Int?
+    let browserMessageIds: Int?
+    let browserEditedIds: Int?
+    let browserUnrecognizedRecords: Int?
+    let hostCompletenessVerified: Bool
+    let archiveQuotaBytes: Int64?
+    let databaseBytes: Int64?
+    let reusablePageBytes: Int64?
+    let overQuota: Bool?
+
+    static func parse(_ output: String) -> MemoryHealth? {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        for line in output.split(whereSeparator: \.isNewline).reversed() {
+            guard line.hasPrefix("{"), let value = try? decoder.decode(Self.self, from: Data(line.utf8)),
+                  value.archive.directory.hasPrefix("/"),
+                  [value.transcriptRecords, value.conversations, value.browserRecords, value.browserConversations,
+                   value.browserMessageIds,value.browserEditedIds,value.browserUnrecognizedRecords]
+                    .allSatisfy({ $0.map { $0 >= 0 } ?? true }),
+                  [value.archiveQuotaBytes,value.databaseBytes,value.reusablePageBytes]
+                    .allSatisfy({ $0.map { $0 >= 0 } ?? true }),
+                  value.working.map({ $0.quotaBytes >= 0 &&
+                      ($0.payloadBytes.map { $0 >= 0 } ?? true) &&
+                      ($0.recoverableNotes.map { $0 >= 0 } ?? true) }) ?? true else { continue }
+            return value
+        }
+        return nil
+    }
+}
+
+enum BridgeEvent: Equatable {
+    case listening
+    case ready
+    case reconnecting
+    case toolCount(Int)
+
+    static func parse(_ line: String) -> BridgeEvent? {
+        if line.hasPrefix("Codex Free MCP Bridge (Rust) running on http://") { return .listening }
+        if line == "OpenAI Secure MCP Tunnel: ready" || line.hasPrefix("OpenAI Secure MCP Tunnel: restarted;") { return .ready }
+        if line.hasPrefix("OpenAI Secure MCP Tunnel: restart attempt ") { return .reconnecting }
+        if line.hasPrefix("Tools loaded ("), let end = line.firstIndex(of: ")"),
+           let n = Int(line[line.index(line.startIndex, offsetBy: 14)..<end]), n >= 0 { return .toolCount(n) }
+        return nil
+    }
+}
+
+// Only curated lifecycle messages cross from the child's output into the GUI.
+// No raw command output, bearer tokens or credential paths are retained.
+final class EventReader: @unchecked Sendable {
+    private let lineLimit = 4096
+    private let lock = NSLock()
+    private var pending = Data()
+    private var dropping = false
+    func feed(_ data: Data) -> [BridgeEvent] {
+        lock.lock()
+        defer { lock.unlock() }
+        return data.withUnsafeBytes { chunk in
+            guard let base = chunk.baseAddress else { return [] }
+            var result = [BridgeEvent]()
+            var offset = 0
+            while offset < chunk.count {
+                let start = base.advanced(by: offset)
+                let newline = memchr(start, 10, chunk.count - offset)
+                let length = newline.map { start.distance(to: $0) } ?? (chunk.count - offset)
+                if !dropping {
+                    let bytes = start.assumingMemoryBound(to: UInt8.self)
+                    if length > lineLimit - pending.count {
+                        pending.removeAll(keepingCapacity: true)
+                        dropping = true
+                    } else if newline != nil && pending.isEmpty {
+                        // A complete line can be decoded from the pipe buffer directly.
+                        let line = String(bytes: UnsafeBufferPointer(start: bytes, count: length), encoding: .utf8)
+                        if let event = parse(line) { result.append(event) }
+                    } else if length != 0 {
+                        pending.append(bytes, count: length)
+                    }
+                }
+                guard newline != nil else { break }
+                if !dropping, !pending.isEmpty, let event = parse(String(data: pending, encoding: .utf8)) {
+                    result.append(event)
+                }
+                pending.removeAll(keepingCapacity: true)
+                dropping = false
+                offset += length + 1
+            }
+            return result
+        }
+    }
+
+    private func parse(_ line: String?) -> BridgeEvent? {
+        guard let line else { return nil }
+        return BridgeEvent.parse(line.trimmingCharacters(in: .newlines))
+    }
+}
+
+struct BridgePaths {
+    let root: URL
+    let home: URL
+    var checkout: URL {
+        if FileManager.default.fileExists(atPath: root.appendingPathComponent("Cargo.toml").path) {
+            return root
+        }
+        return root.appendingPathComponent("codex-free", isDirectory: true)
+    }
+    var binary: URL { checkout.appendingPathComponent("target/release/codex-free") }
+    private var stagingRoot: URL { checkout.appendingPathComponent("target/staged-release", isDirectory: true) }
+    var stagedRelease: URL? {
+        let pointer = stagingRoot.appendingPathComponent("current")
+        guard isRegularStagedFile(pointer),
+              let values = try? pointer.resourceValues(forKeys: [.fileSizeKey]), values.fileSize == 17,
+              let receipt = try? String(contentsOf: pointer, encoding: .utf8), receipt.hasSuffix("\n") else { return nil }
+        let generation = String(receipt.dropLast())
+        guard isReleaseGeneration(generation) else { return nil }
+        let candidate = stagingRoot.appendingPathComponent(generation).appendingPathComponent("codex-free")
+        guard canLaunch(candidate.path) else { return nil }
+        return candidate
+    }
+
+    func canLaunch(_ path: String) -> Bool {
+        guard path.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: path) else { return false }
+        let candidate = URL(fileURLWithPath: path).standardizedFileURL
+        let root = stagingRoot.standardizedFileURL.path
+        if !candidate.path.hasPrefix(root + "/") { return candidate.path != root }
+        let generation = candidate.deletingLastPathComponent()
+        let helper = generation.appendingPathComponent("codex-free-nl-embed")
+        return candidate.lastPathComponent == "codex-free" && generation.deletingLastPathComponent().path == root
+            && isReleaseGeneration(generation.lastPathComponent) && isRegularStagedFile(candidate)
+            && isRegularStagedFile(helper) && FileManager.default.isExecutableFile(atPath: helper.path)
+    }
+
+    private func isReleaseGeneration(_ name: String) -> Bool {
+        name.utf8.count == 16 && name.hasPrefix("release.") && name.utf8.dropFirst(8).allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+        }
+    }
+
+    private func isRegularStagedFile(_ file: URL) -> Bool {
+        guard file.standardizedFileURL.path == file.resolvingSymlinksInPath().standardizedFileURL.path,
+              let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
+        return values.isRegularFile == true && values.isSymbolicLink != true
+    }
+    var configuration: URL {
+        let local = home.appendingPathComponent(".codex-free/plus-local/mac-settings.json")
+        return FileManager.default.isReadableFile(atPath: local.path)
+            ? local : root.appendingPathComponent("mac-settings.json")
+    }
+    var debugCache: URL { checkout.appendingPathComponent("target/debug", isDirectory: true) }
+    var portableServer: URL? {
+        let candidate = Bundle.main.resourceURL?.appendingPathComponent("codex-free")
+        return candidate.flatMap { FileManager.default.isExecutableFile(atPath: $0.path) ? $0 : nil }
+    }
+    var defaultProject: String {
+        FileManager.default.fileExists(atPath: checkout.path) ? root.path : ""
+    }
+    var defaultConfig: String {
+        FileManager.default.isReadableFile(atPath: configuration.path)
+            ? configuration.path : home.appendingPathComponent(".codex-free/codex.config.json").path
+    }
+    var defaultExecutable: String { (portableServer ?? binary).path }
+    var storageRoot: URL {
+        FileManager.default.fileExists(atPath: root.path) ? root : Bundle.main.bundleURL
+    }
+
+    static var installed: BridgePaths {
+        installed(in: FileManager.default.homeDirectoryForCurrentUser)
+    }
+
+    static func installed(in home: URL) -> BridgePaths {
+        let current = BridgePaths(root: home.appendingPathComponent("codex-free-plus", isDirectory: true), home: home)
+        let legacy = BridgePaths(root: home.appendingPathComponent("codex-free-transfer", isDirectory: true), home: home)
+        let manifest = "Cargo.toml"
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: current.checkout.appendingPathComponent(manifest).path),
+           fm.fileExists(atPath: legacy.checkout.appendingPathComponent(manifest).path) {
+            return legacy
+        }
+        return current
+    }
+
+    func restoreSavedPath(_ path: String) -> String {
+        let fm = FileManager.default
+        let legacyRoot = home.appendingPathComponent("codex-free-transfer", isDirectory: true).path
+        let currentRoot = home.appendingPathComponent("codex-free-plus", isDirectory: true).path
+        guard root.path == currentRoot, !fm.fileExists(atPath: path),
+              let previous = [currentRoot, legacyRoot].first(where: { path == $0 || path.hasPrefix($0 + "/") })
+        else { return path }
+        let suffix = path.dropFirst(previous.count)
+        let relocated: String
+        if suffix == "/mac-settings.json" {
+            relocated = configuration.path
+        } else if suffix == "/codex-free" || suffix.hasPrefix("/codex-free/") {
+            relocated = checkout.path + suffix.dropFirst("/codex-free".count)
+        } else {
+            relocated = currentRoot + suffix
+        }
+        return fm.fileExists(atPath: relocated) ? relocated : path
+    }
+
+    func environment(base: [String: String]) -> [String: String] {
+        var env = base
+        let candidates = ["/opt/homebrew/opt/python@3.13/libexec/bin",
+                          base["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin",
+                          "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin",
+                          home.appendingPathComponent(".cargo/bin").path,
+                          home.appendingPathComponent(".local/bin").path,
+                          "/opt/homebrew/opt/llvm/bin"]
+        env["PATH"] = candidates.joined(separator: ":")
+        env["CODEX_FREE_LINE_INDEX_DIR"] = home.appendingPathComponent(".codex-free/line-index").path
+        return env
+    }
+
+    func cleanTargetIsSafe() -> Bool {
+        let fm = FileManager.default
+        // Restrict cleanup to the known installation checkout and its actual
+        // Cargo target/debug directory; never accept a user-selected path.
+        for url in [root, checkout, checkout.appendingPathComponent("target"), debugCache] {
+            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            if url == debugCache && !fm.fileExists(atPath: url.path) {
+                // A dangling symlink is not an absent cache.
+                if values?.isSymbolicLink == true { return false }
+                continue
+            }
+            guard values?.isDirectory == true, values?.isSymbolicLink != true,
+                  url.resolvingSymlinksInPath().standardizedFileURL.path == url.standardizedFileURL.path else { return false }
+        }
+        return fm.fileExists(atPath: checkout.appendingPathComponent("Cargo.toml").path)
+    }
+}
+
+struct UtilityResult {
+    let status: Int32
+    let text: String
+}
+
+// Only the installed, bundled helper produces these read-only plans.
+// Never treat a project-provided string as a package-manager command.
+struct BrewProvisionPlan: Decodable, Equatable {
+    let platform: String
+    let profile: String
+    let manager: String?
+    let packages: [String]
+    let steps: [[String]]
+    let blocked: String?
+    let requested_commands: [String]
+    let remaining_unmapped: [String]
+    let selected: [String]?
+
+    static func parse(_ text: String) -> Self? {
+        try? JSONDecoder().decode(Self.self, from: Data(text.utf8))
+    }
+
+    var installStep: [String]? {
+        guard platform == "Darwin", ["build", "performance"].contains(profile),
+              manager == "brew", blocked == nil, selected == nil,
+              !packages.isEmpty, packages.count <= 64, steps.count == 1,
+              packages.allSatisfy({ name in
+                  !name.isEmpty && !name.hasPrefix("-") && name.utf8.count <= 128 &&
+                  name.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) ||
+                    (97...122).contains($0) || [45, 46, 64, 95].contains($0) }
+              }), let executable = steps[0].first, executable.hasPrefix("/"),
+              URL(fileURLWithPath: executable).lastPathComponent == "brew",
+              steps[0] == [executable, "install"] + packages else { return nil }
+        return steps[0]
+    }
+}
+
+func runUtility(_ executable: String, arguments: [String], cwd: URL? = nil,
+                environment: [String: String]? = nil, input: Data? = nil) throws -> UtilityResult {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: executable)
+    process.arguments = arguments
+    process.currentDirectoryURL = cwd
+    process.environment = environment
+    if let input = input {
+        // Prefill a small pipe before launch, so no prompt is passed in
+        // process arguments or written to a temporary file.
+        guard input.count <= 1024 else { throw CocoaError(.fileWriteOutOfSpace) }
+        let stdin = Pipe()
+        try stdin.fileHandleForWriting.write(contentsOf: input)
+        try stdin.fileHandleForWriting.close()
+        process.standardInput = stdin
+    } else {
+        process.standardInput = FileHandle.nullDevice
+    }
+    let pipe = Pipe()
+    process.standardOutput = pipe
+    process.standardError = pipe
+    try process.run()
+    // Drain while the child runs and retain only its last 16 KiB.
+    var retained = Data()
+    while let chunk = try pipe.fileHandleForReading.read(upToCount: 8192), !chunk.isEmpty {
+        retained.append(chunk)
+        if retained.count > 16384 { retained.removeFirst(retained.count - 16384) }
+    }
+    process.waitUntilExit()
+    return UtilityResult(status: process.terminationStatus, text: String(decoding: retained, as: UTF8.self))
+}
+
+func diskKiB(_ url: URL) -> Int64? {
+    guard let result = try? runUtility("/usr/bin/du", arguments: ["-sk", url.path]), result.status == 0,
+          let first = result.text.split(whereSeparator: { $0.isWhitespace }).first else { return nil }
+    return Int64(first)
+}

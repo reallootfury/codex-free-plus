@@ -1,0 +1,2804 @@
+//! CLI parsing and config loading. Ports `src/config.ts`.
+//!
+//! An existing `codex.config.json` keeps working: every field is read with its
+//! original camelCase name, absent sections fall back to the same defaults the
+//! TypeScript used, and a missing config file is tolerated. Server-level config
+//! defaults to `~/.codex-free/codex.config.json`; the old working-directory file
+//! remains a warned compatibility fallback.
+
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use clap::{ArgAction, Args, Parser, Subcommand};
+use serde::Deserialize;
+
+use std::collections::HashMap;
+
+use crate::codex_config::codex_config_path;
+use crate::codex_mcp::{
+    CodexMcpImport, discover_additional_codex_mcp_servers_with_cli, discover_codex_mcp_servers,
+};
+use crate::conversation_auth::validate_conversation_auth_token;
+use crate::openai_tunnel::validate_tunnel_id;
+use crate::project_catalog::{ProjectCatalog, discover_project_catalog_at};
+use crate::types::{
+    AppConfig, ArtifactEgressConfig, ArtifactIngressConfig, AuditConfig, CodexProjectCatalogConfig,
+    CommandConfig, ConversationAuthToken, ExecConfig, ExecMode, IgnoreConfig, McpServerSpec,
+    McpToolExposure, MemoryConfig, OpenAiTunnelConfig, OutputConfig, ProjectCatalogConfig,
+    ProjectCatalogEntryConfig, ProjectDocConfig, ReviewConfig, SkillsConfig, ToolLogLevel,
+    ToolLogMode, ToolLoggingConfig, TreeConfig, WorktreeConfig, WorktreeMode,
+    WorktreeUpstreamRefreshMode,
+};
+use crate::util::home_dir;
+
+pub const CODEX_FREE_CONFIG_ENV: &str = "CODEX_FREE_CONFIG";
+const CONFIG_FILE_NAME: &str = "codex.config.json";
+const CONFIG_HOME_DIR: &str = ".codex-free";
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "codex-free",
+    version,
+    about = "Codex Free MCP bridge (Rust): expose Codex-style agent tools over Streamable HTTP.",
+    subcommand_negates_reqs = true,
+    args_conflicts_with_subcommands = true
+)]
+pub struct Cli {
+    /// Increase codex-free diagnostics. Repeat for trace-level diagnostics.
+    #[arg(
+        short = 'v',
+        long = "verbose",
+        visible_alias = "log-tool-calls",
+        action = ArgAction::Count,
+        global = true
+    )]
+    pub verbose: u8,
+
+    /// Log bounded, redacted tool payloads. MODE is off, requests, responses, or all.
+    #[arg(
+        long = "log-tool-payloads",
+        value_enum,
+        num_args = 0..=1,
+        default_missing_value = "all",
+        value_name = "MODE",
+        global = true
+    )]
+    pub log_tool_payloads: Option<ToolLogMode>,
+
+    /// Severity used for tool invocation lifecycle and payload events.
+    #[arg(
+        long = "tool-log-level",
+        value_enum,
+        value_name = "LEVEL",
+        global = true
+    )]
+    pub tool_log_level: Option<ToolLogLevel>,
+
+    /// Maximum UTF-8 bytes retained from each logged tool request.
+    #[arg(
+        long = "tool-log-max-request-bytes",
+        value_name = "BYTES",
+        global = true
+    )]
+    pub tool_log_max_request_bytes: Option<usize>,
+
+    /// Maximum UTF-8 bytes retained from each logged tool response.
+    #[arg(
+        long = "tool-log-max-response-bytes",
+        value_name = "BYTES",
+        global = true
+    )]
+    pub tool_log_max_response_bytes: Option<usize>,
+
+    /// Redact the current value of this environment variable from tool payload logs.
+    #[arg(long = "tool-log-redact-env", value_name = "NAME", action = ArgAction::Append, global = true)]
+    pub tool_log_redact_env: Vec<String>,
+
+    #[command(subcommand)]
+    pub command: Option<CliCommand>,
+
+    /// Project directory for serving, or the access root for multi-project and catalogue modes.
+    #[arg(long = "work-dir", global = true)]
+    pub work_dir: Option<String>,
+
+    /// Let each ChatGPT conversation bind once to a project below --work-dir.
+    /// Other MCP clients fall back to transport-session binding.
+    #[arg(long = "multi-project")]
+    pub multi_project: bool,
+
+    /// Existing directory below --work-dir where GitHub repositories are cloned.
+    /// Default: --work-dir.
+    #[arg(long = "project-clone-dir")]
+    pub project_clone_dir: Option<String>,
+
+    /// Worktree policy for new multi-project conversation bindings.
+    #[arg(long = "worktree-mode", value_enum)]
+    pub worktree_mode: Option<WorktreeMode>,
+
+    /// Managed-worktree root. Default: Codex's configured Worktree location.
+    #[arg(long = "worktree-root")]
+    pub worktree_root: Option<String>,
+
+    /// Server port. Default: 3000 (or the config file's value).
+    #[arg(long, global = true)]
+    pub port: Option<u16>,
+    /// Bind the HTTP listener to loopback only (no public interface).
+    #[arg(long)]
+    pub listen_loopback: bool,
+
+    /// Bearer token for auth. When set, every request except /health must carry it.
+    #[arg(long = "api-key")]
+    pub api_key: Option<String>,
+
+    /// Config file path. Default: CODEX_FREE_CONFIG, then ~/.codex-free/codex.config.json.
+    /// A working-directory codex.config.json remains a warned legacy fallback.
+    #[arg(long, global = true)]
+    pub config: Option<String>,
+
+    /// Validate configuration and print a non-secret JSON summary, without serving.
+    #[arg(long)]
+    pub check_config: bool,
+
+    /// Refuse to serve without a configured tunnel or nonempty bearer token.
+    #[arg(long)]
+    pub require_authentication: bool,
+
+    /// Optional JSON performance-only overrides (does not edit the config file).
+    #[arg(long)]
+    pub performance_overrides: Option<String>,
+
+    /// Explicit process-local transcript access override; does not edit the config or enable persistent memory.
+    #[arg(long = "transcript-access", global = true, value_name = "BOOL")]
+    pub transcript_access: Option<bool>,
+
+    /// Process-local opt-in for bounded semantic fallback in owned-host context.
+    #[arg(long, global = true, value_name = "BOOL")]
+    pub automatic_semantic_recall: Option<bool>,
+
+    /// Require Codex CLI-backed MCP discovery. Without this flag, the CLI is
+    /// used automatically when available and config.toml remains the fallback.
+    #[arg(long = "codex-cli")]
+    pub codex_cli: bool,
+
+    /// Append privacy-preserving tool activity events to a JSONL file.
+    #[arg(
+        long = "audit",
+        visible_alias = "audit-log",
+        value_name = "FILE",
+        global = true
+    )]
+    pub audit_log: Option<String>,
+
+    /// Include bounded, redacted previews of exec_command and run_command.
+    #[arg(long = "audit-command-preview", global = true)]
+    pub audit_command_preview: bool,
+
+    /// Redact the value of this environment variable from command previews.
+    #[arg(long = "audit-redact-env", value_name = "NAME", action = ArgAction::Append, global = true)]
+    pub audit_redact_env: Vec<String>,
+
+    /// Existing OpenAI Secure MCP Tunnel id. Enables the outbound native tunnel.
+    #[arg(long = "openai-tunnel-id")]
+    pub openai_tunnel_id: Option<String>,
+
+    /// Runtime API-key reference: env:NAME or file:/path/to/key.
+    #[arg(long = "openai-tunnel-api-key-ref")]
+    pub openai_tunnel_api_key_ref: Option<String>,
+
+    /// Explicit tunnel-client or tunnel-client-runtime binary.
+    #[arg(long = "openai-tunnel-client")]
+    pub openai_tunnel_client: Option<String>,
+
+    /// Optional OpenAI organization id sent by tunnel-client.
+    #[arg(long = "openai-tunnel-organization-id")]
+    pub openai_tunnel_organization_id: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CliCommand {
+    /// Import or delete explicitly selected project conversation text locally.
+    ContextHistory(crate::context_transcripts::HistoryArgs),
+    /// Manage an isolated project-local C/C++ compiler cache without touching global caches.
+    CompilerCache(crate::compiler_cache::CacheArgs),
+    /// Inspect the read-only project catalogue used by multi-project mode.
+    Projects {
+        #[command(subcommand)]
+        command: ProjectsCommand,
+    },
+    /// Interactively configure a native OpenAI tunnel and ChatGPT connector.
+    ///
+    /// The wizard reads `--config`, CODEX_FREE_CONFIG, and the global `--work-dir` option.
+    Quickstart,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ProjectsCommand {
+    /// List selectable projects without starting the MCP server.
+    List(ProjectsListArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ProjectsListArgs {
+    /// Case-insensitive filter over names, aliases, descriptions, and selectors.
+    #[arg(long)]
+    pub query: Option<String>,
+
+    /// Maximum number of matching projects to print (1-200).
+    #[arg(long, default_value_t = crate::project_catalog::MAX_PROJECT_LIMIT)]
+    pub limit: usize,
+
+    /// Emit stable machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Include skipped paths and detailed local diagnostics.
+    #[arg(long = "show-skipped")]
+    pub show_skipped: bool,
+}
+
+fn default_allowed_commands() -> Vec<String> {
+    [
+        "bun", "npm", "npx", "node", "git", "python", "pip", "cargo", "make",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+fn default_extra_allowed() -> Vec<String> {
+    [
+        "ls", "cat", "grep", "find", "head", "tail", "wc", "echo", "pwd", "which", "rg", "sed",
+        "awk", "sort", "uniq", "diff", "true", "false",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+fn default_tree() -> TreeConfig {
+    TreeConfig {
+        default_depth: 3,
+        ignore: ["node_modules", ".git", "dist", ".next", "__pycache__"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    }
+}
+
+fn default_command() -> CommandConfig {
+    CommandConfig {
+        default_timeout: 30_000,
+        max_timeout: 120_000,
+    }
+}
+
+fn default_exec() -> ExecConfig {
+    ExecConfig {
+        mode: ExecMode::Allowlist,
+        extra_allowed_commands: default_extra_allowed(),
+        allow_project_build_executables: false,
+        allow_simple_command_substitution: false,
+        max_sessions: 8,
+        default_shell: None,
+        idle_timeout_ms: 300_000,
+    }
+}
+
+// ─── File config (all optional) ────────────────────────────────────────
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartialTree {
+    default_depth: Option<usize>,
+    ignore: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartialCommand {
+    default_timeout: Option<u64>,
+    max_timeout: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartialExec {
+    mode: Option<ExecMode>,
+    extra_allowed_commands: Option<Vec<String>>,
+    allow_project_build_executables: Option<bool>,
+    allow_simple_command_substitution: Option<bool>,
+    max_sessions: Option<usize>,
+    default_shell: Option<String>,
+    idle_timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartialOpenAiTunnel {
+    tunnel_id: Option<String>,
+    api_key_ref: Option<String>,
+    client_path: Option<String>,
+    organization_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartialAudit {
+    log_file: Option<String>,
+    include_command_preview: Option<bool>,
+    command_preview_max_bytes: Option<usize>,
+    redact_env: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartialToolLogging {
+    mode: Option<ToolLogMode>,
+    level: Option<ToolLogLevel>,
+    max_request_bytes: Option<usize>,
+    max_response_bytes: Option<usize>,
+    redact_env: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartialWorktrees {
+    mode: Option<WorktreeMode>,
+    root: Option<String>,
+    upstream_refresh_mode: Option<WorktreeUpstreamRefreshMode>,
+    auto_cleanup_enabled: Option<bool>,
+    keep_count: Option<usize>,
+    allow_setup_script: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexMcpConfig {
+    enabled: Option<bool>,
+    use_cli: Option<bool>,
+    cli_path: Option<String>,
+}
+
+impl CodexMcpConfig {
+    fn enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
+
+    fn use_cli(&self) -> bool {
+        self.use_cli.unwrap_or(true)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartialCodexProjectCatalogConfig {
+    enabled: Option<bool>,
+    trusted_only: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartialProjectCatalogEntry {
+    path: Option<String>,
+    name: Option<String>,
+    aliases: Option<Vec<String>>,
+    description: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartialProjectCatalog {
+    codex_config: Option<PartialCodexProjectCatalogConfig>,
+    entries: Option<Vec<PartialProjectCatalogEntry>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartialMcpServerSpec {
+    command: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<HashMap<String, String>>,
+    cwd: Option<String>,
+    disabled: Option<bool>,
+    #[serde(rename = "type")]
+    transport: Option<String>,
+    url: Option<String>,
+    bearer_token_env_var: Option<String>,
+    http_headers: Option<HashMap<String, String>>,
+    env_http_headers: Option<HashMap<String, String>>,
+    startup_timeout_sec: Option<f64>,
+    tool_timeout_sec: Option<f64>,
+    tools: Option<Vec<String>>,
+    disabled_tools: Option<Vec<String>>,
+    mode: Option<McpToolExposure>,
+}
+
+impl PartialMcpServerSpec {
+    fn overlay(self, mut base: McpServerSpec) -> McpServerSpec {
+        let Self {
+            command,
+            args,
+            env,
+            cwd,
+            disabled,
+            transport,
+            url,
+            bearer_token_env_var,
+            http_headers,
+            env_http_headers,
+            startup_timeout_sec,
+            tool_timeout_sec,
+            tools,
+            disabled_tools,
+            mode,
+        } = self;
+        let sets_command = command.is_some();
+        let sets_args = args.is_some();
+        let sets_env = env.is_some();
+        let sets_cwd = cwd.is_some();
+        let sets_url = url.is_some();
+        let sets_transport = transport.is_some();
+        let sets_bearer_token_env_var = bearer_token_env_var.is_some();
+        let sets_http_headers = http_headers.is_some();
+        let sets_env_http_headers = env_http_headers.is_some();
+
+        if let Some(command) = command {
+            base.command = Some(command);
+        }
+        if let Some(args) = args {
+            base.args = args;
+        }
+        if let Some(env) = env {
+            base.env = env;
+        }
+        if let Some(cwd) = cwd {
+            base.cwd = Some(cwd);
+        }
+        if let Some(disabled) = disabled {
+            base.disabled = disabled;
+        }
+        if let Some(transport) = transport {
+            base.transport = Some(transport);
+        }
+        if let Some(url) = url {
+            base.url = Some(url);
+        }
+        if let Some(bearer_token_env_var) = bearer_token_env_var {
+            base.bearer_token_env_var = Some(bearer_token_env_var);
+        }
+        if let Some(http_headers) = http_headers {
+            base.http_headers = http_headers;
+        }
+        if let Some(env_http_headers) = env_http_headers {
+            base.env_http_headers = env_http_headers;
+        }
+        if let Some(startup_timeout_sec) = startup_timeout_sec {
+            base.startup_timeout_sec = Some(startup_timeout_sec);
+        }
+        if let Some(tool_timeout_sec) = tool_timeout_sec {
+            base.tool_timeout_sec = Some(tool_timeout_sec);
+        }
+        if let Some(tools) = tools {
+            base.tools = Some(tools);
+        }
+        if let Some(disabled_tools) = disabled_tools {
+            base.disabled_tools = Some(disabled_tools);
+        }
+        if let Some(mode) = mode {
+            base.mode = Some(mode);
+        }
+
+        // Naming a different transport replaces the imported transport rather
+        // than leaving an impossible command+URL hybrid behind.
+        if sets_command && !sets_url {
+            base.url = None;
+            if !sets_bearer_token_env_var {
+                base.bearer_token_env_var = None;
+            }
+            if !sets_http_headers {
+                base.http_headers.clear();
+            }
+            if !sets_env_http_headers {
+                base.env_http_headers.clear();
+            }
+            if !sets_transport {
+                base.transport = None;
+            }
+        } else if sets_url && !sets_command {
+            base.command = None;
+            if !sets_args {
+                base.args.clear();
+            }
+            if !sets_env {
+                base.env.clear();
+            }
+            if !sets_cwd {
+                base.cwd = None;
+            }
+            if !sets_transport {
+                base.transport = Some("streamable-http".to_string());
+            }
+        }
+
+        base
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartialPerformance {
+    scan_slots: Option<usize>,
+    #[serde(flatten)]
+    tuning: crate::types::PerformanceTuning,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PerformanceOverrides {
+    workload_profile: Option<String>,
+    scan_slots: Option<usize>,
+    batch_jobs: Option<usize>,
+    read_jobs: Option<usize>,
+    literal_index_files: Option<usize>,
+    repository_index_mib: Option<u32>,
+    repository_index_mmap_mib: Option<u32>,
+    lsp_idle_max: Option<usize>,
+    lsp_idle_seconds: Option<u64>,
+    adaptive_workers: Option<bool>,
+    telemetry: Option<bool>,
+    max_tool_output_tokens: Option<u64>,
+}
+
+fn apply_performance_overrides(
+    raw: Option<&str>,
+    perf: &mut PartialPerformance,
+    output: &mut OutputConfig,
+) -> Result<(), String> {
+    let Some(raw) = raw else { return Ok(()); };
+    if raw.len() > 4096 { return Err("Performance overrides exceed 4096 bytes".into()); }
+    let values: PerformanceOverrides = serde_json::from_str(raw)
+        .map_err(|_| "Invalid performance overrides JSON or unsupported field".to_string())?;
+    macro_rules! apply {
+        ($($field:ident),*) => { $(if let Some(value) = values.$field {
+            perf.tuning.$field = value;
+        })* };
+    }
+    apply!(workload_profile, batch_jobs, read_jobs, literal_index_files,
+        repository_index_mib, repository_index_mmap_mib, lsp_idle_max, lsp_idle_seconds, adaptive_workers, telemetry);
+    if let Some(slots) = values.scan_slots { perf.scan_slots = Some(slots); }
+    if let Some(tokens) = values.max_tool_output_tokens {
+        if !(1024..=65536).contains(&tokens) {
+            return Err("Performance output override must be 1024..65536 tokens".into());
+        }
+        output.max_tool_output_tokens = Some(tokens);
+        for value in output.tool_default_tokens.values_mut() { *value = (*value).min(tokens); }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileConfig {
+    api_key: Option<String>,
+    conversation_auth_token: Option<String>,
+    port: Option<u16>,
+    listen_loopback: Option<bool>,
+    multi_project: Option<bool>,
+    project_clone_dir: Option<String>,
+    worktrees: Option<PartialWorktrees>,
+    allowed_commands: Option<Vec<String>>,
+    tree: Option<PartialTree>,
+    command: Option<PartialCommand>,
+    exec: Option<PartialExec>,
+    project_doc: Option<ProjectDocConfig>,
+    output: Option<OutputConfig>,
+    performance: Option<PartialPerformance>,
+    inspection_profiles: Option<Vec<crate::types::InspectionProfile>>,
+    review: Option<ReviewConfig>,
+    artifact_ingress: Option<ArtifactIngressConfig>,
+    artifact_egress: Option<ArtifactEgressConfig>,
+    memory: Option<MemoryConfig>,
+    skills: Option<SkillsConfig>,
+    ignore: Option<IgnoreConfig>,
+    tool_logging: Option<PartialToolLogging>,
+    audit: Option<PartialAudit>,
+    codex_mcp: Option<CodexMcpConfig>,
+    project_catalog: Option<PartialProjectCatalog>,
+    allowed_hosts: Option<Vec<String>>,
+    openai_tunnel: Option<PartialOpenAiTunnel>,
+    mcp_servers: Option<HashMap<String, PartialMcpServerSpec>>,
+}
+
+fn resolve_project_catalog(file: &mut FileConfig) -> ProjectCatalogConfig {
+    let catalog = file.project_catalog.take().unwrap_or_default();
+    let codex = catalog.codex_config.unwrap_or_default();
+    ProjectCatalogConfig {
+        codex_config: CodexProjectCatalogConfig {
+            enabled: codex.enabled.unwrap_or(true),
+            trusted_only: codex.trusted_only.unwrap_or(true),
+        },
+        entries: catalog
+            .entries
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| ProjectCatalogEntryConfig {
+                path: entry.path,
+                name: entry.name,
+                aliases: entry.aliases.unwrap_or_default(),
+                description: entry.description,
+            })
+            .collect(),
+    }
+}
+
+fn merge_mcp_servers(
+    mut imported: HashMap<String, McpServerSpec>,
+    explicit: HashMap<String, PartialMcpServerSpec>,
+) -> (HashMap<String, McpServerSpec>, Vec<String>) {
+    let mut entries: Vec<(String, PartialMcpServerSpec)> = explicit.into_iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut report = Vec::new();
+    for (name, overlay) in entries {
+        let imported_entry = imported.remove(&name);
+        if imported_entry.is_some() {
+            report.push(format!(
+                "{name} -> imported fields overlaid by codex.config.json"
+            ));
+        }
+        let base = imported_entry.unwrap_or_default();
+        imported.insert(name, overlay.overlay(base));
+    }
+    (imported, report)
+}
+
+fn codex_cli_command(settings: &CodexMcpConfig) -> OsString {
+    let raw = settings
+        .cli_path
+        .as_ref()
+        .filter(|value| !value.trim().is_empty())
+        .map(OsString::from)
+        .or_else(|| std::env::var_os("CODEX_CLI_PATH").filter(|value| !value.is_empty()))
+        .unwrap_or_else(|| OsString::from("codex"));
+    let path = PathBuf::from(&raw);
+    if path.is_absolute() || path.components().count() > 1 {
+        if path.is_absolute() {
+            path.into_os_string()
+        } else {
+            std::env::current_dir()
+                .unwrap_or_default()
+                .join(path)
+                .into_os_string()
+        }
+    } else {
+        raw
+    }
+}
+
+fn print_discovery_report(header: &str, report: &[String]) {
+    if report.is_empty() {
+        return;
+    }
+    println!("{header}");
+    for line in report {
+        println!("  {line}");
+    }
+}
+
+fn resolve_mcp_servers(
+    file: &mut FileConfig,
+    cli: &Cli,
+) -> Result<HashMap<String, McpServerSpec>, String> {
+    let servers = resolve_mcp_servers_from(file, cli, codex_config_path(), None)?;
+    for (name, spec) in &servers {
+        let retired_command = spec.command.as_deref().is_some_and(|command| {
+            let base = command.rsplit(['/', '\\']).next().unwrap_or(command);
+            ["codex-free-desktop-assist", "codex-free-desktop-assist.exe",
+             "codex-free-wgc-preview", "codex-free-wgc-preview.exe"]
+                .iter().any(|retired| base.eq_ignore_ascii_case(retired))
+        });
+        if name.eq_ignore_ascii_case("desktop_assist") || retired_command {
+            return Err("Desktop Assistant was removed; remove the retired desktop MCP entry from the selected configuration.".into());
+        }
+    }
+    Ok(servers)
+}
+
+fn resolve_mcp_servers_from(
+    file: &mut FileConfig,
+    cli: &Cli,
+    config_path_result: Result<PathBuf, String>,
+    command_override: Option<OsString>,
+) -> Result<HashMap<String, McpServerSpec>, String> {
+    let settings = file.codex_mcp.take().unwrap_or_default();
+    let discovery_enabled = cli.codex_cli || settings.enabled();
+    let explicit = file.mcp_servers.take().unwrap_or_default();
+
+    if !discovery_enabled {
+        println!("Codex MCP discovery: disabled by codexMcp.enabled=false");
+        return Ok(merge_mcp_servers(HashMap::new(), explicit).0);
+    }
+
+    let mut imported = CodexMcpImport::default();
+    let config_path = match config_path_result {
+        Ok(path) => Some(path),
+        Err(error) => {
+            println!("Codex MCP config discovery: skipped ({error})");
+            None
+        }
+    };
+
+    if let Some(path) = &config_path {
+        match discover_codex_mcp_servers(path) {
+            Ok(Some(discovery)) => imported = discovery,
+            Ok(None) => {}
+            Err(error) => {
+                println!(
+                    "Codex MCP config discovery: failed for {} ({error})",
+                    path.display()
+                );
+            }
+        }
+        print_discovery_report(
+            &format!("Codex MCP config discovery: {}", path.display()),
+            &imported.report,
+        );
+    }
+
+    if cli.codex_cli || settings.use_cli() {
+        let command = command_override.unwrap_or_else(|| codex_cli_command(&settings));
+        let cwd = config_path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|path| path.is_dir());
+        match discover_additional_codex_mcp_servers_with_cli(&command, cwd, &imported.servers) {
+            Ok(cli_import) => {
+                let command_display = Path::new(&command).display();
+                if cli_import.report.is_empty() {
+                    println!(
+                        "Codex CLI MCP discovery: {command_display} (no additional MCP servers)"
+                    );
+                } else {
+                    print_discovery_report(
+                        &format!("Codex CLI MCP discovery: {command_display}"),
+                        &cli_import.report,
+                    );
+                }
+                for (name, spec) in cli_import.servers {
+                    imported.servers.entry(name).or_insert(spec);
+                }
+            }
+            Err(error) if cli.codex_cli => {
+                return Err(format!(
+                    "Codex CLI MCP discovery was required by --codex-cli, but failed: {error}"
+                ));
+            }
+            Err(error) => {
+                eprintln!(
+                    "Warning: Codex CLI MCP discovery is unavailable ({error}). Continuing without CLI enrichment; only directly parsed config.toml MCP servers are available, so servers contributed by Codex plugins may be missing. Pass --codex-cli to make this a startup error."
+                );
+            }
+        }
+    }
+
+    let (servers, overlay_report) = merge_mcp_servers(imported.servers, explicit);
+    print_discovery_report("Codex MCP overrides:", &overlay_report);
+    Ok(servers)
+}
+
+/// A fully-defaulted config for a given work directory, matching what
+/// `load_config` produces from an empty config file. Handy for tests and for
+/// embedding the server without a config file.
+pub fn default_config(work_dir: std::path::PathBuf) -> AppConfig {
+    AppConfig {
+        inspection_snapshots: None,
+        project_clone_dir: work_dir.clone(),
+        work_dir,
+        multi_project: false,
+        project_catalog: ProjectCatalogConfig::default(),
+        worktrees: default_worktree_config(),
+        api_key: None,
+        conversation_auth_token: None,
+        port: 3000,
+        listen_loopback: false,
+        allowed_commands: default_allowed_commands(),
+        tree: default_tree(),
+        command: default_command(),
+        exec: default_exec(),
+        project_doc: ProjectDocConfig::default(),
+        output: OutputConfig::default(),
+        scan_scheduler: crate::types::ScanScheduler::default(),
+        performance: crate::types::PerformanceTuning::default(),
+        inspection_profiles:Vec::new(),
+        review: ReviewConfig::default(),
+        artifact_ingress: ArtifactIngressConfig::default(),
+        artifact_egress: ArtifactEgressConfig::default(),
+        memory: MemoryConfig::default(),
+        skills: SkillsConfig::default(),
+        ignore: IgnoreConfig::default(),
+        tool_logging: ToolLoggingConfig::default(),
+        audit: AuditConfig::default(),
+        allowed_hosts: Vec::new(),
+        openai_tunnel: None,
+        mcp_servers: HashMap::new(),
+        generated_skills_dir: None,
+    }
+}
+
+#[derive(Debug, Default)]
+struct NativeWorktreeSettings {
+    root: Option<PathBuf>,
+    upstream_refresh_mode: Option<WorktreeUpstreamRefreshMode>,
+    auto_cleanup_enabled: Option<bool>,
+    keep_count: Option<usize>,
+}
+
+fn codex_home_path() -> PathBuf {
+    codex_config_path()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .or_else(|| home_dir().map(|path| path.join(".codex")))
+        .unwrap_or_else(|| PathBuf::from(".codex"))
+}
+
+fn default_worktree_config() -> WorktreeConfig {
+    WorktreeConfig {
+        mode: WorktreeMode::Auto,
+        root: codex_home_path().join("worktrees"),
+        upstream_refresh_mode: WorktreeUpstreamRefreshMode::Never,
+        auto_cleanup_enabled: true,
+        keep_count: 15,
+        allow_setup_script: false,
+    }
+}
+
+fn native_worktree_settings() -> NativeWorktreeSettings {
+    let Ok(path) = codex_config_path() else {
+        return NativeWorktreeSettings::default();
+    };
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return NativeWorktreeSettings::default();
+        }
+        Err(_) => {
+            println!(
+                "Codex worktree settings: could not read {} — using built-in defaults",
+                path.display()
+            );
+            return NativeWorktreeSettings::default();
+        }
+    };
+    let root: toml::Value = match toml::from_str(&raw) {
+        Ok(root) => root,
+        Err(_) => {
+            println!(
+                "Codex worktree settings: invalid TOML at {} — using built-in defaults",
+                path.display()
+            );
+            return NativeWorktreeSettings::default();
+        }
+    };
+    let Some(desktop) = root.get("desktop").and_then(toml::Value::as_table) else {
+        return NativeWorktreeSettings::default();
+    };
+
+    let root = desktop
+        .get("git-worktree-root")
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(resolve_path);
+    let upstream_refresh_mode = match desktop
+        .get("worktree-upstream-refresh-mode")
+        .and_then(toml::Value::as_str)
+    {
+        Some("best-effort") => Some(WorktreeUpstreamRefreshMode::BestEffort),
+        Some("never") => Some(WorktreeUpstreamRefreshMode::Never),
+        _ => None,
+    };
+    let auto_cleanup_enabled = desktop
+        .get("worktree-auto-cleanup-enabled")
+        .and_then(toml::Value::as_bool);
+    let keep_count = desktop
+        .get("worktree-keep-count")
+        .and_then(toml::Value::as_integer)
+        .and_then(|value| usize::try_from(value).ok());
+
+    NativeWorktreeSettings {
+        root,
+        upstream_refresh_mode,
+        auto_cleanup_enabled,
+        keep_count,
+    }
+}
+
+fn resolve_worktree_config(file: Option<PartialWorktrees>, cli: &Cli) -> WorktreeConfig {
+    let native = native_worktree_settings();
+    let file = file.unwrap_or_default();
+    let mut config = default_worktree_config();
+    config.mode = cli.worktree_mode.or(file.mode).unwrap_or_default();
+    config.root = cli
+        .worktree_root
+        .as_deref()
+        .map(resolve_path)
+        .or_else(|| file.root.as_deref().map(resolve_path))
+        .or(native.root)
+        .unwrap_or(config.root);
+    config.upstream_refresh_mode = file
+        .upstream_refresh_mode
+        .or(native.upstream_refresh_mode)
+        .unwrap_or_default();
+    config.auto_cleanup_enabled = file
+        .auto_cleanup_enabled
+        .or(native.auto_cleanup_enabled)
+        .unwrap_or(true);
+    config.keep_count = file.keep_count.or(native.keep_count).unwrap_or(15).max(1);
+    // Setup-script execution is opt-in and has no native Codex-desktop
+    // equivalent, so it is only ever enabled through explicit file config.
+    config.allow_setup_script = file.allow_setup_script.unwrap_or(false);
+    config
+}
+
+/// Resolve `work_dir` against the current directory when relative. The path is
+/// stored as-is (matching the TS, which keeps `cli.workDir` verbatim for display);
+/// `memory_dir` normalises separately when hashing so trailing-slash variants
+/// still key the same per-project state.
+fn resolve_work_dir(raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(p)
+    }
+}
+
+fn resolve_cli_work_dir(cli: &Cli) -> Result<PathBuf, String> {
+    let raw = cli
+        .work_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "missing required --work-dir".to_string())?;
+    let work_dir = resolve_work_dir(raw);
+    match std::fs::metadata(&work_dir) {
+        Ok(metadata) if metadata.is_dir() => Ok(work_dir),
+        Ok(_) => Err(format!(
+            "work-dir is not a directory: {}",
+            work_dir.display()
+        )),
+        Err(_) => Err(format!("work-dir does not exist: {}", work_dir.display())),
+    }
+}
+
+fn resolve_project_clone_dir(
+    work_dir: &Path,
+    cli_value: Option<&str>,
+    file_value: Option<&str>,
+) -> Result<PathBuf, String> {
+    let Some(raw) = cli_value
+        .or(file_value)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(work_dir.to_path_buf());
+    };
+
+    let configured = Path::new(raw);
+    let candidate = if configured.is_absolute() {
+        configured.to_path_buf()
+    } else {
+        work_dir.join(configured)
+    };
+    let access_root = std::fs::canonicalize(work_dir).map_err(|error| {
+        format!(
+            "could not resolve project access root {} while validating projectCloneDir: {error}",
+            work_dir.display()
+        )
+    })?;
+    let clone_dir = std::fs::canonicalize(&candidate).map_err(|error| {
+        format!(
+            "projectCloneDir/--project-clone-dir must name an existing directory: {}: {error}",
+            candidate.display()
+        )
+    })?;
+    if !clone_dir.is_dir() {
+        return Err(format!(
+            "projectCloneDir/--project-clone-dir is not a directory: {}",
+            clone_dir.display()
+        ));
+    }
+    if clone_dir != access_root && !clone_dir.starts_with(&access_root) {
+        return Err(format!(
+            "projectCloneDir/--project-clone-dir must resolve inside the project access root {}: {}",
+            access_root.display(),
+            clone_dir.display()
+        ));
+    }
+    Ok(clone_dir)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigPathSource {
+    CommandLine,
+    Environment,
+    User,
+    LegacyWorkingDirectory,
+    Defaults,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigPathSelection {
+    path: Option<PathBuf>,
+    source: ConfigPathSource,
+    user_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickstartConfigSelection {
+    pub path: PathBuf,
+    pub explicit: bool,
+}
+
+pub fn user_config_path(home: &Path) -> PathBuf {
+    home.join(CONFIG_HOME_DIR).join(CONFIG_FILE_NAME)
+}
+
+fn absolute_config_path(current_dir: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        current_dir.join(path)
+    }
+}
+
+fn explicit_config_path(
+    cli_config: Option<&str>,
+    env_config: Option<&OsStr>,
+    current_dir: &Path,
+) -> Option<(PathBuf, ConfigPathSource)> {
+    if let Some(path) = cli_config {
+        return Some((
+            absolute_config_path(current_dir, Path::new(path)),
+            ConfigPathSource::CommandLine,
+        ));
+    }
+    env_config.filter(|value| !value.is_empty()).map(|path| {
+        (
+            absolute_config_path(current_dir, Path::new(path)),
+            ConfigPathSource::Environment,
+        )
+    })
+}
+
+fn config_path_is_present(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+fn select_config_path_with(
+    cli_config: Option<&str>,
+    env_config: Option<&OsStr>,
+    current_dir: &Path,
+    home: Option<&Path>,
+) -> ConfigPathSelection {
+    let user_path = home
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(user_config_path)
+        .map(|path| absolute_config_path(current_dir, &path));
+    if let Some((path, source)) = explicit_config_path(cli_config, env_config, current_dir) {
+        return ConfigPathSelection {
+            path: Some(path),
+            source,
+            user_path,
+        };
+    }
+    if let Some(path) = user_path
+        .as_ref()
+        .filter(|path| config_path_is_present(path))
+    {
+        return ConfigPathSelection {
+            path: Some(path.clone()),
+            source: ConfigPathSource::User,
+            user_path,
+        };
+    }
+
+    let legacy_path = current_dir.join(CONFIG_FILE_NAME);
+    if config_path_is_present(&legacy_path) {
+        return ConfigPathSelection {
+            path: Some(legacy_path),
+            source: ConfigPathSource::LegacyWorkingDirectory,
+            user_path,
+        };
+    }
+
+    match user_path {
+        Some(path) => ConfigPathSelection {
+            path: Some(path.clone()),
+            source: ConfigPathSource::User,
+            user_path: Some(path),
+        },
+        None => ConfigPathSelection {
+            path: None,
+            source: ConfigPathSource::Defaults,
+            user_path: None,
+        },
+    }
+}
+
+fn select_config_path(cli: &Cli) -> Result<ConfigPathSelection, String> {
+    let current_dir = std::env::current_dir()
+        .map_err(|error| format!("could not determine the current directory: {error}"))?;
+    let env_config = std::env::var_os(CODEX_FREE_CONFIG_ENV);
+    let home = home_dir();
+    Ok(select_config_path_with(
+        cli.config.as_deref(),
+        env_config.as_deref(),
+        &current_dir,
+        home.as_deref(),
+    ))
+}
+
+fn config_path_for_quickstart_with(
+    cli_config: Option<&str>,
+    env_config: Option<&OsStr>,
+    current_dir: &Path,
+    home: Option<&Path>,
+) -> Result<QuickstartConfigSelection, String> {
+    if let Some((path, _)) = explicit_config_path(cli_config, env_config, current_dir) {
+        reject_retired_profile(&path)?;
+        return Ok(QuickstartConfigSelection {
+            path,
+            explicit: true,
+        });
+    }
+    home.filter(|path| !path.as_os_str().is_empty())
+        .map(user_config_path)
+        .map(|path| absolute_config_path(current_dir, &path))
+        .map(|path| QuickstartConfigSelection {
+            path,
+            explicit: false,
+        })
+        .ok_or_else(|| {
+            format!(
+                "quickstart cannot locate the user's home directory; pass --config or set {CODEX_FREE_CONFIG_ENV}"
+            )
+        })
+}
+
+pub fn config_path_for_quickstart(cli: &Cli) -> Result<QuickstartConfigSelection, String> {
+    let current_dir = std::env::current_dir()
+        .map_err(|error| format!("could not determine the current directory: {error}"))?;
+    let env_config = std::env::var_os(CODEX_FREE_CONFIG_ENV);
+    let home = home_dir();
+    config_path_for_quickstart_with(
+        cli.config.as_deref(),
+        env_config.as_deref(),
+        &current_dir,
+        home.as_deref(),
+    )
+}
+
+fn warn_legacy_config(selection: &ConfigPathSelection, path: &Path) {
+    if selection.source != ConfigPathSource::LegacyWorkingDirectory {
+        return;
+    }
+    match &selection.user_path {
+        Some(user_path) => eprintln!(
+            "Warning: using legacy working-directory config at {}. Move it to {} or select it explicitly with --config or {CODEX_FREE_CONFIG_ENV}.",
+            path.display(),
+            user_path.display()
+        ),
+        None => eprintln!(
+            "Warning: using legacy working-directory config at {}. Select it explicitly with --config or {CODEX_FREE_CONFIG_ENV}.",
+            path.display()
+        ),
+    }
+}
+
+fn announce_loaded_config(selection: &ConfigPathSelection, path: &Path) {
+    match selection.source {
+        ConfigPathSource::CommandLine => println!("Config: {} (from --config)", path.display()),
+        ConfigPathSource::Environment => {
+            println!("Config: {} (from {CODEX_FREE_CONFIG_ENV})", path.display())
+        }
+        ConfigPathSource::LegacyWorkingDirectory => println!(
+            "Config: {} (legacy working-directory fallback)",
+            path.display()
+        ),
+        ConfigPathSource::User => println!("Config: {} (user config)", path.display()),
+        ConfigPathSource::Defaults => {}
+    }
+}
+
+fn announce_missing_config(selection: &ConfigPathSelection) {
+    match (&selection.path, selection.source) {
+        (Some(path), ConfigPathSource::CommandLine) => println!(
+            "Config: no file at {} selected by --config — using built-in defaults",
+            path.display()
+        ),
+        (Some(path), ConfigPathSource::Environment) => println!(
+            "Config: no file at {} selected by {CODEX_FREE_CONFIG_ENV} — using built-in defaults",
+            path.display()
+        ),
+        (Some(path), _) => println!(
+            "Config: no file at {} — using built-in defaults (override with --config or {CODEX_FREE_CONFIG_ENV})",
+            path.display()
+        ),
+        (None, _) => println!(
+            "Config: no user home or legacy working-directory config available — using built-in defaults (set --config or {CODEX_FREE_CONFIG_ENV})"
+        ),
+    }
+}
+
+fn reject_retired_profile(path: &Path) -> Result<(), String> {
+    // An old desktop-only tunnel must never be upgraded into a development server.
+    let retired = |p: &Path| p.file_name().and_then(OsStr::to_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case("desktop.config.json"));
+    if retired(path) || path.canonicalize().is_ok_and(|p| retired(&p)) {
+        return Err("Desktop Assistant was removed; select a development configuration instead.".into());
+    }
+    Ok(())
+}
+
+fn load_file_config(cli: &Cli, announce: bool) -> Result<FileConfig, String> {
+    let selection = select_config_path(cli)?;
+    let Some(config_path) = selection.path.as_deref() else {
+        if announce {
+            announce_missing_config(&selection);
+        }
+        return Ok(FileConfig::default());
+    };
+    reject_retired_profile(config_path)?;
+    match std::fs::read_to_string(config_path) {
+        Ok(text) => {
+            warn_legacy_config(&selection, config_path);
+            if announce {
+                announce_loaded_config(&selection, config_path);
+            }
+            serde_json::from_str(&text)
+                .map_err(|error| format!("invalid config file {}: {error}", config_path.display()))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if announce {
+                announce_missing_config(&selection);
+            }
+            Ok(FileConfig::default())
+        }
+        Err(error) => Err(format!(
+            "could not read config file {}: {error}",
+            config_path.display()
+        )),
+    }
+}
+
+fn resolve_path(raw: &str) -> PathBuf {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    }
+}
+
+fn valid_env_name(value: &str) -> bool {
+    let mut chars = value.chars();
+    matches!(chars.next(), Some(first) if first == '_' || first.is_ascii_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
+fn resolve_api_key_ref(raw: &str) -> Result<String, String> {
+    if let Some(name) = raw.strip_prefix("env:") {
+        if valid_env_name(name) {
+            return Ok(raw.to_string());
+        }
+        return Err("openaiTunnel.apiKeyRef has an invalid environment-variable name".into());
+    }
+    if let Some(path) = raw.strip_prefix("file:") {
+        if path.trim().is_empty() {
+            return Err("openaiTunnel.apiKeyRef file path is empty".into());
+        }
+        return Ok(format!("file:{}", resolve_path(path).display()));
+    }
+    Err(
+        "openaiTunnel.apiKeyRef must be env:NAME or file:/path; literal API keys are rejected"
+            .into(),
+    )
+}
+
+fn resolve_openai_tunnel(
+    file: Option<PartialOpenAiTunnel>,
+    cli: &Cli,
+) -> Result<Option<OpenAiTunnelConfig>, String> {
+    let requested = file.is_some()
+        || cli.openai_tunnel_id.is_some()
+        || cli.openai_tunnel_api_key_ref.is_some()
+        || cli.openai_tunnel_client.is_some()
+        || cli.openai_tunnel_organization_id.is_some();
+    if !requested {
+        return Ok(None);
+    }
+
+    let file = file.unwrap_or_default();
+    let tunnel_id = cli
+        .openai_tunnel_id
+        .clone()
+        .or(file.tunnel_id)
+        .ok_or_else(|| "openaiTunnel requires tunnelId (or --openai-tunnel-id)".to_string())?;
+    validate_tunnel_id(&tunnel_id).map_err(|error| error.to_string())?;
+
+    let api_key_ref = resolve_api_key_ref(
+        cli.openai_tunnel_api_key_ref
+            .as_deref()
+            .or(file.api_key_ref.as_deref())
+            .unwrap_or("env:CONTROL_PLANE_API_KEY"),
+    )?;
+    let client_path = cli
+        .openai_tunnel_client
+        .as_deref()
+        .or(file.client_path.as_deref())
+        .map(resolve_path);
+    let organization_id = cli
+        .openai_tunnel_organization_id
+        .clone()
+        .or(file.organization_id)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if organization_id
+        .as_deref()
+        .is_some_and(|value| value.chars().any(char::is_control))
+    {
+        return Err("openaiTunnel.organizationId must not contain control characters".into());
+    }
+
+    Ok(Some(OpenAiTunnelConfig {
+        tunnel_id,
+        api_key_ref,
+        organization_id,
+        client_path,
+    }))
+}
+
+fn resolve_tool_logging(
+    file: Option<PartialToolLogging>,
+    cli: &Cli,
+) -> Result<ToolLoggingConfig, String> {
+    const MIN_PAYLOAD_BYTES: usize = 64;
+    const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+
+    let file = file.unwrap_or_default();
+    let defaults = ToolLoggingConfig::default();
+    let mode = cli.log_tool_payloads.or(file.mode).unwrap_or(defaults.mode);
+    let level = cli.tool_log_level.or(file.level).unwrap_or(defaults.level);
+    let max_request_bytes = cli
+        .tool_log_max_request_bytes
+        .or(file.max_request_bytes)
+        .unwrap_or(defaults.max_request_bytes);
+    let max_response_bytes = cli
+        .tool_log_max_response_bytes
+        .or(file.max_response_bytes)
+        .unwrap_or(defaults.max_response_bytes);
+    for (name, value) in [
+        ("toolLogging.maxRequestBytes", max_request_bytes),
+        ("toolLogging.maxResponseBytes", max_response_bytes),
+    ] {
+        if !(MIN_PAYLOAD_BYTES..=MAX_PAYLOAD_BYTES).contains(&value) {
+            return Err(format!(
+                "{name} must be between {MIN_PAYLOAD_BYTES} and {MAX_PAYLOAD_BYTES}"
+            ));
+        }
+    }
+
+    let mut redact_env = file.redact_env.unwrap_or_default();
+    redact_env.extend(cli.tool_log_redact_env.iter().cloned());
+    for name in &redact_env {
+        if !valid_env_name(name) {
+            return Err(format!(
+                "toolLogging.redactEnv contains an invalid environment-variable name: {name}"
+            ));
+        }
+    }
+    redact_env.sort();
+    redact_env.dedup();
+
+    Ok(ToolLoggingConfig {
+        mode,
+        level,
+        max_request_bytes,
+        max_response_bytes,
+        redact_env,
+    })
+}
+
+fn resolve_audit(file: Option<PartialAudit>, cli: &Cli) -> Result<AuditConfig, String> {
+    const MAX_COMMAND_PREVIEW_BYTES: usize = 16 * 1024;
+
+    let file = file.unwrap_or_default();
+    let log_file = cli
+        .audit_log
+        .as_deref()
+        .or(file.log_file.as_deref())
+        .map(resolve_path);
+    let include_command_preview =
+        cli.audit_command_preview || file.include_command_preview.unwrap_or(false);
+    let command_preview_max_bytes = file
+        .command_preview_max_bytes
+        .unwrap_or_else(|| AuditConfig::default().command_preview_max_bytes);
+    if !(1..=MAX_COMMAND_PREVIEW_BYTES).contains(&command_preview_max_bytes) {
+        return Err(format!(
+            "audit.commandPreviewMaxBytes must be between 1 and {MAX_COMMAND_PREVIEW_BYTES}"
+        ));
+    }
+    if include_command_preview && log_file.is_none() {
+        return Err("audit command previews require audit.logFile or --audit <FILE>".to_string());
+    }
+
+    let mut redact_env = file.redact_env.unwrap_or_default();
+    redact_env.extend(cli.audit_redact_env.iter().cloned());
+    for name in &redact_env {
+        if !valid_env_name(name) {
+            return Err(format!(
+                "audit.redactEnv contains an invalid environment-variable name: {name}"
+            ));
+        }
+    }
+    redact_env.sort();
+    redact_env.dedup();
+
+    Ok(AuditConfig {
+        log_file,
+        include_command_preview,
+        command_preview_max_bytes,
+        redact_env,
+    })
+}
+
+/// Load and merge config. Errors are returned as strings for the caller to
+/// print and exit on, mirroring the TS which validates and `process.exit`s.
+pub fn load_config(cli: Cli) -> Result<AppConfig, String> {
+    let work_dir = resolve_cli_work_dir(&cli)?;
+    let mut file = load_file_config(&cli, true)?;
+    let project_clone_dir = resolve_project_clone_dir(
+        &work_dir,
+        cli.project_clone_dir.as_deref(),
+        file.project_clone_dir.as_deref(),
+    )?;
+    let conversation_auth_token = file.conversation_auth_token.take();
+    if let Some(token) = conversation_auth_token.as_deref() {
+        validate_conversation_auth_token(token)?;
+    }
+    let conversation_auth_token = conversation_auth_token.map(ConversationAuthToken::from);
+
+    let mut tree = default_tree();
+    if let Some(t) = file.tree.take() {
+        if let Some(d) = t.default_depth {
+            tree.default_depth = d;
+        }
+        if let Some(ig) = t.ignore {
+            tree.ignore = ig;
+        }
+    }
+
+    let mut command = default_command();
+    if let Some(c) = file.command.take() {
+        if let Some(d) = c.default_timeout {
+            command.default_timeout = d;
+        }
+        if let Some(m) = c.max_timeout {
+            command.max_timeout = m;
+        }
+    }
+
+    let mut exec = default_exec();
+    if let Some(e) = file.exec.take() {
+        if let Some(m) = e.mode {
+            exec.mode = m;
+        }
+        if let Some(x) = e.extra_allowed_commands {
+            exec.extra_allowed_commands = x;
+        }
+        if let Some(allow) = e.allow_project_build_executables {
+            exec.allow_project_build_executables = allow;
+        }
+        if let Some(allow) = e.allow_simple_command_substitution {
+            exec.allow_simple_command_substitution = allow;
+        }
+        if let Some(s) = e.max_sessions {
+            exec.max_sessions = s;
+        }
+        if e.default_shell.is_some() {
+            exec.default_shell = e.default_shell;
+        }
+        if let Some(idle) = e.idle_timeout_ms {
+            exec.idle_timeout_ms = idle;
+        }
+    }
+
+    let project_catalog = resolve_project_catalog(&mut file);
+    let mcp_servers = resolve_mcp_servers(&mut file, &cli)?;
+    let openai_tunnel = resolve_openai_tunnel(file.openai_tunnel, &cli)?;
+    let tool_logging = resolve_tool_logging(file.tool_logging, &cli)?;
+    let audit = resolve_audit(file.audit, &cli)?;
+    let worktrees = resolve_worktree_config(file.worktrees.take(), &cli);
+    let api_key = cli.api_key.or(file.api_key);
+    if api_key.is_some() && openai_tunnel.is_some() {
+        return Err(
+            "apiKey/--api-key cannot be combined with openaiTunnel: native tunnel mode generates a private per-process bearer for the loopback MCP hop"
+                .into(),
+        );
+    }
+
+    let artifact_ingress = file.artifact_ingress.unwrap_or_default();
+    artifact_ingress.validate()?;
+    let artifact_egress = file.artifact_egress.unwrap_or_default();
+    artifact_egress.validate()?;
+    let mut output = file.output.unwrap_or_default();
+    output.validate()?;
+    let mut perf=file.performance.unwrap_or_default();
+    apply_performance_overrides(cli.performance_overrides.as_deref(), &mut perf, &mut output)?;
+    output.validate()?;
+    perf.tuning.validate()?;
+    let requested=crate::types::ScanScheduler::new(perf.scan_slots)?.slots();
+    let scan_scheduler=crate::types::ScanScheduler::new(Some(perf.tuning.apply_profile(requested,&mut output)))?;
+    let inspection_profiles=file.inspection_profiles.unwrap_or_default();
+    if inspection_profiles.len()>32{return Err("At most 32 inspectionProfiles are allowed".into())}
+    let mut profile_names=std::collections::HashSet::new();
+    for profile in &inspection_profiles{
+        profile.validate()?;
+        if !profile_names.insert(&profile.name){return Err("Duplicate inspection profile name".into())}
+    }
+
+    let mut memory=file.memory.unwrap_or_default();
+    if let Some(access)=cli.transcript_access{memory.transcripts_enabled=Some(access);}
+    if let Some(access)=cli.automatic_semantic_recall{memory.automatic_semantic_recall=Some(access);}
+    Ok(AppConfig {
+        inspection_snapshots: None,
+        work_dir,
+        multi_project: cli.multi_project || file.multi_project.unwrap_or(false),
+        project_clone_dir,
+        project_catalog,
+        worktrees,
+        api_key,
+        conversation_auth_token,
+        port: cli.port.or(file.port).unwrap_or(3000),
+        listen_loopback: cli.listen_loopback || file.listen_loopback.unwrap_or(false),
+        allowed_commands: file
+            .allowed_commands
+            .unwrap_or_else(default_allowed_commands),
+        tree,
+        command,
+        exec,
+        project_doc: file.project_doc.unwrap_or_default(),
+        output,
+        scan_scheduler,
+        performance:perf.tuning,
+        inspection_profiles,
+        review: file.review.unwrap_or_default(),
+        artifact_ingress,
+        artifact_egress,
+        memory,
+        skills: file.skills.unwrap_or_default(),
+        ignore: file.ignore.unwrap_or_default(),
+        tool_logging,
+        audit,
+        allowed_hosts: file.allowed_hosts.unwrap_or_default(),
+        openai_tunnel,
+        mcp_servers,
+        generated_skills_dir: None,
+    })
+}
+
+/// A local history operation needs only the same project identity and
+/// memory policy as the server. Do not discover downstream MCP servers,
+/// initialize a tunnel, or resolve unrelated execution settings.
+pub fn load_context_history_config(cli:&Cli)->Result<AppConfig,String>{
+    let work_dir=resolve_cli_work_dir(cli)?;
+    let file=load_file_config(cli,false)?;
+    let mut cfg=default_config(work_dir);
+    cfg.multi_project=cli.multi_project||file.multi_project.unwrap_or(false);
+    cfg.memory=file.memory.unwrap_or_default();
+    if let Some(access)=cli.transcript_access{cfg.memory.transcripts_enabled=Some(access);}
+    if let Some(access)=cli.automatic_semantic_recall{cfg.memory.automatic_semantic_recall=Some(access);}
+    Ok(cfg)
+}
+
+pub fn load_project_catalog_for_cli(cli: &Cli) -> Result<ProjectCatalog, String> {
+    let work_dir = resolve_cli_work_dir(cli)?;
+    let mut file = load_file_config(cli, false)?;
+    let project_catalog = resolve_project_catalog(&mut file);
+    let codex_path = if project_catalog.codex_config.enabled {
+        Some(codex_config_path()?)
+    } else {
+        None
+    };
+    discover_project_catalog_at(&work_dir, &project_catalog, codex_path.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn imported_server() -> McpServerSpec {
+        McpServerSpec {
+            command: Some("codex-server".to_string()),
+            args: vec!["--stdio".to_string()],
+            env: HashMap::from([("TOKEN".to_string(), "secret".to_string())]),
+            cwd: Some("/codex/cwd".to_string()),
+            disabled: true,
+            transport: None,
+            url: None,
+            bearer_token_env_var: None,
+            http_headers: HashMap::new(),
+            env_http_headers: HashMap::new(),
+            startup_timeout_sec: None,
+            tool_timeout_sec: None,
+            tools: Some(vec!["read".to_string()]),
+            disabled_tools: Some(vec!["write".to_string()]),
+            mode: None,
+            provenance: crate::types::McpServerProvenance::CodexConfig,
+        }
+    }
+
+    fn cli(work_dir: &Path, config: &Path) -> Cli {
+        Cli {
+            verbose: 0,
+            log_tool_payloads: None,
+            tool_log_level: None,
+            tool_log_max_request_bytes: None,
+            tool_log_max_response_bytes: None,
+            tool_log_redact_env: Vec::new(),
+            command: None,
+            work_dir: Some(work_dir.to_string_lossy().into_owned()),
+            multi_project: false,
+            project_clone_dir: None,
+            worktree_mode: None,
+            worktree_root: None,
+            port: None,
+            listen_loopback: false,
+            api_key: None,
+            config: Some(config.to_string_lossy().into_owned()),
+            check_config: false,
+            require_authentication: false,
+            performance_overrides: None,
+            transcript_access: None,
+            automatic_semantic_recall: None,
+            codex_cli: false,
+            audit_log: None,
+            audit_command_preview: false,
+            audit_redact_env: Vec::new(),
+            openai_tunnel_id: None,
+            openai_tunnel_api_key_ref: None,
+            openai_tunnel_client: None,
+            openai_tunnel_organization_id: None,
+        }
+    }
+
+    #[test]
+    fn config_path_precedence_is_cli_env_user_legacy_then_defaults() {
+        let root = tempfile::tempdir().unwrap();
+        let current_dir = root.path().join("cwd");
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&current_dir).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let user_path = user_config_path(&home);
+        std::fs::create_dir_all(user_path.parent().unwrap()).unwrap();
+        std::fs::write(&user_path, "{}").unwrap();
+        let legacy_path = current_dir.join(CONFIG_FILE_NAME);
+        std::fs::write(&legacy_path, "{}").unwrap();
+
+        let selected = select_config_path_with(
+            Some("cli.json"),
+            Some(OsStr::new("env.json")),
+            &current_dir,
+            Some(&home),
+        );
+        assert_eq!(selected.source, ConfigPathSource::CommandLine);
+        assert_eq!(
+            selected.path.as_deref(),
+            Some(current_dir.join("cli.json").as_path())
+        );
+
+        let selected = select_config_path_with(
+            None,
+            Some(OsStr::new("env.json")),
+            &current_dir,
+            Some(&home),
+        );
+        assert_eq!(selected.source, ConfigPathSource::Environment);
+        assert_eq!(
+            selected.path.as_deref(),
+            Some(current_dir.join("env.json").as_path())
+        );
+
+        let selected =
+            select_config_path_with(None, Some(OsStr::new("")), &current_dir, Some(&home));
+        assert_eq!(selected.source, ConfigPathSource::User);
+        assert_eq!(selected.path.as_deref(), Some(user_path.as_path()));
+
+        let selected = select_config_path_with(None, None, &current_dir, Some(&home));
+        assert_eq!(selected.source, ConfigPathSource::User);
+        assert_eq!(selected.path.as_deref(), Some(user_path.as_path()));
+
+        std::fs::remove_file(&user_path).unwrap();
+        let selected = select_config_path_with(None, None, &current_dir, Some(&home));
+        assert_eq!(selected.source, ConfigPathSource::LegacyWorkingDirectory);
+        assert_eq!(selected.path.as_deref(), Some(legacy_path.as_path()));
+        assert_eq!(selected.user_path.as_deref(), Some(user_path.as_path()));
+
+        std::fs::remove_file(&legacy_path).unwrap();
+        let selected = select_config_path_with(None, None, &current_dir, Some(&home));
+        assert_eq!(selected.source, ConfigPathSource::User);
+        assert_eq!(selected.path.as_deref(), Some(user_path.as_path()));
+
+        let selected = select_config_path_with(None, None, &current_dir, None);
+        assert_eq!(selected.source, ConfigPathSource::Defaults);
+        assert!(selected.path.is_none());
+
+        let selected = select_config_path_with(None, None, &current_dir, Some(Path::new("")));
+        assert_eq!(selected.source, ConfigPathSource::Defaults);
+        assert!(selected.path.is_none());
+    }
+
+    #[test]
+    fn quickstart_defaults_to_user_config_but_honors_explicit_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let current_dir = root.path().join("cwd");
+        let home = root.path().join("home");
+
+        let selected =
+            config_path_for_quickstart_with(None, None, &current_dir, Some(&home)).unwrap();
+        assert_eq!(selected.path, user_config_path(&home));
+        assert!(!selected.explicit);
+
+        let selected = config_path_for_quickstart_with(
+            None,
+            Some(OsStr::new("env.json")),
+            &current_dir,
+            Some(&home),
+        )
+        .unwrap();
+        assert_eq!(selected.path, current_dir.join("env.json"));
+        assert!(selected.explicit);
+
+        let selected = config_path_for_quickstart_with(
+            Some("cli.json"),
+            Some(OsStr::new("env.json")),
+            &current_dir,
+            Some(&home),
+        )
+        .unwrap();
+        assert_eq!(selected.path, current_dir.join("cli.json"));
+        assert!(selected.explicit);
+
+        let selected = config_path_for_quickstart_with(
+            Some(user_config_path(&home).to_str().unwrap()),
+            None,
+            &current_dir,
+            Some(&home),
+        )
+        .unwrap();
+        assert_eq!(selected.path, user_config_path(&home));
+        assert!(selected.explicit);
+
+        assert!(
+            config_path_for_quickstart_with(None, None, &current_dir, None)
+                .unwrap_err()
+                .contains(CODEX_FREE_CONFIG_ENV)
+        );
+        assert!(
+            config_path_for_quickstart_with(None, None, &current_dir, Some(Path::new("")))
+                .unwrap_err()
+                .contains(CODEX_FREE_CONFIG_ENV)
+        );
+    }
+
+    #[test]
+    fn cli_parses_verbose_tool_logging_and_audit_controls() {
+        let parsed = Cli::try_parse_from([
+            "codex-free",
+            "-vv",
+            "--log-tool-payloads=requests",
+            "--tool-log-level",
+            "warn",
+            "--tool-log-max-request-bytes",
+            "1536",
+            "--tool-log-max-response-bytes",
+            "3072",
+            "--tool-log-redact-env",
+            "MCP_SECRET",
+            "--work-dir",
+            "/tmp/project",
+            "--audit-log",
+            "/tmp/audit.jsonl",
+            "--audit-command-preview",
+            "--audit-redact-env",
+            "GITHUB_TOKEN",
+            "--audit-redact-env",
+            "CUSTOM_SECRET",
+        ])
+        .unwrap();
+
+        assert_eq!(parsed.verbose, 2);
+        assert_eq!(parsed.log_tool_payloads, Some(ToolLogMode::Requests));
+        assert_eq!(parsed.tool_log_level, Some(ToolLogLevel::Warn));
+        assert_eq!(parsed.tool_log_max_request_bytes, Some(1536));
+        assert_eq!(parsed.tool_log_max_response_bytes, Some(3072));
+        assert_eq!(parsed.tool_log_redact_env, ["MCP_SECRET"]);
+        assert_eq!(parsed.audit_log.as_deref(), Some("/tmp/audit.jsonl"));
+        assert!(parsed.audit_command_preview);
+        assert_eq!(parsed.audit_redact_env, ["GITHUB_TOKEN", "CUSTOM_SECRET"]);
+    }
+
+    #[test]
+    fn legacy_log_tool_calls_alias_remains_non_payload_verbose_mode() {
+        let parsed = Cli::try_parse_from([
+            "codex-free",
+            "--log-tool-calls",
+            "--work-dir",
+            "/tmp/project",
+        ])
+        .unwrap();
+
+        assert_eq!(parsed.verbose, 1);
+        assert_eq!(parsed.log_tool_payloads, None);
+    }
+
+    #[test]
+    fn log_tool_payloads_without_a_mode_defaults_to_all() {
+        let parsed = Cli::try_parse_from([
+            "codex-free",
+            "--log-tool-payloads",
+            "--work-dir",
+            "/tmp/project",
+        ])
+        .unwrap();
+
+        assert_eq!(parsed.verbose, 0);
+        assert_eq!(parsed.log_tool_payloads, Some(ToolLogMode::All));
+    }
+
+    #[test]
+    fn project_clone_dir_defaults_to_the_access_root_and_accepts_an_inner_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let access = root.path().join("projects");
+        let clones = access.join("cloned");
+        std::fs::create_dir_all(&clones).unwrap();
+
+        let default_path = root.path().join("default.json");
+        std::fs::write(&default_path, r#"{"codexMcp":{"enabled":false}}"#).unwrap();
+        let default = load_config(cli(&access, &default_path)).unwrap();
+        assert_eq!(default.project_clone_dir, access);
+
+        let nested_path = root.path().join("nested.json");
+        std::fs::write(
+            &nested_path,
+            r#"{"codexMcp":{"enabled":false},"projectCloneDir":"cloned"}"#,
+        )
+        .unwrap();
+        let nested = load_config(cli(&access, &nested_path)).unwrap();
+        assert_eq!(
+            nested.project_clone_dir,
+            std::fs::canonicalize(clones).unwrap()
+        );
+    }
+
+    #[test]
+    fn project_clone_dir_cli_overrides_file_and_cannot_escape_the_access_root() {
+        let root = tempfile::tempdir().unwrap();
+        let access = root.path().join("projects");
+        let file_dir = access.join("from-file");
+        let cli_dir = access.join("from-cli");
+        let outside = root.path().join("outside");
+        for directory in [&file_dir, &cli_dir, &outside] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let config_path = root.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            r#"{"codexMcp":{"enabled":false},"projectCloneDir":"from-file"}"#,
+        )
+        .unwrap();
+
+        let mut args = cli(&access, &config_path);
+        args.project_clone_dir = Some(cli_dir.to_string_lossy().into_owned());
+        let config = load_config(args).unwrap();
+        assert_eq!(
+            config.project_clone_dir,
+            std::fs::canonicalize(cli_dir).unwrap()
+        );
+
+        let outside_path = root.path().join("outside.json");
+        std::fs::write(
+            &outside_path,
+            r#"{"codexMcp":{"enabled":false},"projectCloneDir":"../outside"}"#,
+        )
+        .unwrap();
+        let error = load_config(cli(&access, &outside_path)).unwrap_err();
+        assert!(error.contains("must resolve inside"), "{error}");
+    }
+
+    #[test]
+    fn loads_conversation_auth_token_from_the_config_file() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("config.json");
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        std::fs::write(
+            &config_path,
+            serde_json::to_vec(&json!({
+                "codexMcp": { "enabled": false },
+                "conversationAuthToken": token
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let config = load_config(cli(root.path(), &config_path)).unwrap();
+
+        assert_eq!(config.conversation_auth_token.as_deref(), Some(token));
+        let debug = format!("{config:?}");
+        assert!(debug.contains("conversation_auth_token: Some(<redacted>)"));
+        assert!(!debug.contains(token));
+    }
+
+    #[test]
+    fn rejects_malformed_conversation_auth_tokens() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            r#"{"codexMcp":{"enabled":false},"conversationAuthToken":"too short"}"#,
+        )
+        .unwrap();
+
+        let error = load_config(cli(root.path(), &config_path)).unwrap_err();
+
+        assert!(error.contains("conversationAuthToken"));
+    }
+
+    #[test]
+    fn tool_logging_cli_overrides_file_limits_and_extends_redactions() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            serde_json::to_vec(&json!({
+                "codexMcp": { "enabled": false },
+                "toolLogging": {
+                    "mode": "responses",
+                    "level": "debug",
+                    "maxRequestBytes": 1024,
+                    "maxResponseBytes": 2048,
+                    "redactEnv": ["FILE_SECRET"]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut args = cli(root.path(), &config_path);
+        args.log_tool_payloads = Some(ToolLogMode::All);
+        args.tool_log_level = Some(ToolLogLevel::Error);
+        args.tool_log_max_request_bytes = Some(4096);
+        args.tool_log_redact_env = vec!["CLI_SECRET".to_string(), "FILE_SECRET".to_string()];
+
+        let config = load_config(args).unwrap();
+        assert_eq!(config.tool_logging.mode, ToolLogMode::All);
+        assert_eq!(config.tool_logging.level, ToolLogLevel::Error);
+        assert_eq!(config.tool_logging.max_request_bytes, 4096);
+        assert_eq!(config.tool_logging.max_response_bytes, 2048);
+        assert_eq!(
+            config.tool_logging.redact_env,
+            ["CLI_SECRET", "FILE_SECRET"]
+        );
+    }
+
+    #[test]
+    fn tool_logging_payload_limits_are_bounded() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            r#"{"codexMcp":{"enabled":false},"toolLogging":{"maxResponseBytes":65537}}"#,
+        )
+        .unwrap();
+
+        let error = load_config(cli(root.path(), &config_path)).unwrap_err();
+        assert!(error.contains("toolLogging.maxResponseBytes"), "{error}");
+
+        std::fs::write(
+            &config_path,
+            r#"{"codexMcp":{"enabled":false},"toolLogging":{"maxRequestBytes":0}}"#,
+        )
+        .unwrap();
+        let error = load_config(cli(root.path(), &config_path)).unwrap_err();
+        assert!(error.contains("toolLogging.maxRequestBytes"), "{error}");
+
+        std::fs::write(
+            &config_path,
+            r#"{"codexMcp":{"enabled":false},"toolLogging":{"maxRequestBytes":-1}}"#,
+        )
+        .unwrap();
+        let error = load_config(cli(root.path(), &config_path)).unwrap_err();
+        assert!(error.contains("invalid config file"), "{error}");
+    }
+
+    #[test]
+    fn cli_audit_settings_override_and_extend_file_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("config.json");
+        let file_log = root.path().join("from-file.jsonl");
+        let cli_log = root.path().join("from-cli.jsonl");
+        std::fs::write(
+            &config_path,
+            serde_json::to_vec(&json!({
+                "codexMcp": { "enabled": false },
+                "audit": {
+                    "logFile": file_log,
+                    "includeCommandPreview": false,
+                    "commandPreviewMaxBytes": 1024,
+                    "redactEnv": ["FILE_SECRET"]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut args = cli(root.path(), &config_path);
+        args.audit_log = Some(cli_log.to_string_lossy().into_owned());
+        args.audit_command_preview = true;
+        args.audit_redact_env = vec!["CLI_SECRET".to_string(), "FILE_SECRET".to_string()];
+
+        let config = load_config(args).unwrap();
+        assert_eq!(config.audit.log_file.as_deref(), Some(cli_log.as_path()));
+        assert!(config.audit.include_command_preview);
+        assert_eq!(config.audit.command_preview_max_bytes, 1024);
+        assert_eq!(config.audit.redact_env, ["CLI_SECRET", "FILE_SECRET"]);
+    }
+
+    #[test]
+    fn command_previews_require_an_audit_log() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            r#"{"codexMcp":{"enabled":false},"audit":{"includeCommandPreview":true}}"#,
+        )
+        .unwrap();
+
+        let error = load_config(cli(root.path(), &config_path)).unwrap_err();
+        assert!(error.contains("require audit.logFile"));
+    }
+
+    #[test]
+    fn local_entry_can_add_gateway_mode_without_repeating_launch_config() {
+        let imported = HashMap::from([("demo".to_string(), imported_server())]);
+        let explicit = HashMap::from([(
+            "demo".to_string(),
+            PartialMcpServerSpec {
+                mode: Some(McpToolExposure::Gateway),
+                disabled: Some(false),
+                ..Default::default()
+            },
+        )]);
+
+        let (merged, report) = merge_mcp_servers(imported, explicit);
+        let server = merged.get("demo").unwrap();
+        assert_eq!(server.command.as_deref(), Some("codex-server"));
+        assert_eq!(server.args, ["--stdio"]);
+        assert_eq!(server.env.get("TOKEN").map(String::as_str), Some("secret"));
+        assert_eq!(server.mode, Some(McpToolExposure::Gateway));
+        assert_eq!(server.exposure(), McpToolExposure::Gateway);
+        assert_eq!(
+            server.provenance,
+            crate::types::McpServerProvenance::CodexConfig
+        );
+        assert!(!server.disabled);
+        assert_eq!(report.len(), 1);
+    }
+
+    #[test]
+    fn exposure_defaults_are_selected_by_server_provenance() {
+        let explicit = McpServerSpec::default();
+        assert_eq!(explicit.exposure(), McpToolExposure::Direct);
+
+        let imported_config = imported_server();
+        assert_eq!(imported_config.exposure(), McpToolExposure::Catalog);
+
+        let imported_cli = McpServerSpec {
+            provenance: crate::types::McpServerProvenance::CodexCli,
+            ..Default::default()
+        };
+        assert_eq!(imported_cli.exposure(), McpToolExposure::Catalog);
+    }
+
+    #[test]
+    fn explicit_overlays_preserve_imported_catalog_default_unless_mode_is_set() {
+        let imported = HashMap::from([("demo".to_string(), imported_server())]);
+        let explicit = HashMap::from([(
+            "demo".to_string(),
+            PartialMcpServerSpec {
+                disabled: Some(false),
+                ..Default::default()
+            },
+        )]);
+        let (merged, _) = merge_mcp_servers(imported, explicit);
+        let server = merged.get("demo").unwrap();
+        assert_eq!(server.exposure(), McpToolExposure::Catalog);
+        assert_eq!(
+            server.provenance,
+            crate::types::McpServerProvenance::CodexConfig
+        );
+
+        let imported = HashMap::from([("demo".to_string(), imported_server())]);
+        let explicit = HashMap::from([(
+            "demo".to_string(),
+            PartialMcpServerSpec {
+                mode: Some(McpToolExposure::Direct),
+                ..Default::default()
+            },
+        )]);
+        let (merged, _) = merge_mcp_servers(imported, explicit);
+        assert_eq!(
+            merged.get("demo").unwrap().exposure(),
+            McpToolExposure::Direct
+        );
+    }
+
+    #[test]
+    fn standalone_explicit_server_keeps_the_historical_direct_default() {
+        let explicit = HashMap::from([(
+            "local".to_string(),
+            PartialMcpServerSpec {
+                command: Some("local-server".to_string()),
+                ..Default::default()
+            },
+        )]);
+        let (merged, _) = merge_mcp_servers(HashMap::new(), explicit);
+        let server = merged.get("local").unwrap();
+        assert_eq!(
+            server.provenance,
+            crate::types::McpServerProvenance::Explicit
+        );
+        assert_eq!(server.exposure(), McpToolExposure::Direct);
+    }
+
+    #[test]
+    fn explicit_command_replaces_imported_url_transport() {
+        let imported = HashMap::from([(
+            "demo".to_string(),
+            McpServerSpec {
+                transport: Some("streamable-http".to_string()),
+                url: Some("https://example.invalid/mcp".to_string()),
+                bearer_token_env_var: Some("TOKEN".to_string()),
+                http_headers: HashMap::from([("X-Static".to_string(), "value".to_string())]),
+                env_http_headers: HashMap::from([(
+                    "X-Secret".to_string(),
+                    "HEADER_TOKEN".to_string(),
+                )]),
+                ..Default::default()
+            },
+        )]);
+        let explicit = HashMap::from([(
+            "demo".to_string(),
+            PartialMcpServerSpec {
+                command: Some("local-server".to_string()),
+                ..Default::default()
+            },
+        )]);
+
+        let (merged, _) = merge_mcp_servers(imported, explicit);
+        let server = merged.get("demo").unwrap();
+        assert_eq!(server.command.as_deref(), Some("local-server"));
+        assert!(server.url.is_none());
+        assert!(server.transport.is_none());
+        assert!(server.bearer_token_env_var.is_none());
+        assert!(server.http_headers.is_empty());
+        assert!(server.env_http_headers.is_empty());
+    }
+
+    #[test]
+    fn explicit_url_replaces_imported_stdio_transport() {
+        let imported = HashMap::from([("demo".to_string(), imported_server())]);
+        let explicit = HashMap::from([(
+            "demo".to_string(),
+            PartialMcpServerSpec {
+                url: Some("https://example.invalid/mcp".to_string()),
+                bearer_token_env_var: Some("TOKEN".to_string()),
+                ..Default::default()
+            },
+        )]);
+
+        let (merged, _) = merge_mcp_servers(imported, explicit);
+        let server = merged.get("demo").unwrap();
+        assert!(server.command.is_none());
+        assert!(server.args.is_empty());
+        assert!(server.env.is_empty());
+        assert!(server.cwd.is_none());
+        assert_eq!(server.transport.as_deref(), Some("streamable-http"));
+        assert_eq!(server.bearer_token_env_var.as_deref(), Some("TOKEN"));
+    }
+
+    #[test]
+    fn explicit_incompatible_transport_fields_are_not_silently_discarded() {
+        let stdio = HashMap::from([(
+            "stdio".to_string(),
+            PartialMcpServerSpec {
+                command: Some("local-server".to_string()),
+                bearer_token_env_var: Some("TOKEN".to_string()),
+                ..Default::default()
+            },
+        )]);
+        let (merged, _) = merge_mcp_servers(HashMap::new(), stdio);
+        let server = merged.get("stdio").unwrap();
+        assert_eq!(server.command.as_deref(), Some("local-server"));
+        assert_eq!(server.bearer_token_env_var.as_deref(), Some("TOKEN"));
+
+        let http = HashMap::from([(
+            "http".to_string(),
+            PartialMcpServerSpec {
+                url: Some("https://example.invalid/mcp".to_string()),
+                args: Some(vec!["--stdio".to_string()]),
+                ..Default::default()
+            },
+        )]);
+        let (merged, _) = merge_mcp_servers(HashMap::new(), http);
+        let server = merged.get("http").unwrap();
+        assert_eq!(server.url.as_deref(), Some("https://example.invalid/mcp"));
+        assert_eq!(server.args, ["--stdio"]);
+    }
+
+    #[test]
+    fn json_config_accepts_partial_camel_case_overlay() {
+        let file: FileConfig = serde_json::from_str(
+            r#"{
+                "codexMcp": {
+                    "enabled": false,
+                    "useCli": false,
+                    "cliPath": "/opt/codex/bin/codex"
+                },
+                "mcpServers": {
+                    "demo": {
+                        "url": "https://example.invalid/mcp",
+                        "bearerTokenEnvVar": "TOKEN",
+                        "httpHeaders": { "X-Static": "public" },
+                        "envHttpHeaders": { "X-Secret": "SECRET_HEADER" },
+                        "startupTimeoutSec": 12.5,
+                        "toolTimeoutSec": 30,
+                        "mode": "gateway",
+                        "disabledTools": ["write"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let codex_mcp = file.codex_mcp.as_ref().unwrap();
+        assert!(!codex_mcp.enabled());
+        assert!(!codex_mcp.use_cli());
+        assert_eq!(codex_mcp.cli_path.as_deref(), Some("/opt/codex/bin/codex"));
+        let demo = file.mcp_servers.as_ref().unwrap().get("demo").unwrap();
+        assert_eq!(demo.url.as_deref(), Some("https://example.invalid/mcp"));
+        assert_eq!(demo.bearer_token_env_var.as_deref(), Some("TOKEN"));
+        assert_eq!(
+            demo.http_headers
+                .as_ref()
+                .unwrap()
+                .get("X-Static")
+                .map(String::as_str),
+            Some("public")
+        );
+        assert_eq!(demo.startup_timeout_sec, Some(12.5));
+        assert_eq!(demo.tool_timeout_sec, Some(30.0));
+        assert_eq!(demo.mode, Some(McpToolExposure::Gateway));
+        assert_eq!(
+            demo.disabled_tools.as_deref(),
+            Some(&["write".to_string()][..])
+        );
+        assert!(demo.command.is_none());
+    }
+
+    #[test]
+    fn codex_cli_flag_marks_cli_discovery_as_required() {
+        let parsed = Cli::try_parse_from(["codex-free", "--work-dir", ".", "--codex-cli"]).unwrap();
+        assert!(parsed.codex_cli);
+    }
+
+    #[test]
+    fn automatic_cli_failure_falls_back_but_explicit_flag_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let codex_config = root.path().join("config.toml");
+        std::fs::write(
+            &codex_config,
+            "[mcp_servers.global]\ncommand = \"global-server\"\n",
+        )
+        .unwrap();
+        let missing_cli = root.path().join("missing-codex-cli").into_os_string();
+
+        let mut automatic_file = FileConfig {
+            codex_mcp: Some(CodexMcpConfig {
+                enabled: Some(true),
+                use_cli: Some(true),
+                cli_path: None,
+            }),
+            ..Default::default()
+        };
+        let automatic = resolve_mcp_servers_from(
+            &mut automatic_file,
+            &cli(root.path(), &root.path().join("codex.config.json")),
+            Ok(codex_config.clone()),
+            Some(missing_cli.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            automatic
+                .get("global")
+                .and_then(|server| server.command.as_deref()),
+            Some("global-server")
+        );
+
+        let mut required_file = FileConfig {
+            codex_mcp: Some(CodexMcpConfig {
+                enabled: Some(false),
+                use_cli: Some(false),
+                cli_path: None,
+            }),
+            ..Default::default()
+        };
+        let mut required_cli = cli(root.path(), &root.path().join("codex.config.json"));
+        required_cli.codex_cli = true;
+        let error = resolve_mcp_servers_from(
+            &mut required_file,
+            &required_cli,
+            Ok(codex_config),
+            Some(missing_cli),
+        )
+        .unwrap_err();
+        assert!(error.contains("required by --codex-cli"));
+        assert!(error.contains("was not found"));
+    }
+
+    #[test]
+    fn use_cli_false_keeps_direct_import_without_starting_the_cli() {
+        let root = tempfile::tempdir().unwrap();
+        let codex_config = root.path().join("config.toml");
+        std::fs::write(
+            &codex_config,
+            "[mcp_servers.global]\ncommand = \"global-server\"\n",
+        )
+        .unwrap();
+        let mut file = FileConfig {
+            codex_mcp: Some(CodexMcpConfig {
+                enabled: Some(true),
+                use_cli: Some(false),
+                cli_path: None,
+            }),
+            ..Default::default()
+        };
+
+        let servers = resolve_mcp_servers_from(
+            &mut file,
+            &cli(root.path(), &root.path().join("codex.config.json")),
+            Ok(codex_config),
+            Some(root.path().join("missing-codex-cli").into_os_string()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            servers
+                .get("global")
+                .and_then(|server| server.command.as_deref()),
+            Some("global-server")
+        );
+    }
+
+    #[test]
+    fn project_catalog_config_is_independent_from_codex_mcp_discovery() {
+        let mut file: FileConfig = serde_json::from_str(
+            r#"{
+                "codexMcp": { "enabled": false },
+                "projectCatalog": {
+                    "codexConfig": {
+                        "enabled": true,
+                        "trustedOnly": false
+                    },
+                    "entries": [
+                        {
+                            "path": "codex-free",
+                            "name": "Codex Free",
+                            "aliases": ["bridge"],
+                            "description": "Rust MCP bridge"
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        assert!(!file.codex_mcp.as_ref().unwrap().enabled());
+        let catalog = resolve_project_catalog(&mut file);
+        assert!(catalog.codex_config.enabled);
+        assert!(!catalog.codex_config.trusted_only);
+        assert_eq!(catalog.entries.len(), 1);
+        assert_eq!(catalog.entries[0].path.as_deref(), Some("codex-free"));
+        assert_eq!(catalog.entries[0].aliases, ["bridge"]);
+    }
+
+    #[test]
+    fn projects_list_cli_accepts_global_options_after_the_subcommand() {
+        let parsed = Cli::try_parse_from([
+            "codex-free",
+            "projects",
+            "list",
+            "--work-dir",
+            "/tmp/projects",
+            "--config",
+            "/tmp/config.json",
+            "--query",
+            "bridge",
+            "--json",
+        ])
+        .unwrap();
+
+        assert_eq!(parsed.work_dir.as_deref(), Some("/tmp/projects"));
+        assert_eq!(parsed.config.as_deref(), Some("/tmp/config.json"));
+        let Some(CliCommand::Projects {
+            command: ProjectsCommand::List(args),
+        }) = parsed.command
+        else {
+            panic!("projects list subcommand was not parsed");
+        };
+        assert_eq!(args.query.as_deref(), Some("bridge"));
+        assert!(args.json);
+    }
+
+    #[test]
+    fn existing_server_cli_syntax_remains_valid() {
+        let parsed = Cli::try_parse_from([
+            "codex-free",
+            "--work-dir",
+            "/tmp/project",
+            "--multi-project",
+            "--port",
+            "4000",
+        ])
+        .unwrap();
+
+        assert!(parsed.command.is_none());
+        assert_eq!(parsed.work_dir.as_deref(), Some("/tmp/project"));
+        assert!(parsed.multi_project);
+        assert_eq!(parsed.port, Some(4000));
+    }
+
+    #[test]
+    fn catalogue_cli_loading_does_not_validate_unrelated_tunnel_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let config_path = root.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            r#"{
+                "openaiTunnel": {
+                    "tunnelId": "not-a-valid-tunnel-id",
+                    "apiKeyRef": "literal-secret"
+                },
+                "projectCatalog": {
+                    "codexConfig": { "enabled": false },
+                    "entries": [{ "path": "project" }]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let catalog = load_project_catalog_for_cli(&cli(root.path(), &config_path)).unwrap();
+        assert_eq!(catalog.projects.len(), 1);
+        assert_eq!(catalog.projects[0].selector, "project");
+    }
+
+    #[test]
+    fn review_config_accepts_an_empty_block_and_camel_case_override() {
+        let empty: FileConfig = serde_json::from_str(r#"{"review":{}}"#).unwrap();
+        assert_eq!(
+            empty.review.unwrap().max_patch_bytes,
+            crate::types::DEFAULT_REVIEW_MAX_PATCH_BYTES
+        );
+
+        let configured: FileConfig =
+            serde_json::from_str(r#"{"review":{"maxPatchBytes":1234}}"#).unwrap();
+        assert_eq!(configured.review.unwrap().max_patch_bytes, 1234);
+    }
+
+    #[test]
+    fn performance_config_resolves_and_rejects_invalid_slots() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.json");
+        std::fs::write(&path,r#"{"performance":{"scanSlots":3}}"#).unwrap();
+        assert_eq!(load_config(cli(root.path(),&path)).unwrap().scan_scheduler.slots(),3);
+        for slots in [0,33] {
+            std::fs::write(&path,format!(r#"{{"performance":{{"scanSlots":{slots}}}}}"#)).unwrap();
+            assert!(load_config(cli(root.path(),&path)).unwrap_err().contains("performance.scanSlots"));
+        }
+    }
+    #[test]
+    fn workload_presets_cap_configured_limits_without_raising_them(){
+        let root=tempfile::tempdir().unwrap();let path=root.path().join("config.json");
+        std::fs::write(&path,r#"{"performance":{"scanSlots":12,"workloadProfile":"lightweight","batchJobs":6,"readJobs":8,"lspIdleMax":3},"output":{"maxToolOutputTokens":65536,"toolDefaultTokens":{"grep":32768}}}"#).unwrap();
+        let cfg=load_config(cli(root.path(),&path)).unwrap();
+        assert_eq!(cfg.scan_scheduler.slots(),4);assert_eq!(cfg.performance.batch_jobs,2);assert_eq!(cfg.performance.read_jobs,4);assert_eq!(cfg.performance.lsp_idle_max,1);assert_eq!(cfg.output.max_tool_output_tokens,Some(16384));assert_eq!(cfg.output.tool_default_tokens["grep"],16384);
+    }
+
+    #[test]
+    fn launch_overrides_are_typed_bounded_and_do_not_rewrite_config() {
+        let root=tempfile::tempdir().unwrap();
+        let path=root.path().join("config.json");
+        let original=r#"{"performance":{"scanSlots":8},"output":{"maxToolOutputTokens":65536,"toolDefaultTokens":{"grep":32768}}}"#;
+        std::fs::write(&path,original).unwrap();
+        let mut args=cli(root.path(),&path);
+        args.performance_overrides=Some(r#"{"workloadProfile":"lightweight","scanSlots":12,"batchJobs":8,"maxToolOutputTokens":8192}"#.into());
+        let cfg=load_config(args).unwrap();
+        assert_eq!(cfg.scan_scheduler.slots(),4);
+        assert_eq!(cfg.performance.batch_jobs,2);
+        assert_eq!(cfg.output.max_tool_output_tokens,Some(8192));
+        assert_eq!(cfg.output.tool_default_tokens["grep"],8192);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(),original);
+        for invalid in [r#"{"scanSlots":0}"#,r#"{"maxToolOutputTokens":65537}"#,r#"{"apiKey":"secret"}"#,r#"{"batchJobs":"eight"}"#] {
+            let mut args=cli(root.path(),&path);
+            args.performance_overrides=Some(invalid.into());
+            assert!(load_config(args).is_err());
+        }
+    }
+
+    #[test]
+    fn output_config_accepts_model_output_token_override() {
+        let configured: FileConfig =
+            serde_json::from_str(r#"{"output":{"maxToolOutputTokens":1234,"maxEntries":7}}"#)
+                .unwrap();
+        let output = configured.output.unwrap();
+        assert_eq!(output.max_tool_output_tokens, Some(1234));
+        assert_eq!(output.max_entries, Some(7));
+    }
+
+    #[test]
+    fn output_config_rejects_zero_model_output_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("config.json");
+        std::fs::write(&config_path, r#"{"output":{"maxToolOutputTokens":0}}"#).unwrap();
+        let error = load_config(cli(root.path(), &config_path)).unwrap_err();
+        assert!(
+            error.contains("maxToolOutputTokens must be positive"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn artifact_ingress_config_accepts_defaults_and_camel_case_overrides() {
+        let empty: FileConfig = serde_json::from_str(r#"{"artifactIngress":{}}"#).unwrap();
+        let empty = empty.artifact_ingress.unwrap();
+        assert!(empty.enabled);
+        assert_eq!(
+            empty.max_file_bytes,
+            crate::types::DEFAULT_ARTIFACT_MAX_FILE_BYTES
+        );
+
+        let configured: FileConfig = serde_json::from_str(
+            r#"{
+                "artifactIngress": {
+                    "enabled": false,
+                    "maxFileBytes": 4096,
+                    "requestTimeoutMs": 5000,
+                    "idleTimeoutMs": 1000,
+                    "maxRedirects": 1,
+                    "maxConcurrentDownloads": 4
+                }
+            }"#,
+        )
+        .unwrap();
+        let configured = configured.artifact_ingress.unwrap();
+        assert!(!configured.enabled);
+        assert_eq!(configured.max_file_bytes, 4096);
+        assert_eq!(configured.request_timeout_ms, 5000);
+        assert_eq!(configured.idle_timeout_ms, 1000);
+        assert_eq!(configured.max_redirects, 1);
+        assert_eq!(configured.max_concurrent_downloads, 4);
+    }
+
+    #[test]
+    fn artifact_ingress_config_rejects_unsafe_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("config.json");
+        for (json, expected) in [
+            (
+                r#"{"artifactIngress":{"maxFileBytes":0}}"#,
+                "maxFileBytes must be positive",
+            ),
+            (
+                r#"{"artifactIngress":{"requestTimeoutMs":0}}"#,
+                "requestTimeoutMs must be positive",
+            ),
+            (
+                r#"{"artifactIngress":{"requestTimeoutMs":100,"idleTimeoutMs":101}}"#,
+                "idleTimeoutMs",
+            ),
+            (r#"{"artifactIngress":{"maxRedirects":11}}"#, "maxRedirects"),
+            (
+                r#"{"artifactIngress":{"maxConcurrentDownloads":0}}"#,
+                "maxConcurrentDownloads",
+            ),
+        ] {
+            std::fs::write(&config_path, json).unwrap();
+            let error = load_config(cli(root.path(), &config_path)).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn artifact_egress_config_accepts_defaults_and_camel_case_overrides() {
+        let empty: FileConfig = serde_json::from_str(r#"{"artifactEgress":{}}"#).unwrap();
+        let empty = empty.artifact_egress.unwrap();
+        assert!(empty.enabled);
+        assert_eq!(
+            empty.max_file_bytes,
+            crate::types::DEFAULT_ARTIFACT_EGRESS_MAX_FILE_BYTES
+        );
+        assert_eq!(
+            empty.max_cached_bytes,
+            crate::types::DEFAULT_ARTIFACT_EGRESS_MAX_CACHED_BYTES
+        );
+        assert_eq!(
+            empty.max_references,
+            crate::types::DEFAULT_ARTIFACT_EGRESS_MAX_REFERENCES
+        );
+        assert_eq!(
+            empty.reference_ttl_ms,
+            crate::types::DEFAULT_ARTIFACT_EGRESS_REFERENCE_TTL_MS
+        );
+
+        let configured: FileConfig = serde_json::from_str(
+            r#"{
+                "artifactEgress": {
+                    "enabled": false,
+                    "maxFileBytes": 4096,
+                    "maxCachedBytes": 8192,
+                    "maxReferences": 4,
+                    "referenceTtlMs": 5000
+                }
+            }"#,
+        )
+        .unwrap();
+        let configured = configured.artifact_egress.unwrap();
+        assert!(!configured.enabled);
+        assert_eq!(configured.max_file_bytes, 4096);
+        assert_eq!(configured.max_cached_bytes, 8192);
+        assert_eq!(configured.max_references, 4);
+        assert_eq!(configured.reference_ttl_ms, 5000);
+    }
+
+    #[test]
+    fn artifact_egress_config_rejects_unsafe_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("config.json");
+        for (json, expected) in [
+            (
+                r#"{"artifactEgress":{"maxFileBytes":0}}"#,
+                "maxFileBytes must be positive",
+            ),
+            (
+                r#"{"artifactEgress":{"maxFileBytes":4096,"maxCachedBytes":4095}}"#,
+                "maxCachedBytes must be at least maxFileBytes",
+            ),
+            (
+                r#"{"artifactEgress":{"maxReferences":0}}"#,
+                "maxReferences must be between 1 and 1024",
+            ),
+            (
+                r#"{"artifactEgress":{"referenceTtlMs":0}}"#,
+                "referenceTtlMs must be positive",
+            ),
+        ] {
+            std::fs::write(&config_path, json).unwrap();
+            let error = load_config(cli(root.path(), &config_path)).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn loads_native_tunnel_with_a_secret_reference_default() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            r#"{"codexMcp":{"useCli":false},"openaiTunnel":{"tunnelId":"tunnel_0123456789abcdef0123456789abcdef"}}"#,
+        )
+        .unwrap();
+
+        let config = load_config(cli(root.path(), &config_path)).unwrap();
+        let tunnel = config.openai_tunnel.unwrap();
+        assert_eq!(tunnel.tunnel_id, "tunnel_0123456789abcdef0123456789abcdef");
+        assert_eq!(tunnel.api_key_ref, "env:CONTROL_PLANE_API_KEY");
+        assert!(tunnel.client_path.is_none());
+    }
+
+    #[test]
+    fn rejects_literal_tunnel_api_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            r#"{"codexMcp":{"useCli":false},"openaiTunnel":{"tunnelId":"tunnel_0123456789abcdef0123456789abcdef","apiKeyRef":"sk-literal-secret-value"}}"#,
+        )
+        .unwrap();
+
+        let error = load_config(cli(root.path(), &config_path)).unwrap_err();
+        assert!(error.contains("literal API keys are rejected"));
+    }
+
+    #[test]
+    fn rejects_local_bearer_auth_in_native_tunnel_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            r#"{"codexMcp":{"useCli":false},"apiKey":"local-token","openaiTunnel":{"tunnelId":"tunnel_0123456789abcdef0123456789abcdef"}}"#,
+        )
+        .unwrap();
+
+        let error = load_config(cli(root.path(), &config_path)).unwrap_err();
+        assert!(error.contains("cannot be combined with openaiTunnel"));
+    }
+
+    #[test]
+    fn cli_tunnel_fields_override_the_file() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            r#"{"codexMcp":{"useCli":false},"openaiTunnel":{"tunnelId":"tunnel_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","apiKeyRef":"env:OLD_KEY"}}"#,
+        )
+        .unwrap();
+        let mut args = cli(root.path(), &config_path);
+        args.openai_tunnel_id = Some("tunnel_0123456789abcdef0123456789abcdef".to_string());
+        args.openai_tunnel_api_key_ref = Some("env:NEW_KEY".to_string());
+        args.openai_tunnel_client = Some("bin/tunnel-client".to_string());
+
+        let config = load_config(args).unwrap();
+        let tunnel = config.openai_tunnel.unwrap();
+        assert_eq!(tunnel.api_key_ref, "env:NEW_KEY");
+        assert_eq!(
+            tunnel.client_path.unwrap(),
+            std::env::current_dir().unwrap().join("bin/tunnel-client")
+        );
+    }
+
+    #[test]
+    fn validates_the_native_tunnel_id_shape() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            r#"{"codexMcp":{"useCli":false},"openaiTunnel":{"tunnelId":"tunnel_NOT_HEX"}}"#,
+        )
+        .unwrap();
+
+        let error = load_config(cli(root.path(), &config_path)).unwrap_err();
+        assert!(error.contains("32 lowercase letters or digits"));
+
+        std::fs::write(
+            &config_path,
+            r#"{"codexMcp":{"useCli":false},"openaiTunnel":{"tunnelId":"tunnel_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}"#,
+        )
+        .unwrap();
+        let error = load_config(cli(root.path(), &config_path)).unwrap_err();
+        assert!(error.contains("32 lowercase letters or digits"));
+
+        std::fs::write(
+            &config_path,
+            r#"{"codexMcp":{"useCli":false},"openaiTunnel":{"tunnelId":"tunnel_0123456789abcdefghijklmnopqrstuv"}}"#,
+        )
+        .unwrap();
+        assert!(load_config(cli(root.path(), &config_path)).is_ok());
+    }
+}
