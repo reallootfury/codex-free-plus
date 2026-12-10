@@ -1,0 +1,178 @@
+name: Codex Free Plus native build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      source_revision:
+        type: string
+        required: true
+      release_targets:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  source_audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_revision || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Audit public source before native builds
+        run: python -B packaging/package_source.py --audit-public
+      - name: Source packaging regression tests
+        working-directory: packaging
+        run: python -B -m unittest -v test_package_source
+  native:
+    needs: source_audit
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.release_targets && '["ubuntu-24.04", "ubuntu-24.04-arm", "windows-2025", "macos-15", "macos-15-intel"]' || '["ubuntu-24.04", "windows-2025", "macos-15"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_revision || github.sha }}
+          persist-credentials: false
+      - name: Toolchains
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+      - name: Unit and integration tests
+        run: cargo test --release --locked -j 4
+      - name: Mandatory native asynchronous I/O parity and completion ownership
+        env:
+          CODEX_FREE_REQUIRE_NATIVE_IO: "1"
+        run: |
+          cargo test --release --locked --lib native_async_byte_windows_match_portable_and_validate_arguments
+          cargo test --release --locked --lib dropping_receivers_does_not_leak_admission_permits
+          cargo test --release --locked --lib native_parallel_offsets_and_short_reads
+      - name: Optional native Git compatibility
+        run: cargo test --release --locked --features native-git -j 4
+      - name: Architecture accounting parity
+        run: cargo test --release --locked --manifest-path tools/arch-check/Cargo.toml --target-dir target/arch-check --lib
+      - name: Release executable
+        run: cargo build --release --locked -j 4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Portable settings panel tests
+        working-directory: packaging
+        run: python -B -m unittest -v test_control_panel test_workspace_sync test_development_tools test_desktop_style test_package_windows_installer test_package_unix_installer
+      - name: Browser native messaging integration
+        if: runner.os != 'Windows'
+        env:
+          CODEX_FREE_CAPTURE_TEST_BINARY: ${{ github.workspace }}/target/release/codex-free
+        run: python -B -m unittest discover -s packaging/chatgpt_capture -p test_native_host.py -v
+      - name: Build native Windows capture launcher
+        if: runner.os == 'Windows'
+        run: cargo build --release --locked --manifest-path packaging/chatgpt_capture/windows-launcher/Cargo.toml
+      - name: Windows capture launcher and isolated real archive
+        if: runner.os == 'Windows'
+        env:
+          CODEX_FREE_CAPTURE_TEST_BINARY: ${{ github.workspace }}/target/release/codex-free.exe
+          CODEX_FREE_WINDOWS_LAUNCHER: ${{ github.workspace }}/packaging/chatgpt_capture/windows-launcher/target/release/codex-free-capture-launcher.exe
+        run: python -B -m unittest discover -s packaging/chatgpt_capture -p test_windows_capture.py -v
+      - name: Browser capture protocol and delivery tests
+        run: node --test packaging/chatgpt_capture/test_extension.mjs packaging/chatgpt_capture/test_popup.mjs packaging/chatgpt_capture/test_options.mjs packaging/chatgpt_capture/test_history_sweep.mjs
+      - name: Browser capture to archive smoke test
+        if: runner.os != 'Windows'
+        env:
+          CODEX_FREE_CAPTURE_TEST_BINARY: ${{ github.workspace }}/target/release/codex-free
+        run: node --test packaging/chatgpt_capture/test_capture_pipeline.mjs
+      - name: Authenticated fresh-process startup smoke test
+        run: python -B packaging/bench_cold_start.py --samples 1
+      - name: Authenticated cross-platform context history and restart smoke
+        run: python -B packaging/smoke_transcript_history.py
+      - name: Authenticated concurrent MCP workload smoke test
+        if: runner.os != 'Windows'
+        run: python -B packaging/bench_mcp_workload.py
+      - name: Isolated managed compiler cache smoke test
+        if: runner.os != 'Windows'
+        run: python -B packaging/test_managed_cache.py
+      - name: Native macOS app
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash macos-app/build.sh --bundle-server
+      - name: Package portable release
+        run: python -B packaging/package_release.py
+      - name: Verify the extracted Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scratch = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          Expand-Archive -LiteralPath target/plus-dist/codex-free-plus-windows-x86_64.zip -DestinationPath $scratch
+          $binary = Join-Path $scratch 'codex-free.exe'
+          & $binary --version
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged executable failed --version' }
+          $project = New-Item -ItemType Directory -Path (Join-Path $scratch 'workspace')
+          $config = Join-Path $scratch 'smoke.json'
+          '{}' | Set-Content -LiteralPath $config -Encoding ascii
+          $report = & $binary --work-dir $project.FullName --config $config --check-config
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged executable failed its configuration check' }
+          if (-not (($report -join "`n") | ConvertFrom-Json).valid) { throw 'Configuration report was invalid' }
+      - name: Build and verify native Unix installer
+        if: runner.os != 'Windows'
+        run: python -B packaging/package_unix_installer.py
+      - name: Exercise installed Unix release payload and clean up
+        if: runner.os != 'Windows'
+        run: python -B packaging/verify_installed_release.py
+      - name: Upload native Unix packages
+        if: runner.os != 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-free-plus-${{ matrix.os }}-${{ runner.arch }}
+          path: |
+            target/plus-dist/*.zip
+            target/plus-dist/*.tar.gz
+            target/plus-dist/*.deb
+            target/plus-dist/*.dmg
+            target/plus-dist/*.sha256
+          if-no-files-found: error
+          retention-days: 7
+      - name: Build per-user Windows setup
+        if: runner.os == 'Windows'
+        run: python -B packaging/package_windows_installer.py
+      - name: Verify Windows installer and uninstaller in runner scratch
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $install = Join-Path $env:RUNNER_TEMP ("cfp install " + [guid]::NewGuid().ToString())
+          $setup = (Resolve-Path target/plus-dist/codex-free-plus-windows-x86_64-setup.exe).Path
+          $process = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=""$install""" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Setup failed: $($process.ExitCode)" }
+          $uninstaller = Join-Path $install 'unins000.exe'
+          try {
+            & (Join-Path $install 'codex-free.exe') --version
+            if ($LASTEXITCODE -ne 0) { throw 'Installed executable failed' }
+            if (-not (Test-Path -LiteralPath (Join-Path $install 'launch_control_panel.cmd'))) { throw 'Missing installed launcher' }
+            python -B packaging/verify_installed_release.py --installed $install
+            if ($LASTEXITCODE -ne 0) { throw 'Installed MCP smoke test failed' }
+          } finally {
+            $process = Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
+            if ($process.ExitCode -ne 0 -or (Test-Path -LiteralPath (Join-Path $install 'codex-free.exe'))) { throw 'Uninstall failed' }
+          }
+      - name: Upload Windows archive and setup
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-free-plus-${{ matrix.os }}-${{ runner.arch }}
+          path: |
+            target/plus-dist/*.zip
+            target/plus-dist/*.exe
+            target/plus-dist/*.sha256
+          if-no-files-found: error
+          retention-days: 7

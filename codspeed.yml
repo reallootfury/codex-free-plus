@@ -1,0 +1,238 @@
+# Build first: cargo build --release --locked --examples --bin codex-free
+# Exec-harness totals include fixture setup, teardown and repeated calls.
+# The wide inventory example additionally prints internal operation percentiles.
+$schema: https://raw.githubusercontent.com/CodSpeedHQ/codspeed/refs/heads/main/schemas/codspeed.schema.json
+options:
+  warmup-time: "1s"
+  max-time: "5s"
+benchmarks:
+  - name: wide-search-serial
+    exec: ./target/release/examples/bench_wide_inventory serial
+  - name: wide-search-worker-pool
+    exec: ./target/release/examples/bench_wide_inventory pool
+  - name: wide-search-inventory
+    exec: ./target/release/examples/bench_wide_inventory inventory
+  - name: wide-search-indexed
+    exec: ./target/release/examples/bench_wide_inventory indexed
+  - name: exact-ignore-cache
+    exec: ./target/release/examples/bench_wide_inventory ignore
+  - name: large-negative-search
+    exec: ./target/release/examples/bench_large_negative
+  - name: cache-capacity
+    exec: ./target/release/examples/bench_cache_capacity
+  - name: directory-listing
+    exec: ./target/release/examples/bench_directory
+  - name: large-file-reads
+    exec: ./target/release/examples/bench_local_reads
+  - name: source-index
+    exec: ./target/release/examples/bench_repository_index
+  - name: incremental-source-refresh
+    exec: ./target/release/examples/bench_incremental_refresh
+  - name: dense-dependency-refresh
+    exec: ./target/release/examples/bench_index_dependencies
+  - name: output-pipeline
+    exec: ./target/release/examples/bench_pipeline
+  - name: context-file-comparison
+    exec: ./target/release/examples/bench_compare_context
+  - name: indexed-query-connection
+    exec: ./target/release/examples/bench_index_connection
+  - name: structured-output-budget
+    exec: ./target/release/examples/bench_structured_output
+  - name: index-page-buffered
+    exec: ./target/release/examples/bench_index_mapping
+  - name: relative-path-format
+    exec: ./target/release/examples/bench_path_format
+  - name: persistent-review-refs
+    exec: ./target/release/examples/bench_review_refs
+  - name: cold-streaming-index
+    exec: ./target/release/examples/bench_index_streaming
+  - name: fused-file-search
+    exec: ./target/release/examples/bench_fused_search
+  - name: substring-index
+    exec: ./target/release/examples/bench_substring_index --indexed
+  - name: binary-analysis-cache
+    exec: ./target/release/examples/bench_binary_cache --cached
+  - name: inspect-fusion
+    exec: ./target/release/examples/bench_inspect_fusion
+  - name: log-analysis-cache
+    exec: ./target/release/examples/bench_log_cache --cached
+  - name: shared-context
+    exec: ./target/release/examples/bench_shared_context --shared
+  - name: snapshot-sync
+    exec: ./target/release/examples/bench_snapshot_sync
+  - name: shared-context-preview
+    exec: ./target/release/examples/bench_shared_context --shared --context-only
+  - name: fused-regex-batch
+    exec: ./target/release/examples/bench_fused_regex
+  - name: environment-identity
+    exec: ./target/release/examples/bench_environment_identity
+  - name: literal-cache-scan-resistance
+    exec: ./target/release/examples/bench_cache_scan_resistance
+  - name: workflow-resume
+    exec: ./target/release/examples/bench_workflow_resume
+  - name: byte-windows
+    exec: ./target/release/examples/bench_byte_windows
+  - name: cli-version
+    exec: ./target/release/codex-free --version
+  - name: shared-read-pages
+    exec: ./target/release/examples/bench_shared_reads
+  - name: adaptive-pressure-admission
+    exec: ./target/release/examples/bench_resource_pressure
+  - name: parallel-pressure-admission
+    exec: ./target/release/examples/bench_pressure_parallel
+  - name: inspection-graph-resume
+    exec: ./target/release/examples/bench_graph_resume --resume
+  - name: inspection-graph-status
+    exec: ./target/release/examples/bench_graph_status
+  - name: file-match-positive
+    exec: ./target/release/examples/bench_file_match --positive
+  - name: file-match-negative
+    exec: ./target/release/examples/bench_file_match
+  - name: mirror-retry-text
+    exec: ./target/release/examples/bench_mirror_retry
+  - name: mirror-retry-mixed
+    exec: ./target/release/examples/bench_mirror_retry --mixed
+  - name: log-classifier-sparse
+    exec: ./target/release/examples/bench_log_classifier
+  - name: log-classifier-dense
+    exec: ./target/release/examples/bench_log_classifier --dense
+  - name: log-classifier-unique
+    exec: ./target/release/examples/bench_log_classifier --unique
+  - name: escaped-page-clipping
+    exec: ./target/release/examples/bench_escaped_pages
+  - name: numbered-source-pages
+    exec: ./target/release/examples/bench_numbered_reads
+  - name: numbered-escaped-pages
+    exec: ./target/release/examples/bench_numbered_reads --escaped
+  - name: literal-index-repeated-blocks
+    exec: ./target/release/examples/bench_index_streaming --source
+  - name: literal-index-unique-blocks
+    exec: ./target/release/examples/bench_index_streaming --unique
+  - name: small-file-search
+    exec: ./target/release/examples/bench_small_file_match
+  - name: asset-heavy-traversal
+    exec: ./target/release/examples/bench_asset_traversal
+  - name: many-literal-positive
+    exec: ./target/release/examples/bench_many_literals --positive
+  - name: many-literal-negative
+    exec: ./target/release/examples/bench_many_literals
+  - name: durable-journal-admission
+    exec: ./target/release/examples/bench_journal_admission
+  - name: durable-journal-quota-rejection
+    exec: ./target/release/examples/bench_journal_admission --reject
+  - name: symbol-search-negative
+    exec: ./target/release/examples/bench_symbol_search
+  - name: symbol-search-positive
+    exec: ./target/release/examples/bench_symbol_search --positive
+  - name: wide-dependency-updates
+    exec: ./target/release/examples/bench_dependency_updates
+  - name: compiler-dependency-repeat
+    exec: ./target/release/examples/bench_compiler_import
+  - name: compiler-dependency-changed
+    exec: ./target/release/examples/bench_compiler_import --changed
+  - name: archive-search-negative
+    exec: ./target/release/examples/bench_archive_search
+  - name: archive-search-positive
+    exec: ./target/release/examples/bench_archive_search --positive
+  - name: archive-search-dense
+    exec: ./target/release/examples/bench_archive_search --dense
+  - name: working-memory-recall
+    exec: ./target/release/examples/bench_working_recall
+  - name: archive-exact-individual
+    exec: ./target/release/examples/bench_archive_batch
+  - name: archive-exact-batch
+    exec: ./target/release/examples/bench_archive_batch --batch
+  - name: archive-write-individual
+    exec: ./target/release/examples/bench_archive_write_batch
+  - name: archive-write-batch
+    exec: ./target/release/examples/bench_archive_write_batch --batch
+  - name: archive-deep-offset
+    exec: ./target/release/examples/bench_archive_cursor
+  - name: archive-deep-cursor
+    exec: ./target/release/examples/bench_archive_cursor --cursor
+  - name: archive-budget-clipped
+    exec: ./target/release/examples/bench_archive_budget
+  - name: archive-ranked-individual
+    exec: ./target/release/examples/bench_archive_ranked_batch
+  - name: archive-ranked-batch
+    exec: ./target/release/examples/bench_archive_ranked_batch --batch
+  - name: context-history-scan
+    exec: ./target/release/examples/bench_context_history --long
+  - name: context-history-index
+    exec: ./target/release/examples/bench_context_history --long --indexed
+  - name: context-joint-scan
+    exec: ./target/release/examples/bench_context_history --history
+  - name: context-joint-index
+    exec: ./target/release/examples/bench_context_history --history --indexed
+  - name: context-dense-suffix
+    exec: ./target/release/examples/bench_context_history --long --indexed --dense-suffix
+  - name: context-batch
+    exec: ./target/release/examples/bench_context_history --long --indexed --batch
+  - name: context-chunks
+    exec: ./target/release/examples/bench_context_chunks
+  - name: context-chunks-batch
+    exec: ./target/release/examples/bench_context_chunks --batch
+  - name: transcript-scan
+    exec: ./target/release/examples/bench_transcript_search
+  - name: transcript-index
+    exec: ./target/release/examples/bench_transcript_search --indexed
+  - name: transcript-index-batch
+    exec: ./target/release/examples/bench_transcript_search --indexed --batch
+  - name: transcript-sparse-conversation
+    exec: ./target/release/examples/bench_transcript_conversation
+  - name: transcript-capture-reopen
+    exec: ./target/release/examples/bench_transcript_capture --reopen
+  - name: transcript-capture-stream
+    exec: ./target/release/examples/bench_transcript_capture
+  - name: transcript-capture-grouped
+    exec: ./target/release/examples/bench_transcript_capture --grouped
+  - name: transcript-capture-replayed
+    exec: ./target/release/examples/bench_transcript_capture --grouped --replay
+  - name: transcript-coverage
+    exec: ./target/release/examples/bench_transcript_coverage
+  - name: capture-spool-drain
+    exec: ./target/release/examples/bench_capture_spool
+  - name: capture-spool-retention
+    exec: ./target/release/examples/bench_spool_retention
+  - name: owned-host-context
+    exec: ./target/release/examples/bench_owned_host_context
+  - name: owned-host-fitting-context
+    exec: ./target/release/examples/bench_owned_host_context --fitting
+  - name: owned-host-delivered-context
+    exec: ./target/release/examples/bench_owned_host_context --fitting --delivered
+  - name: working-context-ranked
+    exec: ./target/release/examples/bench_working_context
+  - name: working-context-ranked-unicode
+    exec: ./target/release/examples/bench_working_context --unicode
+  - name: working-context-top8
+    exec: ./target/release/examples/bench_working_context --top8
+  - name: working-context-top8-unicode
+    exec: ./target/release/examples/bench_working_context --top8 --unicode
+  - name: export-import-individual
+    exec: ./target/release/examples/bench_export_import --individual
+  - name: export-import-grouped
+    exec: ./target/release/examples/bench_export_import
+  - name: transcript-replay
+    exec: ./target/release/examples/bench_transcript_replay
+  - name: working-write-individual
+    exec: ./target/release/examples/bench_working_write_batch
+  - name: working-write-batch
+    exec: ./target/release/examples/bench_working_write_batch --batch
+  - name: capture-wire-sparse
+    exec: node packaging/bench_capture_wire.mjs sparse
+  - name: capture-wire-dense
+    exec: node packaging/bench_capture_wire.mjs dense
+  - name: capture-wire-short
+    exec: node packaging/bench_capture_wire.mjs short
+  - name: capture-validation-packed
+    exec: node packaging/bench_capture_validation.mjs packed
+  - name: capture-validation-ordinary
+    exec: node packaging/bench_capture_validation.mjs ordinary
+  - name: capture-validation-large
+    exec: node packaging/bench_capture_validation.mjs large
+  - name: capture-validation-short
+    exec: node packaging/bench_capture_validation.mjs short
+  - name: checkpoint-rank-ascii
+    exec: ./target/release/examples/bench_checkpoint_rank
+  - name: checkpoint-rank-unicode
+    exec: ./target/release/examples/bench_checkpoint_rank --unicode

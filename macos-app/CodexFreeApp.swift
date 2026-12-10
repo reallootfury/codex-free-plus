@@ -1,0 +1,1225 @@
+import SwiftUI
+import AppKit
+import Foundation
+
+@MainActor
+final class BridgeController: ObservableObject {
+    static let shared = BridgeController()
+    let paths = BridgePaths.installed
+    @Published var project: String { didSet { if project != oldValue { settingsMessage = "Workspace preferences changed."; transcriptAccess = .configured; invalidateMemory() } } }
+    @Published var configuration: String { didSet { if configuration != oldValue { settingsMessage = "Workspace preferences changed."; transcriptAccess = .configured; invalidateMemory(); commandReview = "" } } }
+    @Published var executable: String { didSet { if executable != oldValue { settingsMessage = "Workspace preferences changed."; transcriptAccess = .configured; invalidateMemory() } } }
+    @Published var captureConfiguration: String { didSet { if captureConfiguration != oldValue { invalidateMemory() } } }
+    @Published var tuning: BridgeTuning {
+        didSet {
+            if tuning != oldValue, let data = try? JSONEncoder().encode(tuning) {
+                UserDefaults.standard.set(data, forKey: "plusPerformanceSettings")
+            }
+        }
+    }
+    @Published private(set) var report: BridgeReport?
+    @Published private(set) var diagnosticMessage = "Validate to inspect effective settings."
+    @Published private(set) var settingsMessage = "Save selected paths without starting the bridge."
+    @Published private(set) var commandReview = ""
+    @Published private(set) var commandReviewBusy = false
+    @Published private(set) var active = false
+    @Published private(set) var externalListener = false
+    @Published var developmentPort = UserDefaults.standard.string(forKey: "plusDevelopmentPort") ?? "" {
+        didSet { if portArguments(developmentPort) != nil { UserDefaults.standard.set(developmentPort, forKey: "plusDevelopmentPort") } }
+    }
+    @Published private(set) var status = "Stopped"
+    @Published private(set) var toolCount: Int?
+    @Published private(set) var events = [String]()
+    @Published private(set) var totalKiB: Int64?
+    @Published private(set) var debugKiB: Int64?
+    @Published private(set) var maintenanceBusy = false
+    @Published private(set) var maintenanceMessage = ""
+    @Published private(set) var memoryHealth: MemoryHealth?
+    @Published private(set) var captureMemoryHealth: MemoryHealth?
+    @Published private(set) var memoryStatus = "Inspect the selected configuration on demand."
+    @Published private(set) var memoryBusy = false
+    @Published var probeQuery = "" { didSet { if oldValue != probeQuery { probeReport = nil } } }
+    @Published var probeBudget = 8192 { didSet { if oldValue != probeBudget { probeReport = nil } } }
+    @Published var probeSemanticAccess: TranscriptAccess = .configured { didSet { if oldValue != probeSemanticAccess { probeReport = nil } } }
+    @Published private(set) var probeReport: RecallProbeReport?
+    @Published private(set) var probeBusy = false
+    @Published private(set) var probeStatus = "Run a local retrieval check."
+    @Published private(set) var stagedCandidate: URL?
+    @Published var transcriptAccess: TranscriptAccess = .configured {
+        didSet { if transcriptAccess != oldValue { invalidateMemory() } }
+    }
+    private var process: Process?
+    private var outputPipe: Pipe?
+    private var launchID = UUID()
+    private var onStopped: (() -> Void)?
+    func monitorExternalListeners() async {
+        while !Task.isCancelled {
+            let selected = configuration
+            let devPort = developmentPort
+            let checkDevelopment = !active
+            let occupied = await Task.detached(priority: .utility) {
+                checkDevelopment && portOccupied(parsedPortOverride(devPort) ?? configuredPort(selected))
+            }.value
+            if Task.isCancelled { return }
+            if !active && selected == configuration && devPort == developmentPort && externalListener != occupied {
+                externalListener = occupied
+            }
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+        }
+    }
+
+    init() {
+        let defaults = UserDefaults.standard
+        project = defaults.string(forKey: "projectPath").map(paths.restoreSavedPath) ?? paths.defaultProject
+        let selectedConfiguration = defaults.string(forKey: "configurationPath").map(paths.restoreSavedPath) ?? paths.defaultConfig
+        configuration = selectedConfiguration
+        executable = defaults.string(forKey: "executablePath").map(paths.restoreSavedPath) ?? paths.defaultExecutable
+        let captureCandidate = URL(fileURLWithPath: selectedConfiguration).deletingLastPathComponent()
+            .appendingPathComponent("chatgpt-capture-settings.json").path
+        captureConfiguration = FileManager.default.isReadableFile(atPath: captureCandidate) ? captureCandidate : ""
+        tuning = defaults.data(forKey: "plusPerformanceSettings")
+            .flatMap { try? JSONDecoder().decode(BridgeTuning.self, from: $0) } ?? BridgeTuning()
+        stagedCandidate = paths.stagedRelease
+    }
+
+    private func addEvent(_ message: String) {
+        events.append(Date().formatted(date: .omitted, time: .standard) + "  " + message)
+        if events.count > 100 { events.removeFirst(events.count - 100) }
+    }
+
+    func choose(_ target: ReferenceWritableKeyPath<BridgeController, String>, directory: Bool) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = directory
+        panel.canChooseFiles = !directory
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url { self[keyPath: target] = url.path }
+    }
+
+    private func persistPaths(executable binary: String) {
+        let defaults = UserDefaults.standard
+        defaults.set(project, forKey: "projectPath")
+        defaults.set(configuration, forKey: "configurationPath")
+        defaults.set(binary, forKey: "executablePath")
+        settingsMessage = "Workspace preferences saved for the next launch."
+    }
+
+    func saveSettings() {
+        guard !active, !maintenanceBusy else { return }
+        guard [project, configuration, executable].allSatisfy({ $0.hasPrefix("/") && !$0.contains("\0") }) else {
+            settingsMessage = "Enter absolute paths before saving."
+            return
+        }
+        persistPaths(executable: executable)
+    }
+
+    func copyToolSetup(profile: String, tools: [String] = [], reviewAccess: Bool = false) {
+        guard let helper = Bundle.main.url(forResource: "development_tools", withExtension: "py") else { return }
+        func quote(_ value: String) -> String {
+            "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
+        var command = "python3 -I -B " + quote(helper.path) + " --provision " + quote(profile) + " --install"
+        for tool in tools { command += " --tool " + quote(tool) }
+        if reviewAccess {
+            guard !active, configuration.hasPrefix("/"), !configuration.contains("\0"),
+                  FileManager.default.isReadableFile(atPath: configuration) else {
+                commandReview = "Stop the relevant bridge and choose an existing configuration first."
+                return
+            }
+            command += " --config " + quote(configuration)
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(command, forType: .string)
+    }
+
+    func reviewCommands(profile: String = "build") {
+        guard !commandReviewBusy, !maintenanceBusy else { return }
+        let selected = configuration
+        guard selected.hasPrefix("/"), !selected.contains("\0"),
+              FileManager.default.isReadableFile(atPath: selected) else {
+            commandReview = "Choose a readable, existing configuration first."
+            return
+        }
+        // Only use the installed helper, not a project-provided script.
+        guard let helper = Bundle.main.url(forResource: "development_tools", withExtension: "py") else {
+            commandReview = "Command inventory is unavailable in this build. Install the current manager, or run the source checkout's development_tools.py locally."
+            return
+        }
+        let env = paths.environment(base: ProcessInfo.processInfo.environment)
+        commandReviewBusy = true
+        commandReview = "Inspecting the selected configuration and launch PATH…"
+        let home = paths.home
+        Task {
+            let (report, plan) = await Task.detached(priority: .utility) {
+                let report = try? runUtility("/usr/bin/env",
+                    arguments: ["python3", "-I", "-B", helper.path, "--config", selected, "--summary"],
+                    cwd: home, environment: env)
+                let planned = try? runUtility("/usr/bin/env",
+                    arguments: ["python3", "-I", "-B", helper.path, "--provision", profile],
+                    cwd: home, environment: env)
+                let plan = planned.flatMap { $0.status == 0 ? BrewProvisionPlan.parse($0.text) : nil }
+                return (report, plan)
+            }.value
+            defer { commandReviewBusy = false }
+            guard self.configuration == selected else {
+                commandReview = "Configuration selection changed. Review again."
+                return
+            }
+            // Never surface arbitrary helper stderr or configuration content.
+            if let report, report.status == 0, !report.text.isEmpty {
+                commandReview = report.text
+            } else {
+                commandReview = "Command inventory failed. Check Python 3, the selected configuration and file permissions."
+                return
+            }
+            guard !active, !maintenanceBusy, let plan else { return }
+            if let blocked = plan.blocked {
+                commandReview += "\n\n" + blocked
+                return
+            }
+            guard let step = plan.installStep else { return }
+            let alert = NSAlert()
+            alert.messageText = "Install missing developer tools?"
+            alert.informativeText = plan.packages.joined(separator: ", ") + "\n\n" +
+                step.joined(separator: " ") +
+                "\n\nHomebrew may install or update dependencies. This does not grant command permissions."
+            alert.addButton(withTitle: "Install")
+            alert.addButton(withTitle: "Not now")
+            guard alert.runModal() == .alertFirstButtonReturn, !active,
+                  !maintenanceBusy, configuration == selected else { return }
+            maintenanceBusy = true
+            defer { maintenanceBusy = false }
+            commandReview = "Installing reviewed developer tools…"
+            let installed = await Task.detached(priority: .utility) {
+                // Bind the local click to the exact package list and executable.
+                guard let fresh = try? runUtility("/usr/bin/env",
+                    arguments: ["python3", "-I", "-B", helper.path, "--provision", profile],
+                    cwd: home, environment: env), fresh.status == 0,
+                    BrewProvisionPlan.parse(fresh.text) == plan else {
+                    return (false, "Installation plan changed; review again.")
+                }
+                var installEnv = env
+                installEnv["PATH"] = (env["PATH"] ?? "").split(separator: ":")
+                    .map(String.init).filter { $0.hasPrefix("/") &&
+                        URL(fileURLWithPath: $0).resolvingSymlinksInPath() != home.resolvingSymlinksInPath() }
+                    .joined(separator: ":")
+                installEnv["HOMEBREW_NO_AUTO_UPDATE"] = "1"
+                installEnv["HOMEBREW_NO_INSTALL_UPGRADE"] = "1"
+                installEnv["HOMEBREW_NO_INSTALL_CLEANUP"] = "1"
+                guard let output = try? runUtility(step[0], arguments: Array(step.dropFirst()),
+                    cwd: home, environment: installEnv), output.status == 0 else {
+                    return (false, "Installation stopped. Some packages may have changed; use the terminal setup fallback for details.")
+                }
+                guard let verified = try? runUtility("/usr/bin/env",
+                    arguments: ["python3", "-I", "-B", helper.path, "--provision", profile],
+                    cwd: home, environment: env), verified.status == 0,
+                    let after = BrewProvisionPlan.parse(verified.text), after.blocked == nil,
+                    after.manager == plan.manager, after.requested_commands == plan.requested_commands,
+                    after.packages.isEmpty else {
+                    return (false, "Package manager returned, but fresh PATH discovery is incomplete. Reopen the manager and review again.")
+                }
+                return (true, "Installation complete; command permissions remain unchanged.")
+            }.value
+            guard self.configuration == selected else {
+                commandReview = installed.1 + " Configuration selection changed; review again."
+                return
+            }
+            if installed.0, let updated = await Task.detached(priority: .utility, operation: {
+                try? runUtility("/usr/bin/env",
+                    arguments: ["python3", "-I", "-B", helper.path, "--config", selected, "--summary"],
+                    cwd: home, environment: env)
+            }).value, updated.status == 0, self.configuration == selected {
+                commandReview = installed.1 + "\n\n" + updated.text
+            } else {
+                commandReview = installed.1
+            }
+        }
+    }
+
+    func start() {
+        guard !externalListener else { return }
+        validate(startAfter: true)
+    }
+
+    func selectStagedRelease() {
+        guard !maintenanceBusy else { return }
+        refreshStagedCandidate()
+        guard let candidate = stagedCandidate, executable != candidate.path else { return }
+        executable = candidate.path
+        report = nil
+        diagnosticMessage = "Staged release selected. Validate it or start the bridge when ready."
+    }
+
+    func refreshStagedCandidate() {
+        let current = paths.stagedRelease
+        if stagedCandidate != current { stagedCandidate = current }
+    }
+
+    func validate(startAfter: Bool = false) {
+        guard !active, !maintenanceBusy else { return }
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard project.hasPrefix("/"), fm.fileExists(atPath: project, isDirectory: &isDir), isDir.boolValue,
+              configuration.hasPrefix("/"), fm.isReadableFile(atPath: configuration),
+              paths.canLaunch(executable) else {
+            status = "Check project, configuration and executable paths"
+            addEvent("Start rejected: invalid paths")
+            return
+        }
+        guard let ports = portArguments(developmentPort) else {
+            status = "Port must be blank or 1024–65535"
+            return
+        }
+        let selectedPort = developmentPort
+        let arguments = ["--work-dir", project, "--config", configuration] + tuning.arguments() + transcriptAccess.arguments + ports
+        let binary = executable
+        let cwd = URL(fileURLWithPath: project, isDirectory: true)
+        let env = paths.environment(base: ProcessInfo.processInfo.environment)
+        maintenanceBusy = true
+        report = nil
+        diagnosticMessage = "Validating selected configuration..."
+        Task {
+            let checkedAndOccupied = await Task.detached(priority: .utility) {
+                guard let result = try? runUtility(binary, arguments: arguments + ["--check-config"],
+                    cwd: cwd, environment: env), result.status == 0 else { return (nil as BridgeReport?, false) }
+                let report = BridgeReport.parse(result.text)
+                return (report, startAfter && portOccupied(report?.port))
+            }.value
+            let checked = checkedAndOccupied.0
+            maintenanceBusy = false
+            guard selectedPort == self.developmentPort,
+                  arguments == ["--work-dir", self.project, "--config", self.configuration] + self.tuning.arguments() + self.transcriptAccess.arguments + ports,
+                  binary == self.executable else {
+                diagnosticMessage = "Selected settings changed during validation; validate again."
+                return
+            }
+            report = checked
+            guard let checked, checked.valid else {
+                diagnosticMessage = "Validation failed. Check paths, CLI compatibility and settings in Terminal."
+                if startAfter { status = "Configuration invalid" }
+                return
+            }
+            diagnosticMessage = checked.safeToLaunch ? "Configuration valid." : "Configure a native tunnel or bearer authentication first."
+            guard startAfter else { return }
+            if checkedAndOccupied.1 {
+                externalListener = true
+                status = "External listener · stop in Terminal"
+                addEvent("Start blocked: configured port is already occupied.")
+                return
+            }
+            guard checked.safeToLaunch else {
+                status = "Authentication required"
+                addEvent("Start blocked: no tunnel or bearer authentication configured.")
+                return
+            }
+            launch(arguments: arguments + ["--require-authentication"], binary: binary, cwd: cwd, environment: env)
+        }
+    }
+
+    private func launch(arguments: [String], binary: String, cwd: URL, environment: [String: String]) {
+        guard paths.canLaunch(binary) else {
+            status = "Selected executable is unavailable"
+            addEvent("Launch blocked: select an available executable.")
+            return
+        }
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: binary)
+        child.arguments = arguments
+        child.currentDirectoryURL = cwd
+        child.environment = environment
+        child.standardInput = FileHandle.nullDevice
+        let pipe = Pipe()
+        child.standardOutput = pipe
+        child.standardError = pipe
+        let id = UUID()
+        launchID = id
+        let reader = EventReader()
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return }
+            let updates = reader.feed(data)
+            if !updates.isEmpty {
+                Task { @MainActor [weak self] in
+                    guard let self, self.launchID == id, self.active else { return }
+                    for event in updates { self.receive(event) }
+                }
+            }
+        }
+        child.terminationHandler = { [weak self] finished in
+            let exit = finished.terminationStatus
+            Task { @MainActor [weak self] in
+                guard let self, self.launchID == id else { return }
+                self.outputPipe?.fileHandleForReading.readabilityHandler = nil
+                self.process = nil
+                self.outputPipe = nil
+                self.active = false
+                self.status = exit == 0 ? "Stopped" : "Exited (status \(exit))"
+                self.addEvent("Server exited with status \(exit).")
+                let callback = self.onStopped
+                self.onStopped = nil
+                callback?()
+            }
+        }
+        toolCount = nil
+        status = "Starting"
+        active = true
+        process = child
+        outputPipe = pipe
+        do {
+            try child.run()
+            persistPaths(executable: binary)
+            addEvent("Started server process.")
+        } catch {
+            pipe.fileHandleForReading.readabilityHandler = nil
+            process = nil
+            outputPipe = nil
+            active = false
+            status = "Launch failed"
+            addEvent("Launch failed. Check paths and executable permissions.")
+        }
+    }
+
+    private func receive(_ event: BridgeEvent) {
+        if status == "Stopping" { return }
+        switch event {
+        case .listening: status = "Local server listening"; addEvent("Local MCP server started.")
+        case .ready: status = "Tunnel ready (reported)"; addEvent("Server reported tunnel readiness.")
+        case .reconnecting: status = "Tunnel reconnecting"; addEvent("Server is attempting tunnel recovery.")
+        case .toolCount(let n): toolCount = n; addEvent("\(n) tools loaded.")
+        }
+    }
+
+    func stop(completion: (() -> Void)? = nil) {
+        guard let process else { completion?(); return }
+        onStopped = completion ?? onStopped
+        status = "Stopping"
+        addEvent("Requested graceful shutdown.")
+        if process.isRunning { process.terminate() }
+    }
+
+    func refreshStorage(message: String? = nil) {
+        guard !maintenanceBusy else { return }
+        maintenanceBusy = true
+        maintenanceMessage = "Measuring disk usage..."
+        let p = paths
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                (diskKiB(p.storageRoot), FileManager.default.fileExists(atPath: p.debugCache.path) ? diskKiB(p.debugCache) : 0)
+            }.value
+            totalKiB = result.0
+            debugKiB = result.1
+            let measuredAt = Date().formatted(date: .omitted, time: .shortened)
+            maintenanceMessage = result.0 == nil ? "Could not measure installation." : (message ?? "Disk usage measured at \(measuredAt).")
+            maintenanceBusy = false
+        }
+    }
+
+    private func invalidateMemory() {
+        probeSemanticAccess = .configured
+        memoryHealth = nil
+        captureMemoryHealth = nil
+        probeReport = nil
+        probeStatus = "Selected paths or access changed; run a new check."
+        memoryStatus = "Selected paths changed; inspect again."
+    }
+
+    func probeMemory() {
+        guard !probeBusy, !memoryBusy, !maintenanceBusy else { return }
+        let query = probeQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let budget = probeBudget
+        let project = self.project, configuration = self.configuration, executable = self.executable
+        let access = transcriptAccess
+        let semanticAccess = probeSemanticAccess
+        guard !query.isEmpty, query.utf8.count <= 1024, !query.contains("\0"),
+              [4096,8192,32768].contains(budget),
+              project.hasPrefix("/"), configuration.hasPrefix("/"), executable.hasPrefix("/") else {
+            probeReport = nil
+            probeStatus = "Enter 1–1024 UTF-8 bytes and select valid paths."
+            return
+        }
+        let originalQuery = probeQuery
+        let env = paths.environment(base: ProcessInfo.processInfo.environment)
+        probeReport = nil
+        probeBusy = true
+        probeStatus = "Checking the selected archive locally…"
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                let args = ["context-history","chat-preview","--conversation","probe-" + UUID().uuidString,
+                            "--context-bytes",String(budget),"--include-project-memory","--metadata-only",
+                            "--work-dir",project,"--config",configuration] + access.arguments + semanticAccess.semanticArguments
+                guard let run = try? runUtility(executable, arguments: args,
+                    cwd: URL(fileURLWithPath: project,isDirectory: true), environment: env,
+                    input: Data(query.utf8)), run.status == 0 else { return nil as RecallProbeReport? }
+                return RecallProbeReport.parse(run.text,budget:budget)
+            }.value
+            probeBusy = false
+            guard self.project == project, self.configuration == configuration, self.executable == executable,
+                  self.transcriptAccess == access, self.probeSemanticAccess == semanticAccess, self.probeQuery == originalQuery, self.probeBudget == budget else {
+                probeStatus = "Selection changed; run a new check."
+                return
+            }
+            probeReport = result
+            probeStatus = result == nil ? "Check unavailable. Verify transcript access and select an updated executable." :
+                "Local check complete. A match is not proof of accurate or complete recall."
+        }
+    }
+
+    func inspectMemory() {
+        guard !memoryBusy, !maintenanceBusy else { return }
+        let project = self.project, configuration = self.configuration, executable = self.executable
+        let capture = self.captureConfiguration
+        let access = transcriptAccess
+        guard project.hasPrefix("/"), executable.hasPrefix("/"),
+              configuration.hasPrefix("/") || capture.hasPrefix("/") else {
+            memoryHealth = nil
+            captureMemoryHealth = nil
+            memoryStatus = "Select absolute project and executable paths and at least one configuration file."
+            return
+        }
+        let env = paths.environment(base: ProcessInfo.processInfo.environment)
+        memoryBusy = true
+        memoryHealth = nil
+        captureMemoryHealth = nil
+        memoryStatus = "Inspecting local archive metadata…"
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                func inspect(_ path: String, override: [String]) -> MemoryHealth? {
+                    guard path.hasPrefix("/"), let result = try? runUtility(executable,
+                        arguments: ["context-history", "memory-health", "--work-dir", project, "--config", path] + override,
+                        cwd: URL(fileURLWithPath: project, isDirectory: true), environment: env),
+                        result.status == 0 else { return nil }
+                    return MemoryHealth.parse(result.text)
+                }
+                let main = inspect(configuration, override: access.arguments)
+                return (main, capture == configuration && access == .configured ? main : inspect(capture, override: []))
+            }.value
+            memoryBusy = false
+            guard self.project == project, self.configuration == configuration, self.executable == executable,
+                  self.captureConfiguration == capture, self.transcriptAccess == access else {
+                memoryStatus = "Selected paths changed; inspect again."
+                return
+            }
+            memoryHealth = result.0
+            captureMemoryHealth = result.1
+            if result.0 != nil {
+                memoryStatus = "Selected configuration and launch policy inspected. Running bridge settings may differ until restart."
+            } else if result.1 != nil {
+                memoryStatus = "Capture helper inspected. Check the main bridge configuration to compare the two archives."
+            } else {
+                memoryStatus = "Inspection unavailable. Check the selected paths and bridge version."
+            }
+        }
+    }
+
+    func cleanDebug() {
+        guard !active, !maintenanceBusy else { return }
+        maintenanceBusy = true
+        maintenanceMessage = "Cleaning generated debug build artifacts..."
+        let p = paths
+        Task {
+            let result = await Task.detached(priority: .utility) { () -> Bool in
+                guard p.cleanTargetIsSafe() else { return false }
+                if !FileManager.default.fileExists(atPath: p.debugCache.path) { return true }
+                let cargo = "/opt/homebrew/bin/cargo"
+                let args = ["clean", "--profile", "dev", "--target-dir", p.checkout.appendingPathComponent("target").path, "--offline"]
+                guard let output = try? runUtility(cargo, arguments: args, cwd: p.checkout,
+                    environment: p.environment(base: ProcessInfo.processInfo.environment)) else { return false }
+                return output.status == 0
+            }.value
+            maintenanceBusy = false
+            refreshStorage(message: result ? "Debug cache cleaned. Release executable retained." : "Cleanup failed or target was unsafe.")
+        }
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let controller = BridgeController.shared
+        if controller.maintenanceBusy || controller.commandReviewBusy { return .terminateCancel }
+        if controller.active {
+            controller.stop { sender.reply(toApplicationShouldTerminate: true) }
+            return .terminateLater
+        }
+        return .terminateNow
+    }
+}
+
+enum Page: String, CaseIterable, Identifiable {
+    case bridge = "Workspace", performance = "Performance", memory = "Memory", storage = "Storage", diagnostics = "Diagnostics", settings = "Settings"
+    var id: String { rawValue }
+    var symbol: String {
+        switch self {
+        case .bridge: return "point.3.connected.trianglepath.dotted"
+        case .memory: return "brain"
+        case .storage: return "internaldrive"
+        case .performance: return "speedometer"
+        case .diagnostics: return "stethoscope"
+        case .settings: return "gearshape"
+        }
+    }
+}
+
+private enum InterfaceMetrics {
+    static let pageInset: CGFloat = 26
+    static let sectionGap: CGFloat = 18
+    static let cardInset: CGFloat = 16
+    static let cardRadius: CGFloat = 12
+    static let sidebarWidth: CGFloat = 224
+    static let sidebarInset: CGFloat = 14
+    static let navHeight: CGFloat = 40
+    static let navRadius: CGFloat = 8
+    static let smallGap: CGFloat = 6
+    static let borderOpacity = 0.12
+    static let canvasLight = Color(white: 250.0 / 255)
+    static let canvasDark = Color(white: 25.0 / 255)
+    static let railLight = Color(white: 244.0 / 255)
+    static let railDark = Color(white: 22.0 / 255)
+    static let cardDark = Color(white: 34.0 / 255)
+    static let accentLight = Color(white: 38.0 / 255)
+    static let accentDark = Color(white: 224.0 / 255)
+}
+
+private enum AppIdentity {
+    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Development"
+    static let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+    static var display: String { build.map { "v\(version) · build \($0)" } ?? version }
+}
+
+private struct WorkspaceCard<Content: View>: View {
+    @Environment(\.colorScheme) private var scheme
+    let content: Content
+    init(@ViewBuilder content: () -> Content) { self.content = content() }
+    var body: some View {
+        content
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(InterfaceMetrics.cardInset)
+            .background(scheme == .dark ? InterfaceMetrics.cardDark : Color.white,
+                        in: RoundedRectangle(cornerRadius: InterfaceMetrics.cardRadius))
+            .overlay(RoundedRectangle(cornerRadius: InterfaceMetrics.cardRadius)
+                .strokeBorder(Color.primary.opacity(InterfaceMetrics.borderOpacity), lineWidth: 1))
+    }
+}
+
+private struct PageHeading: View {
+    let title: String
+    let subtitle: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.largeTitle.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            Text(subtitle).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct WorkspaceSection<Content: View>: View {
+    let title: String
+    let content: Content
+    init(_ title: String, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.content = content()
+    }
+    var body: some View {
+        WorkspaceCard {
+            VStack(alignment: .leading, spacing: InterfaceMetrics.smallGap) {
+                Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+                Divider()
+                content
+            }
+        }
+    }
+}
+
+private struct MetricTile: View {
+    let title: String
+    let value: String
+
+    var body: some View {
+        WorkspaceCard {
+          VStack(alignment: .leading, spacing: InterfaceMetrics.smallGap) {
+            Text(title).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            Text(value).font(.title2.weight(.semibold)).monospacedDigit()
+                .fixedSize(horizontal: false, vertical: true)
+          }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+struct MainView: View {
+    @ObservedObject var controller: BridgeController
+    @State private var page: Page = .bridge
+    @State private var confirmCleanup = false
+    @AppStorage("plusAppearance") private var appearance = "System"
+    @Environment(\.colorScheme) private var scheme
+    private var accent: Color { scheme == .dark ? InterfaceMetrics.accentDark : InterfaceMetrics.accentLight }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: InterfaceMetrics.smallGap) {
+            HStack(spacing: InterfaceMetrics.smallGap) {
+                Image(systemName: "terminal.fill").font(.title2).foregroundStyle(accent)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Codex Free Plus").font(.headline).fixedSize(horizontal: false, vertical: true)
+                    Text(AppIdentity.display).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, InterfaceMetrics.sidebarInset)
+            Text("WORKSPACE TOOLS").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                .padding(.vertical, InterfaceMetrics.smallGap)
+            ForEach(Page.allCases) { item in
+                Button { page = item } label: {
+                    HStack(spacing: InterfaceMetrics.smallGap) {
+                        Image(systemName: item.symbol).frame(width: 24)
+                        Text(item.rawValue).fontWeight(page == item ? .semibold : .regular)
+                        Spacer(minLength: 0)
+                        if page == item { Image(systemName: "chevron.right").font(.caption2) }
+                    }
+                    .padding(.horizontal, InterfaceMetrics.smallGap)
+                    .frame(height: InterfaceMetrics.navHeight)
+                    .contentShape(Rectangle())
+                    .foregroundStyle(page == item ? accent : Color.primary)
+                    .background(page == item ? accent.opacity(0.14) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: InterfaceMetrics.navRadius))
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(page == item ? .isSelected : [])
+            }
+            Spacer(minLength: InterfaceMetrics.smallGap)
+            Divider()
+            Label(controller.active ? "Managed process active" : "Managed process stopped",
+                  systemImage: controller.active ? "circle.fill" : "circle")
+                .font(.caption).foregroundStyle(.secondary)
+                .padding(.vertical, InterfaceMetrics.smallGap)
+        }
+        .padding(InterfaceMetrics.sidebarInset)
+        .frame(width: InterfaceMetrics.sidebarWidth)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+        .background(scheme == .dark ? InterfaceMetrics.railDark : InterfaceMetrics.railLight)
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            sidebar
+            Divider()
+            VStack(spacing: 0) {
+                VStack(spacing: 8) {
+                HStack(spacing: 10) {
+                    Label(controller.active ? "Development active" : controller.externalListener ? "External listener" : "Development stopped",
+                          systemImage: controller.active ? "circle.fill" : "circle")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Button { controller.start() } label: { Label("Start development", systemImage: "play.fill") }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(controller.active || controller.externalListener || controller.maintenanceBusy)
+                    Button { controller.stop() } label: { Label("Stop", systemImage: "stop.fill") }
+                        .disabled(!controller.active || controller.status == "Stopping")
+                    Button { controller.stop { controller.start() } } label: { Label("Restart", systemImage: "arrow.clockwise") }
+                        .disabled(!controller.active || controller.status == "Stopping" || controller.maintenanceBusy)
+                }
+                }
+                .padding(.horizontal, InterfaceMetrics.pageInset)
+                .padding(.vertical, 12)
+                Divider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: InterfaceMetrics.sectionGap) {
+                        switch page {
+                        case .bridge: dashboard
+                        case .memory: memoryDashboard
+                        case .storage: storage
+                        case .performance: performance
+                        case .diagnostics: diagnostics
+                        case .settings: settings
+                        }
+                    }
+                    .padding(InterfaceMetrics.pageInset)
+                    .frame(maxWidth: 850, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .background(scheme == .dark ? InterfaceMetrics.canvasDark : InterfaceMetrics.canvasLight)
+        }
+        .frame(minWidth: 880, minHeight: 590)
+        .tint(accent)
+        .accentColor(accent)
+        .onAppear { controller.refreshStagedCandidate() }
+        .task { await controller.monitorExternalListeners() }
+        .onChange(of: page) { newPage in
+            if newPage == .bridge { controller.refreshStagedCandidate() }
+        }
+        .preferredColorScheme(appearance == "Dark" ? .dark : appearance == "Light" ? .light : nil)
+        .confirmationDialog("Remove generated debug artifacts?", isPresented: $confirmCleanup, titleVisibility: .visible) {
+            Button("Clean Debug Cache", role: .destructive) { controller.cleanDebug() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Close external builds first. If your browser helper uses a Cargo debug executable, move it to a staged release before cleaning.")
+        }
+    }
+
+    var dashboard: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            PageHeading(title: "Engineering workspace", subtitle: "Local bridge and resource management")
+            HStack(alignment: .top, spacing: InterfaceMetrics.cardInset) {
+                MetricTile(title: "Development server", value: controller.active ? "Active" : controller.externalListener ? "External listener" : "Stopped")
+                MetricTile(title: "Tools reported by bridge", value: controller.toolCount.map(String.init) ?? "Not inspected")
+            }
+            WorkspaceCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Bridge configuration").font(.headline)
+                    HStack {
+                        HStack(spacing: 8) {
+                            Circle().fill(controller.active ? Color.accentColor : Color.secondary)
+                                .frame(width: 8, height: 8).accessibilityHidden(true)
+                            Text(controller.status).font(.headline)
+                        }
+                        Spacer()
+                    }
+                    Divider()
+                    Text("Project").font(.caption).foregroundStyle(.secondary)
+                    Text(controller.project).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                    if let staged = controller.stagedCandidate {
+                        if staged.path == controller.executable {
+                            Text("Staged release selected for next launch").font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Button("Use staged release for next launch") { controller.selectStagedRelease() }
+                                .disabled(controller.maintenanceBusy)
+                        }
+                    }
+                    Button("Refresh staged release") { controller.refreshStagedCandidate() }
+                        .disabled(controller.maintenanceBusy)
+                    HStack(spacing: 10) {
+                        Button { NSWorkspace.shared.open(URL(fileURLWithPath: controller.project)) } label: {
+                            Label("Open Project", systemImage: "folder")
+                        }
+                    }
+                }
+            }
+            Text("Stop any Terminal-started bridge before starting here. Tunnel readiness is reported by the process, not a continuous external connectivity check.")
+                .font(.caption).foregroundStyle(.secondary)
+            WorkspaceCard {
+                LazyVStack(alignment: .leading, spacing: 7) {
+                    Text("Session events").font(.headline)
+                    if controller.events.isEmpty { Text("No events yet.").foregroundStyle(.secondary) }
+                    ForEach(controller.events.indices, id: \.self) { index in
+                        Text(controller.events[index]).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Text("Only lifecycle events are shown. Raw server output and secrets are not persisted by this app. Use the original Terminal command for detailed diagnostics.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func size(_ kib: Int64?) -> String {
+        guard let kib else { return "Not measured" }
+        return ByteCountFormatter.string(fromByteCount: kib * 1024, countStyle: .file)
+    }
+
+    var storage: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            PageHeading(title: "Storage & maintenance", subtitle: "Inspect disk usage and generated build artifacts.")
+            HStack(alignment: .top, spacing: InterfaceMetrics.cardInset) {
+                MetricTile(title: "Installation", value: size(controller.totalKiB))
+                MetricTile(title: "Debug cache", value: size(controller.debugKiB))
+            }
+            HStack {
+                Button("Refresh") { controller.refreshStorage() }.disabled(controller.maintenanceBusy)
+                Button("Clean Debug Cache...") { confirmCleanup = true }
+                    .disabled(controller.active || controller.maintenanceBusy)
+                if controller.maintenanceBusy { ProgressView().controlSize(.small) }
+            }
+            Text(controller.maintenanceMessage).foregroundStyle(.secondary)
+            Text("Cleanup is restricted to the installed checkout. It never removes the release profile or project files. All builds must be idle before cleaning.")
+                .font(.caption).foregroundStyle(.secondary)
+        }.onAppear {
+            if controller.totalKiB == nil { controller.refreshStorage() }
+        }
+    }
+
+    var settings: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            PageHeading(title: "Workspace settings", subtitle: "Manage local paths and appearance.")
+            WorkspaceSection("Appearance") {
+                Picker("Theme", selection: $appearance) {
+                    ForEach(["System", "Light", "Dark"], id: \.self) { Text($0).tag($0) }
+                }.pickerStyle(.segmented).padding(6)
+            }
+            WorkspaceSection("Bridge configuration") {
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 12) {
+                    GridRow {
+                        Text("Workspace").foregroundStyle(.secondary)
+                        TextField("Absolute project directory", text: $controller.project)
+                        Button("Browse…") { controller.choose(\.project, directory: true) }
+                    }
+                    GridRow {
+                        Text("Configuration").foregroundStyle(.secondary)
+                        TextField("Absolute configuration path", text: $controller.configuration)
+                        Button("Browse…") { controller.choose(\.configuration, directory: false) }
+                    }
+                    GridRow {
+                        Text("Server binary").foregroundStyle(.secondary)
+                        TextField("Absolute executable path", text: $controller.executable)
+                        Button("Browse…") { controller.choose(\.executable, directory: false) }
+                    }
+                    Divider().gridCellUnsizedAxes(.horizontal)
+                    Menu("Quick workspaces") {
+                        Button("Bedrock for Mac") { controller.project = controller.paths.home.appendingPathComponent("bedrock-mac").path }
+                        Button("mcbe-macos") { controller.project = controller.paths.home.appendingPathComponent("mcbe-macos").path }
+                        Button("Bridge development") { controller.project = controller.paths.root.path }
+                    }
+                }.padding(8).disabled(controller.active || controller.maintenanceBusy)
+            }
+            HStack(alignment: .center) {
+                Text(controller.settingsMessage).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Save settings") { controller.saveSettings() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut("s", modifiers: [.command])
+                    .disabled(controller.active || controller.maintenanceBusy)
+            }
+            Text("The existing JSON configuration, permissions and tunnel credential reference are reused unchanged.")
+                .font(.caption).foregroundStyle(.secondary)
+            WorkspaceSection("Server ports") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Development")
+                        TextField("Profile default", text: $controller.developmentPort)
+                            .frame(width: 150).disabled(controller.active || controller.maintenanceBusy)
+                    }
+                    if portArguments(controller.developmentPort) == nil {
+                        Text("Use blank or a whole port number from 1024 to 65535.").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text("Saved launch overrides; blank uses the profile. Use the copied commands in Terminal so detection matches your settings.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("Copy development start") {
+                        guard let ports = portArguments(controller.developmentPort) else { return }
+                        let args = [controller.executable, "--work-dir", controller.project, "--config", controller.configuration, "--require-authentication"] + controller.tuning.arguments() + controller.transcriptAccess.arguments + ports
+                        let command = args.map { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }.joined(separator: " ")
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(command, forType: .string)
+                    }
+                }.padding(6)
+            }
+            WorkspaceSection("Command access") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Review executable availability and configured permissions separately. The running bridge may use a different PATH or configuration.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Button(controller.commandReviewBusy ? "Reviewing…" : "Review command access") {
+                        controller.reviewCommands()
+                    }.disabled(controller.commandReviewBusy || controller.maintenanceBusy)
+                    Menu("Copy tool setup") {
+                        ForEach(["essential", "build", "performance"], id: \.self) { profile in
+                            Button(profile.capitalized) {
+                                controller.copyToolSetup(profile: profile)
+                            }
+                        }
+                        Divider()
+                        Button("Compiler cache only (sccache)") { controller.copyToolSetup(profile: "performance", tools: ["sccache"]) }
+                        Button("Search only (ripgrep)") { controller.copyToolSetup(profile: "essential", tools: ["rg"]) }
+                        Button("CMake and Ninja only") { controller.copyToolSetup(profile: "build", tools: ["cmake", "ninja"]) }
+                        Divider()
+                        Button("Performance + review selected configuration") { controller.copyToolSetup(profile: "performance", reviewAccess: true) }
+                            .disabled(controller.active)
+                        Button("Install performance tools and review access") { controller.reviewCommands(profile: "performance") }
+                            .disabled(controller.active || controller.commandReviewBusy || controller.maintenanceBusy)
+                    }.disabled(Bundle.main.url(forResource: "development_tools", withExtension: "py") == nil)
+                    if !controller.commandReview.isEmpty {
+                        Text(controller.commandReview)
+                            .font(.callout)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    Text("Review command access offers to install missing build tools while the bridge is stopped. Permission updates remain a separate local terminal review.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.padding(6)
+            }
+            WorkspaceSection("First-time setup") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Choose a project, then run the bridge's interactive quickstart in Terminal to configure authentication.")
+                    Button("Copy Quickstart Command") {
+                        func quote(_ value: String) -> String {
+                            "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+                        }
+                        var command = quote(controller.executable) + " quickstart"
+                        if !controller.project.isEmpty { command += " --work-dir " + quote(controller.project) }
+                        if !controller.configuration.isEmpty { command += " --config " + quote(controller.configuration) }
+                        guard let ports = portArguments(controller.developmentPort) else { return }
+                        if !ports.isEmpty { command += " " + ports.map(quote).joined(separator: " ") }
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(command, forType: .string)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
+            }
+        }
+    }
+
+    var performance: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            PageHeading(title: "Performance", subtitle: "Tune resources for the next launch without rewriting configuration.")
+            WorkspaceSection("Launch profile") {
+                VStack(alignment: .leading, spacing: 12) {
+                    Toggle("Override performance settings", isOn: $controller.tuning.enabled)
+                    Picker("Preset", selection: Binding(get: { controller.tuning.profile }, set: { controller.tuning.preset($0) })) {
+                        Text("Lightweight").tag("lightweight")
+                        Text("Balanced").tag("balanced")
+                        Text("Heavy").tag("heavy")
+                        Text("Custom").tag("custom")
+                    }.pickerStyle(.segmented)
+                    Toggle("Adaptive worker limits", isOn: $controller.tuning.adaptiveWorkers)
+                    Toggle("Performance telemetry", isOn: $controller.tuning.telemetry)
+                    Text("Telemetry records local performance events; existing payload logging settings are unchanged.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.padding(6)
+            }
+            WorkspaceSection("Advanced limits") {
+                VStack(alignment: .leading, spacing: 12) {
+                    Stepper("Scan workers: \(controller.tuning.scanSlots)", value: $controller.tuning.scanSlots, in: 1...32)
+                    Stepper("Batch jobs: \(controller.tuning.batchJobs)", value: $controller.tuning.batchJobs, in: 1...8)
+                    Stepper("Read jobs: \(controller.tuning.readJobs)", value: $controller.tuning.readJobs, in: 1...16)
+                    Divider()
+                    Stepper("Literal index entries: \(controller.tuning.literalIndexFiles)", value: $controller.tuning.literalIndexFiles, in: 0...8192, step: 256)
+                    Stepper("Repository index limit: \(controller.tuning.repositoryIndexMib) MiB", value: $controller.tuning.repositoryIndexMib, in: 16...1024, step: 16)
+                    Stepper("Idle language servers: \(controller.tuning.lspIdleMax)", value: $controller.tuning.lspIdleMax, in: 0...4)
+                    Stepper("Language-server idle time: \(controller.tuning.lspIdleSeconds)s", value: $controller.tuning.lspIdleSeconds, in: 0...300, step: 15)
+                    Stepper("Output token ceiling: \(controller.tuning.maxToolOutputTokens)", value: $controller.tuning.maxToolOutputTokens, in: 1024...65536, step: 1024)
+                    Text("Named presets may cap these values further. Choose Custom for explicit limits. Larger limits can increase memory and response size.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.padding(6).disabled(!controller.tuning.enabled)
+            }
+            Button("Restore Default Overrides") { controller.tuning = BridgeTuning() }
+        }.disabled(controller.active || controller.maintenanceBusy)
+    }
+
+    var memoryDashboard: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            PageHeading(title: "Memory & conversation archive", subtitle: "Inspect local transcript policy and archive coverage without sending message bodies to a model.")
+            WorkspaceSection("Transcript access for this app session") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Picker("Next launch", selection: $controller.transcriptAccess) {
+                        ForEach(TranscriptAccess.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    Text("Enabling access allows authenticated bridge clients to explicitly retrieve archived conversation text. The override is not saved, does not edit configuration, and resets when project, executable or configuration changes. Persistent memory must also be enabled. Stop and restart through the app to apply.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.padding(6).disabled(controller.active || controller.maintenanceBusy || controller.memoryBusy)
+            }
+            WorkspaceSection("Optional capture-helper comparison") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        TextField("Capture helper configuration path", text: $controller.captureConfiguration)
+                        Button("Choose…") { controller.choose(\.captureConfiguration, directory: false) }
+                    }
+                    Text("Uses the selected project and executable for both checks. This separate path is never used to launch the server.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.padding(6)
+            }
+            HStack {
+                Button("Inspect Memory") { controller.inspectMemory() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(controller.memoryBusy || controller.maintenanceBusy)
+                if controller.memoryBusy { ProgressView().controlSize(.small) }
+            }
+            Text(controller.memoryStatus).foregroundStyle(.secondary)
+            if let report = controller.memoryHealth {
+                HStack(alignment: .top, spacing: InterfaceMetrics.cardInset) {
+                    MetricTile(title: "Transcript records", value: report.transcriptRecords.map(String.init) ?? "Not inspected")
+                    MetricTile(title: "Conversations", value: report.conversations.map(String.init) ?? "Not inspected")
+                }
+                WorkspaceSection("Selected configuration") {
+                    Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 10) {
+                        GridRow { Text("Persistent memory"); Text(report.persistentMemoryEnabled ? "Enabled" : "Disabled") }
+                        GridRow { Text("Transcript opt-in"); Text(report.transcriptsEnabled ? "Enabled" : "Disabled") }
+                        GridRow { Text("Transcript recall policy"); Text(report.recallAllowed ? "Allowed" : "Disabled") }
+                        if let archiveAllowed = report.archiveRecallAllowed {
+                            GridRow { Text("Note archive access"); Text(archiveAllowed ? "Allowed" : "Disabled") }
+                        }
+                        GridRow { Text("Archive"); Text(report.archive.exists ? "Present" : "Not created") }
+                    }.padding(6)
+                }
+                if let working = report.working {
+                    WorkspaceSection("Working memory") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Quota: " + ByteCountFormatter.string(fromByteCount: working.quotaBytes, countStyle: .binary))
+                            if report.persistentMemoryEnabled, let payload = working.payloadBytes {
+                                Text("Note payload: " + ByteCountFormatter.string(fromByteCount: payload, countStyle: .binary))
+                                if working.quotaBytes > 0 { ProgressView(value: min(1, Double(payload) / Double(working.quotaBytes))) }
+                                if payload > working.quotaBytes { Text("Working notes exceed the configured quota.").foregroundStyle(.orange) }
+                                Text("Recoverable notes: " + (working.recoverableNotes.map(String.init) ?? "Not inspected"))
+                                Text("Saved plan: " + (working.hasPlan.map { $0 ? "Present" : "Absent" } ?? "Not inspected"))
+                                Text("Continuation checkpoint: " + (working.hasHandoff.map { $0 ? "Present" : "Absent" } ?? "Not inspected"))
+                            } else {
+                                Text("Working state not inspected or unavailable.").foregroundStyle(.secondary)
+                            }
+                            Text("Key and value bytes only; the saved plan and handoff have separate limits.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
+                    }
+                }
+                WorkspaceSection("Archived records") {
+                    Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 10) {
+                        GridRow { Text("Browser-origin records"); Text(report.browserRecords.map(String.init) ?? "Not inspected") }
+                        GridRow { Text("Browser conversations"); Text(report.browserConversations.map(String.init) ?? "Not inspected") }
+                        GridRow { Text("Distinct observed message IDs"); Text(report.browserMessageIds.map(String.init) ?? "Not inspected") }
+                        GridRow { Text("IDs with multiple revisions"); Text(report.browserEditedIds.map(String.init) ?? "Not inspected") }
+                        GridRow { Text("Unrecognized record IDs"); Text(report.browserUnrecognizedRecords.map(String.init) ?? "Not inspected") }
+                    }.padding(6)
+                }
+                if let capacity = controller.captureMemoryHealth ?? controller.memoryHealth,
+                   let quota = capacity.archiveQuotaBytes {
+                    WorkspaceSection(controller.captureMemoryHealth == nil ? "Main archive capacity" : "Capture-helper archive capacity") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Quota: " + ByteCountFormatter.string(fromByteCount: quota, countStyle: .binary))
+                            if let bytes = capacity.databaseBytes, let reuse = capacity.reusablePageBytes {
+                                Text("Database: " + ByteCountFormatter.string(fromByteCount: bytes, countStyle: .binary))
+                                if quota > 0 { ProgressView(value: min(1, Double(bytes) / Double(quota))) }
+                                Text("Reusable pages: " + ByteCountFormatter.string(fromByteCount: reuse, countStyle: .binary))
+                                if capacity.overQuota == true { Text("Existing database exceeds the configured quota.").foregroundStyle(.orange) }
+                            } else {
+                                Text("Page usage not inspected.").foregroundStyle(.secondary)
+                            }
+                            Text("These are SQLite main-database pages, not remaining message-text capacity. Other databases and journals are excluded.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
+                    }
+                }
+                Text(report.archive.directory).font(.caption.monospaced()).textSelection(.enabled)
+                Button("Reveal Archive in Finder") {
+                    NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: report.archive.directory)
+                }.disabled(!report.archive.exists)
+                if !report.recallAllowed {
+                    Text("To opt in, select Enable for this launch above or enable memory.transcriptsEnabled in the selected configuration. Persistent memory and the archive quota must also be enabled.")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if let capture = controller.captureMemoryHealth {
+                WorkspaceSection("Capture-helper archive") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(capture.recallAllowed ? "Capture configuration: transcript access allowed" : "Capture configuration: transcript access disabled")
+                        Text("Browser records: " + (capture.browserRecords.map(String.init) ?? "Not inspected"))
+                        Text("Distinct observed IDs: " + (capture.browserMessageIds.map(String.init) ?? "Not inspected"))
+                        Text("IDs with multiple revisions: " + (capture.browserEditedIds.map(String.init) ?? "Not inspected"))
+                        Text(capture.archive.directory).font(.caption.monospaced()).textSelection(.enabled)
+                        if let report = controller.memoryHealth, report.archive.directory == capture.archive.directory {
+                            Text(capture.recallAllowed && !report.recallAllowed ? "Both configurations use this archive. Main recall is disabled." : "Both configurations use this archive.")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Button("Reveal Capture Archive in Finder") {
+                                NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: capture.archive.directory)
+                            }.disabled(!capture.archive.exists)
+                            if controller.memoryHealth != nil {
+                                Text("The main bridge points to a different archive.").foregroundStyle(.secondary)
+                            }
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
+                }
+            } else if !controller.captureConfiguration.isEmpty && controller.memoryHealth != nil {
+                Text("Capture-helper comparison unavailable. Verify its configuration path.").foregroundStyle(.secondary)
+            }
+            WorkspaceSection("Local recall check") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Test whether historical evidence fits a new conversation's input. The query is passed through a local pipe, not saved or sent to a model.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    TextField("Enter a historical topic or identifier", text: $controller.probeQuery)
+                    Picker("Context budget", selection: $controller.probeBudget) {
+                        Text("4 KiB").tag(4096)
+                        Text("8 KiB").tag(8192)
+                        Text("32 KiB").tag(32768)
+                    }.pickerStyle(.segmented)
+                    Picker("Semantic fallback (this check)", selection: $controller.probeSemanticAccess) {
+                        Text("Configured").tag(TranscriptAccess.configured)
+                        Text("Enabled").tag(TranscriptAccess.enabled)
+                        Text("Disabled").tag(TranscriptAccess.disabled)
+                    }
+                    Text("Optional local model; existing index only, bounded scan. Requires transcript access and sufficient context budget.").font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Button("Check recall") { controller.probeMemory() }.buttonStyle(.borderedProminent)
+                            .disabled(controller.probeBusy || controller.memoryBusy || controller.maintenanceBusy || controller.probeQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || controller.probeQuery.utf8.count > 1024)
+                        Button("Clear") { controller.probeQuery = "" }
+                        if controller.probeBusy { ProgressView().controlSize(.small) }
+                    }
+                    Text(controller.probeStatus).font(.caption).foregroundStyle(.secondary)
+                    if let probe = controller.probeReport {
+                        Text(probe.projectMemoryInPreview ? "Historical evidence included" : "No historical evidence included")
+                        ProgressView(value: Double(probe.encodedInputBytes) / Double(probe.contextBytes))
+                        Text("\(probe.encodedInputBytes) of \(probe.contextBytes) encoded input bytes")
+                            .font(.caption.monospacedDigit())
+                        if let counts = probe.evidenceCounts {
+                            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 4) {
+                                GridRow { Text("Transcript matches"); Text(String(counts.transcriptMatches)) }
+                                if let terminology = counts.terminologyMatches {
+                                    GridRow { Text("Terminology fallback (subset)"); Text(String(terminology)) }
+                                }
+                                if let semantic = counts.semanticMatches {
+                                    GridRow { Text("Semantic fallback (subset)"); Text(String(semantic)) }
+                                }
+                                GridRow { Text("Task matches"); Text(String(counts.taskMatches)) }
+                                GridRow { Text("Checkpoint history"); Text(String(counts.historyMatches)) }
+                                GridRow { Text("Archive notes"); Text(String(counts.archiveNotes)) }
+                            }.font(.caption)
+                            if probe.evidenceScope == "transcript" {
+                                Text("Transcript-only search; other evidence lanes were not included.").font(.caption).foregroundStyle(.secondary)
+                            }
+                            if probe.stemStatus == "unavailable" {
+                                Text("Word-form index unavailable. Other historical evidence was retained; some inflected-word matches may be missing.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            if probe.semanticScanScope == "recent_and_lexical_candidates", let older = probe.semanticOlderCandidateChunks {
+                                Text("Partial semantic coverage: recent index plus \(older) older candidate chunks scored. Older evidence may still be missing.").font(.caption).foregroundStyle(.secondary)
+                            } else if probe.semanticScanScope == "recent_index_window" {
+                                Text("Partial semantic coverage: recent index only. Use explicit recall for older evidence.").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
+            }
+            Text("Records can include edits. A local count is not a server-side history total. Complete ChatGPT history and perfect recall cannot be verified from this archive.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    var diagnostics: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            PageHeading(title: "Diagnostics", subtitle: "Validate effective local configuration and security readiness.")
+            HStack {
+                Button("Validate Configuration") { controller.validate() }
+                    .buttonStyle(.borderedProminent).disabled(controller.active || controller.maintenanceBusy)
+                if controller.maintenanceBusy { ProgressView().controlSize(.small) }
+            }
+            Text(controller.diagnosticMessage).foregroundStyle(.secondary)
+            if let report = controller.report {
+                WorkspaceSection("Effective server configuration") {
+                    Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 10) {
+                        GridRow { Text("Bridge version"); Text(report.version) }
+                        GridRow { Text("Platform"); Text("\(report.platform) / \(report.arch)") }
+                        GridRow { Text("Native tools"); Text("\(report.nativeTools)") }
+                        GridRow { Text("Port"); Text("\(report.port)") }
+                        GridRow { Text("Authentication"); Text(report.tunnelConfigured ? "Native tunnel" : report.bearerConfigured ? "Bearer configured" : "Not configured") }
+                        GridRow { Text("Execution mode"); Text(report.executionMode) }
+                        GridRow { Text("Allowed commands"); Text("\(report.allowedCommands)") }
+                        GridRow { Text("Profile"); Text(report.profile) }
+                        GridRow { Text("Scan / batch / read"); Text("\(report.scanSlots) / \(report.batchJobs) / \(report.readJobs)") }
+                        GridRow { Text("Literal cache entries"); Text("\(report.literalIndexFiles)") }
+                        GridRow { Text("Repository index budget"); Text("\(report.repositoryIndexMib) MiB") }
+                        GridRow { Text("Output ceiling"); Text(report.maxToolOutputTokens.map(String.init) ?? "Server default") }
+                        GridRow { Text("Transcript access"); Text(report.transcriptAccess.map { $0 ? "Enabled" : "Disabled" } ?? "Unknown") }
+                        GridRow { Text("Automatic semantic fallback"); Text(report.automaticSemanticRecall.map { $0 ? "Enabled" : "Disabled" } ?? "Unknown") }
+                    }.padding(6)
+                }
+            }
+            Text("Validation does not launch a tunnel, contact ChatGPT, or prove remote connectivity. No tokens or credential paths are displayed.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+@main
+struct CodexFreeApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    var body: some Scene {
+        Window("Codex Free Plus", id: "main") {
+            MainView(controller: BridgeController.shared)
+        }
+        .defaultSize(width: 1000, height: 700)
+        .windowStyle(.titleBar)
+    }
+}

@@ -1,0 +1,118 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, -apple-system, sans-serif;
+  --canvas: #fafafa;
+  --panel: #ffffff;
+  --inset: #f8f8f8;
+  --ink: #191919;
+  --muted: #595959;
+  --line: #dedede;
+  --line-strong: #777777;
+  --accent: #262626;
+  --accent-hover: #404040;
+  --accent-pressed: #191919;
+  --on-accent: #ffffff;
+  --active-panel: #ffffff;
+  --success: #146145;
+  --attention: #893b15;
+  --attention-panel: #ffffff;
+  --space: .25rem;
+  --radius-sm: .5rem;
+  --radius-md: .75rem;
+  --radius-lg: .75rem;
+  --control: 2.75rem;
+  --target-min: 24px;
+  --text-sm: .875rem;
+  --focus-width: 2px;
+  --focus-offset: 3px;
+  --version-size: .8rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --canvas: #191919;
+    --panel: #222222;
+    --inset: #1d1d1d;
+    --ink: #f2f2f2;
+    --muted: #b0b0b0;
+    --line: #383838;
+    --line-strong: #858585;
+    --accent: #e0e0e0;
+    --accent-hover: #f5f5f5;
+    --accent-pressed: #cccccc;
+    --on-accent: #181818;
+    --active-panel: #222222;
+    --success: #8ce4c6;
+    --attention: #ffc092;
+    --attention-panel: #222222;
+  }
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+body {
+  margin: 0;
+  background: var(--canvas);
+  color: var(--ink);
+  accent-color: var(--accent);
+}
+
+h1, h2, p { margin: 0; }
+p { color: var(--muted); }
+main, header, section { min-inline-size: 0; }
+button, select, code, p { overflow-wrap: anywhere; }
+.brand {
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 650;
+  letter-spacing: .045em;
+}
+#version {
+  font-size: var(--version-size);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+button, select {
+  min-block-size: var(--control);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+}
+
+button {
+  padding: calc(var(--space) * 2) calc(var(--space) * 3);
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 650;
+  cursor: pointer;
+}
+
+select { max-inline-size: 100%; padding: var(--space) calc(var(--space) * 3); }
+button.secondary, button[data-action="stop"], button:disabled {
+  border-color: var(--line-strong);
+  background: var(--panel);
+  color: var(--ink);
+}
+button:not(:disabled):hover { background: var(--accent-hover); }
+button:not(:disabled):active { background: var(--accent-pressed); }
+button.secondary:not(:disabled):hover, button[data-action="stop"]:not(:disabled):hover {
+  background: var(--inset);
+  border-color: var(--accent);
+}
+button:disabled, select:disabled { color: var(--muted); cursor: default; }
+
+:is(button, select, input, summary, a):focus-visible {
+  outline: var(--focus-width) solid var(--accent);
+  outline-offset: var(--focus-offset);
+}
+
+@media (forced-colors: active) {
+  button, select, section, .status { border: 1px solid CanvasText; }
+  :is(button, select, input, summary, a):focus-visible { outline-color: Highlight; }
+}

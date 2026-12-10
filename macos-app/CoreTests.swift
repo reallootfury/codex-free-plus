@@ -1,0 +1,169 @@
+import Foundation
+
+@main
+struct CoreTests {
+    static func check(_ condition: @autoclosure () -> Bool, _ message: String) {
+        if !condition() {
+            FileHandle.standardError.write(Data(("FAIL: " + message + "\n").utf8))
+            exit(1)
+        }
+    }
+
+    static func main() throws {
+        check(portArguments("") == [], "blank port uses profile")
+        check(portArguments("3002") == ["--port", "3002"], "explicit port")
+        check(portArguments("65535") == ["--port", "65535"], "upper bound")
+        for invalid in ["0", "1023", "65536", "abc", " 3002", "+3002"] {
+            check(portArguments(invalid) == nil, "invalid port \(invalid)")
+        }
+        check(BridgeEvent.parse("Tools loaded (51): 51 native + 0 upstream-facing MCP tools") == .toolCount(51), "tool count")
+        check(BridgeEvent.parse("OpenAI Secure MCP Tunnel: ready") == .ready, "ready")
+        check(BridgeEvent.parse("OpenAI Secure MCP Tunnel: restarted; readiness /readyz") == .ready, "restarted")
+        check(BridgeEvent.parse("OpenAI Secure MCP Tunnel: restart attempt 1 in 2s") == .reconnecting, "reconnecting")
+        check(BridgeEvent.parse("secret token") == nil, "ignore unrecognized data")
+        let reader = EventReader()
+        check(reader.feed(Data("OpenAI Secure MCP".utf8)).isEmpty, "partial line")
+        check(reader.feed(Data(" Tunnel: ready\nsecret\n".utf8)) == [.ready], "split line")
+        check(reader.feed(Data((String(repeating: "x", count: 10000) + "\nTools loaded (2): ready\n").utf8)) == [.toolCount(2)], "bounded oversized line")
+        let prefix = "Tools loaded (7): "
+        let exact = prefix + String(repeating: "x", count: 4096 - prefix.utf8.count)
+        check(reader.feed(Data(exact.utf8)).isEmpty, "line boundary waits for newline")
+        check(reader.feed(Data("\n".utf8)) == [.toolCount(7)], "accept exact 4096-byte line")
+        check(reader.feed(Data(exact.utf8)).isEmpty && reader.feed(Data("x".utf8)).isEmpty, "skip fragmented oversized line")
+        let following = Data([10, 255, 10]) + Data("OpenAI Secure MCP Tunnel: ready\r\n".utf8)
+        check(reader.feed(following) == [.ready], "recover after oversized and invalid UTF-8 lines")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("codexfree-test-" + UUID().uuidString, isDirectory: true)
+        let paths = BridgePaths(root: root, home: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: paths.debugCache, withIntermediateDirectories: true)
+        try Data("[package]".utf8).write(to: paths.checkout.appendingPathComponent("Cargo.toml"))
+        // /var on macOS is an alias for /private/var. Test with canonical root.
+        let canonical = BridgePaths(root: root.resolvingSymlinksInPath(), home: root)
+        check(canonical.cleanTargetIsSafe(), "safe target")
+        try FileManager.default.removeItem(at: paths.debugCache)
+        try FileManager.default.createSymbolicLink(at: paths.debugCache, withDestinationURL: paths.checkout)
+        check(!canonical.cleanTargetIsSafe(), "symlink target rejected")
+        let legacyRoot = root.appendingPathComponent("codex-free-transfer", isDirectory: true)
+        let currentRoot = root.appendingPathComponent("codex-free-plus", isDirectory: true)
+        let legacy = BridgePaths(root: legacyRoot, home: root)
+        try FileManager.default.createDirectory(at: legacy.checkout, withIntermediateDirectories: true)
+        try Data().write(to: legacy.checkout.appendingPathComponent("Cargo.toml"))
+        try Data().write(to: legacy.configuration)
+        check(BridgePaths.installed(in: root).root == legacyRoot, "legacy installation fallback")
+        try FileManager.default.moveItem(at: legacyRoot, to: currentRoot)
+        let relocated = BridgePaths.installed(in: root)
+        check(relocated.root == currentRoot, "renamed installation discovery")
+        check(relocated.restoreSavedPath(legacy.configuration.path) == relocated.configuration.path,
+              "saved configuration path after rename")
+        check(relocated.restoreSavedPath(legacy.binary.path) == legacy.binary.path, "missing replacement stays selectable")
+        let unrelated = legacyRoot.path + "-backup/mac-settings.json"
+        check(relocated.restoreSavedPath(unrelated) == unrelated, "legacy path prefix boundary")
+        let oldCheckout = relocated.checkout
+        let oldConfig = relocated.configuration
+        try FileManager.default.removeItem(at: relocated.checkout)
+        try Data().write(to: currentRoot.appendingPathComponent("Cargo.toml"))
+        let direct = BridgePaths.installed(in: root)
+        check(direct.checkout == currentRoot, "direct source checkout layout")
+        let releasePaths = BridgePaths(root: direct.checkout.resolvingSymlinksInPath(), home: direct.home)
+        let stagingRoot = releasePaths.checkout.appendingPathComponent("target/staged-release")
+        let receipt = stagingRoot.appendingPathComponent("current")
+        let staged = stagingRoot.appendingPathComponent("release.abcd1234/codex-free")
+        let stagedHelper = staged.deletingLastPathComponent().appendingPathComponent("codex-free-nl-embed")
+        check(releasePaths.stagedRelease == nil, "unbuilt staging path unavailable")
+        try FileManager.default.createDirectory(at: staged.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("release.abcd1234\n".utf8).write(to: receipt)
+        for executable in [staged, stagedHelper] {
+            try Data().write(to: executable)
+            check(releasePaths.stagedRelease == nil, "both staged files must be executable")
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        }
+        check(releasePaths.stagedRelease?.path == staged.path, "select complete staged generation")
+        try Data("release.wxyz9876\n".utf8).write(to: receipt)
+        check(releasePaths.stagedRelease == nil && releasePaths.canLaunch(staged.path), "selected generation survives new receipt")
+        try FileManager.default.removeItem(at: staged)
+        try FileManager.default.createSymbolicLink(at: staged, withDestinationURL: URL(fileURLWithPath: "/usr/bin/true"))
+        check(!releasePaths.canLaunch(staged.path), "launch rechecks the staged generation for symlinks")
+        try FileManager.default.createDirectory(at: direct.binary.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: direct.binary)
+        let privateConfig = root.appendingPathComponent(".codex-free/plus-local/mac-settings.json")
+        try FileManager.default.createDirectory(at: privateConfig.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.moveItem(at: oldConfig, to: privateConfig)
+        check(direct.defaultConfig == privateConfig.path, "configuration outside source checkout")
+        check(direct.restoreSavedPath(oldConfig.path) == privateConfig.path, "restore old settings path")
+        check(direct.restoreSavedPath(oldCheckout.path) == currentRoot.path, "restore old checkout path")
+        check(direct.restoreSavedPath(relocated.root.path + "/codex-free/target/release/codex-free") == direct.binary.path,
+              "restore old binary path")
+        check(paths.environment(base: ["PATH":"/usr/bin", "KEEP":"value"])["KEEP"] == "value", "preserve environment")
+        check(paths.environment(base: ["PATH":"/usr/bin"])["PATH"]?.hasPrefix("/opt/homebrew/opt/python@3.13/libexec/bin:") == true, "Python path")
+        let result = try runUtility("/usr/bin/printf", arguments: ["test"])
+        check(result.status == 0 && result.text == "test", "utility process")
+        let brew = """
+        {"platform":"Darwin","profile":"build","manager":"brew","packages":["ripgrep"],"steps":[["/opt/homebrew/bin/brew","install","ripgrep"]],"blocked":null,"selected":null,"requested_commands":["rg"],"remaining_unmapped":[]}
+        """
+        check(BrewProvisionPlan.parse(brew)?.installStep == ["/opt/homebrew/bin/brew","install","ripgrep"], "fixed brew install plan")
+        check(BrewProvisionPlan.parse(brew.replacingOccurrences(of: "\"install\"", with: "\"upgrade\""))?.installStep == nil, "reject unexpected operation")
+        check(BrewProvisionPlan.parse(brew.replacingOccurrences(of: "ripgrep", with: "--force"))?.installStep == nil, "reject package options")
+        check(BrewProvisionPlan.parse(brew.replacingOccurrences(of: "/opt/homebrew/bin/brew", with: "brew"))?.installStep == nil, "reject relative executable")
+        check(diskKiB(root) != nil, "storage query")
+        var tuning = BridgeTuning()
+        check(tuning.arguments().isEmpty, "override disabled by default")
+        tuning.enabled = true
+        tuning.preset("lightweight")
+        let arguments = tuning.arguments()
+        check(arguments.count == 2 && arguments[0] == "--performance-overrides", "typed override arguments")
+        let json = try JSONSerialization.jsonObject(with: Data(arguments[1].utf8)) as! [String: Any]
+        check(json["scanSlots"] as? Int == 4 && json["literalIndexFiles"] as? Int == 512, "lightweight preset")
+        tuning.preset("heavy")
+        check(tuning.scanSlots == 10 && tuning.maxToolOutputTokens == 65536, "heavy preset")
+        let report = BridgeReport.parse("""
+        warning
+        {"valid":true,"version":"1.9.1","platform":"darwin","arch":"arm64","nativeTools":51,"port":3000,"tunnelConfigured":true,"bearerConfigured":false,"executionMode":"allowlist","allowedCommands":383,"profile":"heavy","scanSlots":8,"batchJobs":6,"readJobs":8,"literalIndexFiles":4096,"repositoryIndexMib":128,"adaptiveWorkers":true,"maxToolOutputTokens":65536}
+        """)
+        check(report?.safeToLaunch == true && report?.nativeTools == 51, "validated diagnostics")
+        check(BridgeReport.parse("invalid response") == nil, "invalid diagnostics")
+        let health = MemoryHealth.parse("""
+        {"transcripts_enabled":true,"persistent_memory_enabled":true,"recall_allowed":true,"archive":{"directory":"/tmp/archive","exists":true},"transcript_records":4,"conversations":2,"browser_records":3,"browser_conversations":1,"host_completeness_verified":false}
+        """)
+        check(health?.browserRecords == 3 && health?.recallAllowed == true, "memory health report")
+        check(health?.working == nil && health?.archiveRecallAllowed == nil, "legacy memory report remains compatible")
+        let archiveOnly = """
+        {"transcripts_enabled":false,"persistent_memory_enabled":true,"recall_allowed":false,"archive_recall_allowed":true,"archive":{"directory":"/tmp/archive","exists":true},"database_bytes":57344,"working":{"quota_bytes":16384,"payload_bytes":8192,"recoverable_notes":11,"has_plan":false,"has_handoff":true},"host_completeness_verified":false}
+        """
+        let separate = MemoryHealth.parse(archiveOnly)
+        check(separate?.archiveRecallAllowed == true && separate?.recallAllowed == false, "independent archive policy")
+        check(separate?.working?.payloadBytes == 8192 && separate?.working?.hasHandoff == true, "working state metadata")
+        check(MemoryHealth.parse(archiveOnly.replacingOccurrences(of: "8192", with: "-1")) == nil, "reject negative working size")
+        check(MemoryHealth.parse("invalid") == nil, "invalid memory report")
+        let probe = """
+        {"local_only":true,"project_memory_sent":false,"project_memory_in_preview":true,"context_bytes":8192,"encoded_input_bytes":1200,"omitted_prior_turns":0,"compacted_prior_turns":0}
+        """
+        check(RecallProbeReport.parse(probe,budget:8192)?.projectMemoryInPreview == true, "valid local recall check")
+        check(RecallProbeReport.parse(probe,budget:4096) == nil, "reject mismatched context budget")
+        check(RecallProbeReport.parse(probe.replacingOccurrences(of: "1200", with: "9000"),budget:8192) == nil, "reject oversized report")
+        let sources = """
+        {"local_only":true,"project_memory_sent":false,"project_memory_in_preview":true,"context_bytes":8192,"encoded_input_bytes":1200,"omitted_prior_turns":0,"compacted_prior_turns":0,"evidence_scope":"transcript","evidence_counts":{"task_matches":0,"history_matches":0,"transcript_matches":2,"archive_notes":0}}
+        """
+        check(RecallProbeReport.parse(sources,budget:8192)?.evidenceCounts?.transcriptMatches == 2, "metadata source breakdown")
+        let degraded = sources.replacingOccurrences(of: "\"evidence_scope\":\"transcript\"", with: "\"evidence_scope\":\"transcript\",\"stem_status\":\"unavailable\"")
+        check(RecallProbeReport.parse(degraded,budget:8192)?.stemStatus == "unavailable", "degraded word index status")
+        check(RecallProbeReport.parse(degraded.replacingOccurrences(of: "\"stem_status\":\"unavailable\"", with: "\"stem_status\":\"unknown\""),budget:8192) == nil, "reject unknown word index status")
+        check(RecallProbeReport.parse(degraded.replacingOccurrences(of: "\"project_memory_in_preview\":true", with: "\"project_memory_in_preview\":false"),budget:8192) == nil, "reject word index status without evidence")
+        let fallback = sources.replacingOccurrences(of: "\"archive_notes\":0", with: "\"archive_notes\":0,\"terminology_matches\":1")
+        check(RecallProbeReport.parse(fallback,budget:8192)?.evidenceCounts?.terminologyMatches == 1, "terminology subset reported")
+        check(RecallProbeReport.parse(fallback.replacingOccurrences(of: "\"terminology_matches\":1", with: "\"terminology_matches\":3"),budget:8192) == nil, "reject impossible terminology subset")
+        let semanticFallback = fallback.replacingOccurrences(of: "\"terminology_matches\":1", with: "\"terminology_matches\":0,\"semantic_matches\":2")
+        check(RecallProbeReport.parse(semanticFallback,budget:8192)?.evidenceCounts?.semanticMatches == 2, "semantic subset reported")
+        check(RecallProbeReport.parse(semanticFallback.replacingOccurrences(of: "\"semantic_matches\":2", with: "\"semantic_matches\":3"),budget:8192) == nil, "reject impossible semantic subset")
+        let partial = semanticFallback.replacingOccurrences(of: "\"evidence_scope\":\"transcript\"", with: "\"evidence_scope\":\"transcript\",\"semantic_scan_scope\":\"recent_and_lexical_candidates\",\"semantic_older_candidate_chunks\":32")
+        check(RecallProbeReport.parse(partial,budget:8192)?.semanticOlderCandidateChunks == 32, "partial old-candidate metadata")
+        check(RecallProbeReport.parse(partial.replacingOccurrences(of: "\"semantic_older_candidate_chunks\":32", with: "\"semantic_older_candidate_chunks\":1025"),budget:8192) == nil, "reject excessive old-candidate count")
+        check(RecallProbeReport.parse(partial.replacingOccurrences(of: "recent_and_lexical_candidates", with: "unknown"),budget:8192) == nil, "reject unknown semantic scope")
+        check(TranscriptAccess.configured.semanticArguments.isEmpty, "default semantic probe uses configuration")
+        check(TranscriptAccess.enabled.semanticArguments == ["--automatic-semantic-recall", "true"], "explicit local semantic opt-in")
+        check(RecallProbeReport.parse(sources.replacingOccurrences(of: "\"transcript_matches\":2", with: "\"transcript_matches\":-1"),budget:8192) == nil, "reject invalid count")
+        check(TranscriptAccess.configured.arguments.isEmpty, "default does not change privacy policy")
+        check(TranscriptAccess.enabled.arguments == ["--transcript-access", "true"], "explicit opt-in")
+        check(TranscriptAccess.disabled.arguments == ["--transcript-access", "false"], "explicit opt-out")
+        print("PASS: native manager core checks")
+    }
+}

@@ -1,0 +1,1786 @@
+"""Optional, dependency-light Windows/Linux settings panel (Python 3 + Tk).
+
+The panel manages its own authenticated bridge process, builds terminal
+commands, and can explicitly register a browser helper. The bridge owns
+its tunnel. The panel never stops an independently launched bridge.
+"""
+import json
+import os
+import platform
+from pathlib import Path
+import queue
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import uuid
+from time import monotonic
+from collections import deque
+from managed_bridge import ManagedBridge, port_occupied, poll_interval_ms, listener_status, port_override
+from development_tools import (merge_config, desktop_provision_plan, desktop_failure,
+                               install_desktop_reviewed, local_lookup, package_choices,
+                               select_package_plan, refresh_windows_path, llvm_path_repair,
+                               repair_llvm_path, stream_install_step)
+from functools import lru_cache
+from desktop_style import DesktopStyle, set_scrollbar, update_event_text
+
+# Desktop UI release; independent of the selected bridge and preference schema.
+PANEL_VERSION = "1.3.25"
+PANEL_BUILD = "174"
+PANEL_IDENTITY = f"v{PANEL_VERSION} · build {PANEL_BUILD}"
+
+class InstallOutput:
+    """Bounded local worker-to-Tk output; no persistent log or idle worker."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.chunks = deque(maxlen=32)
+        self.dropped = False
+        self.pending_chars = 0
+
+    def append(self, value):
+        if not value:
+            return
+        # Plain text only. Do not interpret terminal control sequences.
+        value = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", value)
+        value = value.replace("\r\n", "\n").replace("\r", "\n")
+        with self.lock:
+            if len(value) > 4096 or len(self.chunks) == self.chunks.maxlen:
+                self.dropped = True
+            chunk = value[-4096:]
+            if len(self.chunks) == self.chunks.maxlen:
+                self.pending_chars -= len(self.chunks.popleft())
+            self.chunks.append(chunk)
+            self.pending_chars += len(chunk)
+            # Retain only characters that can survive the next drain.
+            while self.pending_chars > 32768:
+                self.dropped = True
+                excess = self.pending_chars - 32768
+                first = self.chunks[0]
+                if len(first) <= excess:
+                    self.pending_chars -= len(self.chunks.popleft())
+                else:
+                    self.chunks[0] = first[excess:]
+                    self.pending_chars -= excess
+
+    def drain(self):
+        with self.lock:
+            value = "".join(self.chunks)
+            if self.dropped:
+                value = "[Earlier pending output omitted]\n" + value
+            self.chunks.clear()
+            self.dropped = False
+            self.pending_chars = 0
+        return value
+
+TOOL_PURPOSES = {
+    "git": "Version control", "python": "Python development", "python3": "Python development",
+    "node": "JavaScript runtime", "npm": "JavaScript packages", "rg": "Fast source search",
+    "cargo": "Rust development", "rustc": "Rust compiler", "cmake": "Build configuration",
+    "ninja": "Fast incremental builds", "make": "Build automation", "clang": "C/C++ compiler",
+    "jq": "JSON processing", "ccache": "C/C++ compiler cache", "sccache": "Shared compiler cache",
+    "hyperfine": "Benchmarking", "shellcheck": "Shell script checks", "uv": "Python package management",
+    "cargo-nextest": "Parallel Rust tests", "cargo-audit": "Dependency security checks",
+    "cargo-bloat": "Binary size analysis", "cargo-llvm-lines": "Compiler code size analysis",
+    "samply": "CPU profiling",
+}
+
+PRESETS = {
+    "lightweight": (4, 2, 4, 512, 32, 1, 30, 16384),
+    "balanced": (8, 6, 8, 4096, 128, 2, 60, 32768),
+    "heavy": (10, 8, 10, 8192, 256, 3, 90, 65536),
+}
+FIELDS = (
+    ("scanSlots", "Scan workers", 1, 32),
+    ("batchJobs", "Batch jobs", 1, 8),
+    ("readJobs", "Read jobs", 1, 16),
+    ("literalIndexFiles", "Literal cache entries", 0, 8192),
+    ("repositoryIndexMib", "Repository index MiB", 16, 1024),
+    ("lspIdleMax", "Idle language servers", 0, 4),
+    ("lspIdleSeconds", "Language server idle seconds", 0, 300),
+    ("maxToolOutputTokens", "Output tokens", 1024, 65536),
+)
+
+# Shared semantic roles, not per-widget color overrides.
+PANEL_PALETTES = {
+    # Match SwiftUI InterfaceMetrics; secondary colors remain contrast-tested.
+    "Light": dict(surface="#FFFFFF", rail="#F4F4F4", fg="#191919",
+                  muted="#595959", line="#DEDEDE", accent="#262626",
+                  hover="#404040", selected="#E5E5E5", on_accent="#FFFFFF",
+                  strong="#777777", inset="#F8F8F8", canvas="#FAFAFA"),
+    "Dark": dict(surface="#222222", rail="#161616", fg="#F2F2F2",
+                 muted="#B0B0B0", line="#383838", accent="#E0E0E0",
+                 hover="#F5F5F5", selected="#333333", on_accent="#181818",
+                 strong="#858585", inset="#1D1D1D", canvas="#191919"),
+}
+PAGE_INSET, SECTION_GAP, CARD_INSET, SIDEBAR_WIDTH, SIDEBAR_INSET = 24, 16, 16, 224, 12
+PAGE_TITLES = {
+    "Workspace": ("Engineering workspace", "Local bridge and resource management"),
+    "Performance": ("Performance", "Tune the next launch without rewriting your server configuration."),
+    "Memory": ("Memory & conversation archive", "Inspect local archive health and connect your browser companion."),
+    "Storage": ("Storage & maintenance", "Inspect disk capacity and archive usage without deleting files."),
+    "Diagnostics": ("Diagnostics", "Validate effective settings and test local recall."),
+    "Settings": ("Workspace settings", "Manage local paths, appearance and command access."),
+}
+
+
+def format_bytes(value):
+    if type(value) is not int or not 0 <= value <= 2**64 - 1:
+        return "Not measured"
+    if value < 1024:
+        return f"{value} B"
+    for unit in ("KiB", "MiB", "GiB", "TiB"):
+        value /= 1024
+        if value < 1024 or unit == "TiB":
+            return f"{value:.1f} {unit}"
+
+
+def make_overrides(profile, values, adaptive=True, telemetry=False):
+    if profile not in (*PRESETS, "custom"):
+        raise ValueError("Invalid profile")
+    result = {"workloadProfile": profile, "adaptiveWorkers": bool(adaptive),
+              "telemetry": bool(telemetry)}
+    for key, label, low, high in FIELDS:
+        n = int(values[key])
+        if not low <= n <= high:
+            raise ValueError(f"{label} must be {low}..{high}")
+        result[key] = n
+    return result
+
+
+def make_args(binary, project, config, overrides=None, mode="serve", port=""):
+    args = [str(binary)]
+    if mode == "quickstart":
+        args += ["quickstart"]
+    if project:
+        args += ["--work-dir", str(project)]
+    if config:
+        args += ["--config", str(config)]
+    selected = port_override(port)
+    if selected is not None:
+        args += ["--port", str(selected)]
+    if mode != "quickstart":
+        if overrides is not None:
+            args += ["--performance-overrides", json.dumps(overrides, separators=(",", ":"))]
+        args += ["--check-config"] if mode == "validate" else ["--require-authentication"]
+    return args
+
+
+def terminal_command(args, windows=False):
+    if windows:
+        # PowerShell literals; no interpolated variables or shell evaluation.
+        return "& " + " ".join("'" + arg.replace("'", "''") + "'" for arg in args)
+    return shlex.join(args)
+
+
+def parse_report(stdout):
+    for line in reversed(stdout.splitlines()):
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and value.get("valid") is True:
+            # Only expose known, nonsensitive values from the report.
+            names = ("version", "platform", "arch", "nativeTools", "port",
+                     "tunnelConfigured", "bearerConfigured", "executionMode",
+                     "allowedCommands", "profile", "scanSlots", "batchJobs",
+                     "readJobs", "literalIndexFiles", "repositoryIndexMib",
+                     "adaptiveWorkers", "maxToolOutputTokens")
+            return {k: value[k] for k in names if k in value}
+    raise ValueError("Server did not return a valid configuration report")
+
+
+def parse_memory_report(stdout):
+    value = json.loads(stdout)
+    if not isinstance(value, dict) or type(value.get("transcripts_enabled")) is not bool:
+        raise ValueError("Server did not return a valid memory report")
+    names = ("persistent_memory_enabled", "transcripts_enabled", "recall_allowed", "archive_recall_allowed",
+             "transcript_records", "conversations", "browser_records", "browser_conversations",
+             "browser_message_ids", "browser_edited_ids", "browser_unrecognized_records",
+             "host_completeness_verified",
+             "archive_quota_bytes", "database_bytes", "reusable_page_bytes", "over_quota")
+    result = {key: value[key] for key in names if key in value and
+              (value[key] is None or type(value[key]) in (bool, int))}
+    working = value.get("working")
+    if isinstance(working, dict):
+        result["working"] = {
+            key: working[key] for key in ("payload_bytes", "quota_bytes", "recoverable_notes", "has_plan", "has_handoff")
+            if key in working and (working[key] is None or type(working[key]) in (bool, int))}
+    return result
+
+
+def memory_health_summary(report):
+    def flag(key):
+        value = report.get(key)
+        return "Enabled" if value is True else "Disabled" if value is False else "Unknown"
+    messages = report.get("browser_message_ids")
+    saved = str(messages) if report.get("recall_allowed") is True and type(messages) is int and messages >= 0 else "Not inspected"
+    summary = (f"Project memory: {flag('persistent_memory_enabled')}\n"
+            f"Transcript access: {flag('transcripts_enabled')}\n"
+            f"Effective recall: {flag('recall_allowed')}\n"
+            f"Committed browser message IDs: {saved}\n"
+            "Host history completeness: Not verified")
+    quota, used, reusable = (report.get(k) for k in
+                            ("archive_quota_bytes", "database_bytes", "reusable_page_bytes"))
+    def valid_bytes(value):
+        return type(value) is int and 0 <= value <= 2**64 - 1
+    working = report.get("working")
+    if isinstance(working, dict):
+        permitted = report.get("persistent_memory_enabled") is True
+        count, payload, limit = (working.get(k) for k in
+                                 ("recoverable_notes", "payload_bytes", "quota_bytes"))
+        summary += "\nWorking notes: " + (str(count) if permitted and valid_bytes(count) else "Not inspected")
+        if permitted and valid_bytes(payload):
+            summary += "\nWorking payload: " + format_bytes(payload) + " / " + format_bytes(limit)
+            if valid_bytes(limit) and limit > 0:
+                summary += f" ({100 * payload / limit:.1f}%)"
+            if valid_bytes(limit) and payload > limit:
+                summary += "\nWorking notes exceed configured quota."
+        else:
+            summary += "\nWorking payload: Not inspected"
+        for label, key in (("Saved plan", "has_plan"), ("Continuation checkpoint", "has_handoff")):
+            present = working.get(key) if permitted else None
+            summary += "\n" + label + ": " + ("Present" if present is True else "Absent" if present is False else "Not inspected")
+    archive_allowed = report.get("archive_recall_allowed", report.get("recall_allowed"))
+    if "archive_recall_allowed" in report:
+        summary += "\nArchive access: " + flag("archive_recall_allowed")
+    summary += "\nArchive quota: " + format_bytes(quota)
+    if archive_allowed is not True or not valid_bytes(used):
+        return summary + "\nPage usage: Not inspected"
+    summary += "\nDatabase pages: " + format_bytes(used)
+    if valid_bytes(quota) and quota > 0:
+        summary += f" ({100 * used / quota:.1f}% of quota)"
+    summary += "\nReusable pages: " + (format_bytes(reusable) if valid_bytes(reusable)
+                                      and reusable <= used else "Not measured")
+    if report.get("over_quota") is True or (valid_bytes(quota) and used > quota):
+        summary += "\nExisting database exceeds configured quota."
+    return summary + "\nSQLite main database pages only; not remaining message capacity."
+
+
+def memory_args(binary, project, config):
+    return [str(binary), "context-history", "memory-health", "--work-dir", str(project),
+            "--config", str(config)]
+
+
+def probe_args(binary, project, config, conversation, query, budget):
+    if not query.strip() or "\0" in query or len(query.encode("utf-8")) > 1024:
+        raise ValueError("Enter a recall query of 1–1024 UTF-8 bytes")
+    if budget not in (4096, 8192, 32768):
+        raise ValueError("Choose a supported context budget")
+    return [str(binary), "context-history", "chat-preview", "--conversation", conversation,
+            "--context-bytes", str(budget), "--include-project-memory", "--metadata-only",
+            "--work-dir", str(project), "--config", str(config)]
+
+
+def parse_probe_report(stdout, budget):
+    def integer(value, low, high):
+        return type(value) is int and low <= value <= high
+    value = json.loads(stdout)
+    if (not isinstance(value, dict) or value.get("local_only") is not True or
+            value.get("project_memory_sent") is not False or
+            not integer(value.get("context_bytes"), budget, budget) or
+            not integer(value.get("encoded_input_bytes"), 2, budget) or
+            type(value.get("project_memory_in_preview")) is not bool or
+            not all(integer(value.get(k), 0, 2**53-1) for k in
+                    ("omitted_prior_turns", "compacted_prior_turns"))):
+        raise ValueError("Invalid local recall metadata")
+    counts = value.get("evidence_counts")
+    keys = ("task_matches", "history_matches", "transcript_matches", "archive_notes")
+    extra = ("semantic_matches", "terminology_matches")
+    if (not isinstance(counts, dict) or not all(integer(counts.get(k), 0, 64) for k in keys) or
+            not all(integer(counts.get(k, 0), 0, counts["transcript_matches"]) for k in extra) or
+            sum(counts.get(k, 0) for k in extra) > counts["transcript_matches"] or
+            value.get("evidence_scope") not in ("none", "transcript", "context")):
+        raise ValueError("Invalid recall evidence counts")
+    result = {k: value[k] for k in ("local_only", "project_memory_sent",
+              "project_memory_in_preview", "context_bytes", "encoded_input_bytes",
+              "omitted_prior_turns", "compacted_prior_turns", "evidence_scope")}
+    result["evidence_counts"] = {k: counts[k] for k in (*keys, *extra) if k in counts}
+    # Only bounded, recognized metadata is displayed; prompt and archive text
+    # are neither stored in preferences nor included in the report.
+    if value.get("stem_status") == "unavailable":
+        result["stem_status"] = "unavailable"
+    if value.get("semantic_scan_scope") in ("recent_index_window", "recent_and_lexical_candidates"):
+        result["semantic_scan_scope"] = value["semantic_scan_scope"]
+    if integer(value.get("semantic_older_candidate_chunks"), 0, 1024):
+        result["semantic_older_candidate_chunks"] = value["semantic_older_candidate_chunks"]
+    return result
+
+
+def default_workspace(script, windows=None):
+    """Prefer an in-place checkout over a portable sibling executable."""
+    if windows is None:
+        windows = os.name == "nt"
+    folder = Path(script).resolve().parent
+    name = "codex-free.exe" if windows else "codex-free"
+    if folder.name == "packaging" and (folder.parent / "Cargo.toml").is_file():
+        return folder.parent / "target" / "release" / name, folder.parent
+    return folder / name, None
+
+
+def capture_registration_args(script, binary, project, config, browser, extension_id, windows=None):
+    if windows is None:
+        windows = os.name == "nt"
+    if browser not in ("chrome", "chromium", "edge") or not re.fullmatch("[a-p]{32}", extension_id):
+        raise ValueError("Choose a browser and enter its 32-character unpacked extension ID")
+    folder = Path(script).resolve().parent
+    checkout = folder.name == "packaging" and (folder.parent / "Cargo.toml").is_file()
+    capture = folder / "chatgpt_capture" if checkout else folder / "packaging/chatgpt_capture"
+    installer = capture / "install_native_host.py"
+    if not installer.is_file() or not (capture / "extension/manifest.json").is_file():
+        raise ValueError("Browser companion files are unavailable")
+    interpreter = Path(sys.executable)
+    if windows and interpreter.name.lower() == "pythonw.exe":
+        interpreter = interpreter.with_name("python.exe")
+        if not interpreter.is_file():
+            raise ValueError("Console Python interpreter is unavailable")
+    args = [str(interpreter), str(installer), "--browser", browser, "--extension-id", extension_id,
+            "--executable", str(binary), "--project", str(project), "--config", str(config)]
+    if windows:
+        launcher = (capture / "windows-launcher/target/release/codex-free-capture-launcher.exe"
+                    if checkout else folder / "codex-free-capture-launcher.exe")
+        if not launcher.is_file():
+            raise ValueError("Build the native Windows capture launcher first")
+        args += ["--windows-launcher", str(launcher)]
+    return args + ["--confirm"]
+
+
+def operation_directory(args, mode):
+    flag = "--project" if mode == "register" else "--work-dir"
+    return args[args.index(flag)+1]
+
+
+PREF_LIMIT = 32768
+PAGES = tuple(PAGE_TITLES)
+LEGACY_PAGES = {"Context & memory": "Memory", "Server events": "Workspace", "Desktop Assistant": "Workspace"}
+
+
+def default_preferences(script):
+    binary, project = default_workspace(script)
+    return {"version": 1, "binary": str(binary), "project": str(project or ""),
+            "config": os.environ.get("CODEX_FREE_CONFIG") or str(Path.home() / ".codex-free/codex.config.json"),
+            "appearance": "Light", "page": PAGES[0], "override": False,
+            "profile": "balanced", "adaptive": True, "telemetry": False,
+            "browser": "chrome", "extension_id": "", "development_port": "",
+            "values": dict(zip((f[0] for f in FIELDS), PRESETS["balanced"]))}
+
+
+def validate_preferences(value, defaults):
+    if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != 1:
+        raise ValueError("Unsupported preferences format")
+    result = {**defaults, **{k: v for k, v in value.items() if k in defaults}}
+    if isinstance(result["page"], str):
+        result["page"] = LEGACY_PAGES.get(result["page"], result["page"])
+    for key in ("binary", "project", "config", "extension_id"):
+        item = result[key]
+        if not isinstance(item, str) or len(item) > 4096 or "\0" in item or "\n" in item or "\r" in item:
+            raise ValueError("Invalid preference text")
+    for key, choices in (("appearance", ("Light", "Dark")), ("page", PAGES),
+                         ("profile", (*PRESETS, "custom")), ("browser", ("chrome", "chromium", "edge"))):
+        if result[key] not in choices:
+            raise ValueError("Invalid preference selection")
+    for key in ("override", "adaptive", "telemetry"):
+        if type(result[key]) is not bool:
+            raise ValueError("Invalid preference toggle")
+    port_override(result["development_port"])
+    if result["extension_id"] and not re.fullmatch("[a-p]{1,32}", result["extension_id"]):
+        raise ValueError("Extension ID uses at most 32 characters (a–p)")
+    if not isinstance(result["values"], dict):
+        raise ValueError("Invalid performance preferences")
+    merged = {**defaults["values"], **result["values"]}
+    for key, *_ in FIELDS:
+        if type(merged[key]) is not int and not (isinstance(merged[key], str) and re.fullmatch("[0-9]{1,6}", merged[key])):
+            raise ValueError("Performance values must be whole numbers")
+    checked = make_overrides(result["profile"], merged)
+    result["values"] = {key: checked[key] for key, *_ in FIELDS}
+    return result
+
+
+class PreferenceStore:
+    """Atomic, bounded local UI preferences; never reads/writes bridge config."""
+    def __init__(self, path, defaults):
+        self.path = Path(path)
+        self.defaults = defaults
+        self.raw = None
+        self.value = defaults
+        self.error = None
+        try:
+            self.raw = self._read()
+            if self.raw is not None:
+                self.value = validate_preferences(json.loads(self.raw), defaults)
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
+            self.error = "Preferences could not be loaded. Preserve or rename the existing preferences file before saving."
+
+    def _read(self):
+        try:
+            info = self.path.lstat()
+            if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                raise ValueError("Refusing nonregular preferences file")
+            with self.path.open("rb") as stream:
+                raw = stream.read(PREF_LIMIT + 1)
+        except FileNotFoundError:
+            return None
+        if len(raw) > PREF_LIMIT:
+            raise ValueError("Preferences exceed size limit")
+        return raw
+
+    def save(self, value):
+        if self.error:
+            raise ValueError(self.error)
+        value = validate_preferences(value, self.defaults)
+        # Equal in-memory preferences are not necessarily equal on disk.
+        # Avoid claiming success after another panel changed or removed them.
+        if self._read() != self.raw:
+            raise ValueError("Preferences changed elsewhere. Reopen the panel before saving.")
+        if value == self.value and self.raw is not None and not ({"desktop_port", "preview_fps", "preview_duration", "preview_transport"} & json.loads(self.raw).keys()) and json.loads(self.raw).get("page") != "Desktop Assistant":
+            return False
+        raw = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if len(raw) > PREF_LIMIT:
+            raise ValueError("Preferences exceed size limit")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=".panel-", suffix=".tmp", dir=self.path.parent)
+        temp = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if self._read() != self.raw:
+                raise ValueError("Preferences changed elsewhere. Reopen the panel before saving.")
+            os.replace(temp, self.path)
+        finally:
+            temp.unlink(missing_ok=True)
+        self.raw, self.value = raw, value
+        return True
+
+
+def build_panel(root, preferences_path=None):
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox, font
+
+    defaults = default_preferences(__file__)
+    store = PreferenceStore(preferences_path or Path.home() / ".codex-free/control-panel.json", defaults)
+    saved = store.value
+    root.title(f"Codex Free Plus — {PANEL_IDENTITY}")
+    root.minsize(900, 590)
+    root.geometry("1040x740")
+    root.columnconfigure(1, weight=1)
+    root.rowconfigure(0, weight=1)
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    design = DesktopStyle(root, style)
+    family = font.nametofont("TkDefaultFont", root=root).actual("family")
+    if os.name == "nt" and family != "Segoe UI" and "Segoe UI" in font.families(root):
+        family = "Segoe UI"
+
+    binary = tk.StringVar(value=saved["binary"])
+    project = tk.StringVar(value=saved["project"])
+    config = tk.StringVar(value=saved["config"])
+    appearance = tk.StringVar(value=saved["appearance"])
+    page_name = tk.StringVar(value=saved["page"])
+    profile = tk.StringVar(value=saved["profile"])
+    override = tk.BooleanVar(value=saved["override"])
+    adaptive = tk.BooleanVar(value=saved["adaptive"])
+    telemetry = tk.BooleanVar(value=saved["telemetry"])
+    browser = tk.StringVar(value=saved["browser"])
+    extension_id = tk.StringVar(value=saved["extension_id"])
+    development_port_setting = tk.StringVar(value=saved["development_port"])
+    values = {key: tk.StringVar(value=str(saved["values"][key])) for key, *_ in FIELDS}
+    variables = dict(binary=binary, project=project, config=config, appearance=appearance,
+                     page=page_name, profile=profile, override=override, adaptive=adaptive,
+                     telemetry=telemetry, browser=browser, extension_id=extension_id,
+                     development_port=development_port_setting)
+    status = tk.StringVar(value="Validate the selected bridge before starting.")
+    manager = ManagedBridge()
+    managed_status = tk.StringVar(value="Managed server stopped")
+    operation_busy = False
+    restarting = False
+    closing = False
+    process_timer = None
+    listener_timer = None
+    listener_results = queue.Queue(maxsize=1)
+    listener_busy = False
+    external_listener = False
+    operation_timer = None
+    layout_timer = None
+    traces = []
+    last_event_revision = -1
+    last_events = ()
+    last_control_state = None
+    save_status = tk.StringVar(value=store.error or ("Preferences restored" if store.raw else "Preferences save automatically"))
+    sidebar = ttk.Frame(root, style="Sidebar.TFrame", padding=SIDEBAR_INSET, width=SIDEBAR_WIDTH)
+    sidebar.grid(row=0, column=0, sticky="nsw")
+    sidebar.pack_propagate(False)
+    brand = ttk.Label(sidebar, text=" Codex Free Plus", style="Brand.TLabel", compound="left")
+    brand.pack(anchor="w", padx=8, pady=(16, 4))
+    ttk.Label(sidebar, text=PANEL_IDENTITY, style="SideMuted.TLabel").pack(anchor="w", padx=8, pady=(0, 24))
+    ttk.Label(sidebar, text="WORKSPACE TOOLS", style="SideEyebrow.TLabel").pack(anchor="w", pady=(0, 8))
+    content = ttk.Frame(root, style="Canvas.TFrame")
+    content.grid(row=0, column=1, sticky="nsew")
+    content.columnconfigure(0, weight=1)
+    content.rowconfigure(1, weight=1)
+    server_bar = ttk.Frame(content, style="Canvas.TFrame", padding=(PAGE_INSET, 12))
+    server_bar.grid(row=0, column=0, sticky="ew")
+    server_bar.columnconfigure(0, weight=1)
+    ttk.Label(server_bar, textvariable=managed_status, style="CanvasMuted.TLabel", wraplength=240).grid(row=0, column=0, sticky="w")
+    server_actions = ttk.Frame(server_bar, style="Canvas.TFrame")
+    server_actions.grid(row=0, column=1, sticky="e", padx=(10, 0))
+    # One shared scroll viewport, not one canvas per page. Persistent chrome
+    # stays visible at short window heights and high display scaling.
+    viewport = ttk.Frame(content, style="Canvas.TFrame")
+    viewport.grid(row=1, column=0, sticky="nsew")
+    viewport.columnconfigure(0, weight=1)
+    viewport.rowconfigure(0, weight=1)
+    page_canvas = tk.Canvas(viewport, borderwidth=0, highlightthickness=0, width=1, height=1)
+    page_canvas.grid(row=0, column=0, sticky="nsew")
+    page_scroll = ttk.Scrollbar(viewport, orient="vertical", command=page_canvas.yview)
+    page_scroll.grid(row=0, column=1, sticky="ns")
+    horizontal_scroll = ttk.Scrollbar(viewport, orient="horizontal", command=page_canvas.xview)
+    horizontal_scroll.grid(row=1, column=0, sticky="ew")
+    horizontal_scroll.grid_remove()
+    page_canvas.configure(yscrollcommand=lambda a,b:set_scrollbar(page_scroll,a,b),
+                          xscrollcommand=lambda a,b:set_scrollbar(horizontal_scroll,a,b))
+    page_host = ttk.Frame(page_canvas, style="Canvas.TFrame", padding=PAGE_INSET)
+    page_host.columnconfigure(0, weight=1)
+    page_window = page_canvas.create_window(0, 0, anchor="nw", window=page_host)
+    last_view_width = None
+    last_view_bounds = None
+    def fit_view():
+        nonlocal layout_timer, last_view_width, last_view_bounds
+        layout_timer = None
+        available = page_canvas.winfo_width()
+        if available <= 1:
+            return
+        desired = max(available, page_host.winfo_reqwidth())
+        if last_view_width != desired:
+            page_canvas.itemconfigure(page_window, width=desired)
+            last_view_width = desired
+        # Rare high-DPI fallback. Normal window sizes use vertical scroll only.
+        if desired > available:
+            if not horizontal_scroll.winfo_manager():
+                horizontal_scroll.grid()
+        elif horizontal_scroll.winfo_manager():
+            horizontal_scroll.grid_remove()
+        bounds = page_canvas.bbox(page_window)
+        if bounds and bounds != last_view_bounds:
+            page_canvas.configure(scrollregion=bounds)
+            last_view_bounds = bounds
+    def schedule_fit(_event=None):
+        nonlocal layout_timer
+        if layout_timer is None:
+            layout_timer = root.after_idle(fit_view)
+    page_canvas.bind("<Configure>", schedule_fit)
+    page_host.bind("<Configure>", schedule_fit)
+    def inside_page(widget):
+        return str(widget).startswith(str(page_host) + ".")
+    def scroll_page(event):
+        if event.widget is not page_canvas and not inside_page(event.widget):
+            return
+        # Native input and log scrolling must not be intercepted.
+        if isinstance(event.widget, (tk.Text, ttk.Spinbox, ttk.Combobox, ttk.Entry)):
+            return
+        direction = -1 if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0 else 1
+        page_canvas.yview_scroll(direction * 3, "units")
+        return "break"
+    for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+        root.bind(sequence, scroll_page, add="+")
+    def reveal_focus(event):
+        widget = event.widget
+        if not inside_page(widget):
+            return
+        top = widget.winfo_rooty() - page_host.winfo_rooty()
+        start = page_canvas.canvasy(0)
+        height = page_canvas.winfo_height()
+        total = page_host.winfo_height()
+        if total > height:
+            if top < start:
+                page_canvas.yview_moveto(max(0, top - 8) / total)
+            elif top + widget.winfo_height() > start + height:
+                page_canvas.yview_moveto(max(0, top + widget.winfo_height() - height + 8) / total)
+        left = widget.winfo_rootx() - page_host.winfo_rootx()
+        start_x = page_canvas.canvasx(0)
+        width = page_canvas.winfo_width()
+        total_width = page_host.winfo_width()
+        if total_width > width:
+            if left < start_x:
+                page_canvas.xview_moveto(max(0, left - 8) / total_width)
+            elif left + widget.winfo_width() > start_x + width:
+                page_canvas.xview_moveto(max(0, left + widget.winfo_width() - width + 8) / total_width)
+    root.bind("<FocusIn>", reveal_focus, add="+")
+    pages, nav = {}, {}
+    for name in PAGES:
+        page = ttk.Frame(page_host, style="Canvas.TFrame")
+        page.columnconfigure(0, weight=1)
+        heading = ttk.Frame(page, style="Canvas.TFrame")
+        heading.grid(row=0, column=0, sticky="ew", pady=(0, SECTION_GAP))
+        heading.columnconfigure(0, weight=1)
+        title, subtitle = PAGE_TITLES[name]
+        ttk.Label(heading, text=title, style="Title.TLabel", wraplength=530, justify="left").grid(row=0, column=0, sticky="w")
+        ttk.Label(heading, text=subtitle, style="CanvasMuted.TLabel", wraplength=500,
+                  justify="left").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        pages[name] = page
+        page.bind("<Configure>", schedule_fit)
+
+    shown_page = None
+    def select_page(name):
+        nonlocal shown_page
+        if name not in pages:
+            return
+        if shown_page == name:
+            return
+        if shown_page is not None:
+            pages[shown_page].grid_remove()
+            nav[shown_page].configure(style="Nav.TButton")
+            nav[shown_page].configure(image=design.icon(shown_page,"nav"))
+        pages[name].grid(row=0, column=0, sticky="ew")
+        nav[name].configure(style="Selected.Nav.TButton")
+        nav[name].configure(image=design.icon(name,"selected"))
+        shown_page = name
+        if page_name.get() != name:
+            page_name.set(name)
+        page_canvas.yview_moveto(0)
+        page_canvas.xview_moveto(0)
+        schedule_fit()
+        if name == "Workspace":
+            refresh_events()
+
+    for index, name in enumerate(PAGES, 1):
+        nav[name] = ttk.Button(sidebar, text=f"  {name}", compound="left", style="Nav.TButton",
+                               command=lambda n=name: select_page(n))
+        nav[name].pack(fill="x", pady=2)
+        root.bind(f"<Alt-Key-{index}>", lambda event, n=name: select_page(n))
+    ttk.Frame(sidebar, style="Sidebar.TFrame").pack(fill="both", expand=True)
+    ttk.Separator(sidebar).pack(fill="x", padx=8, pady=(0, 12))
+    ttk.Label(sidebar, textvariable=managed_status, style="SideMuted.TLabel",
+              wraplength=SIDEBAR_WIDTH - 2 * SIDEBAR_INSET).pack(anchor="w", pady=(0, 8))
+
+    def group(parent, row, title):
+        panel = ttk.Frame(parent, style="Card.TFrame", padding=CARD_INSET)
+        panel.grid(row=row, column=0, sticky="ew", pady=(0, SECTION_GAP))
+        panel.columnconfigure(1, weight=1)
+        ttk.Label(panel, text=title, style="Section.TLabel").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        ttk.Frame(panel, height=4).grid(row=1, column=0, columnspan=3, sticky="ew")
+        return panel
+
+    workspace = pages["Workspace"]
+    def metric_pair(parent, row, left, right):
+        pair = ttk.Frame(parent, style="Canvas.TFrame")
+        pair.grid(row=row, column=0, sticky="ew", pady=(0, SECTION_GAP))
+        for index, (label, variable) in enumerate((left, right)):
+            pair.columnconfigure(index, weight=1, uniform="metric")
+            tile = ttk.Frame(pair, style="Card.TFrame", padding=CARD_INSET)
+            tile.grid(row=0, column=index, sticky="nsew", padx=(0, CARD_INSET) if index == 0 else 0)
+            ttk.Label(tile, text=label, style="Muted.TLabel").pack(anchor="w")
+            ttk.Label(tile, textvariable=variable, style="Metric.TLabel", wraplength=260).pack(anchor="w", pady=(6, 0))
+    process_metric = tk.StringVar(value="Stopped")
+    tools_metric = tk.StringVar(value="Not inspected")
+    metric_pair(workspace, 2, ("Managed process", process_metric), ("Tools reported by bridge", tools_metric))
+    overview = group(workspace, 3, "Selected workspace")
+    ttk.Label(overview, textvariable=project, wraplength=510, justify="left").grid(row=2, column=0, columnspan=3, sticky="w")
+    ttk.Button(overview, text="Workspace settings", command=lambda: select_page("Settings")).grid(row=3, column=0, columnspan=3, sticky="w", pady=(12, 0))
+    settings = pages["Settings"]
+    appearance_group = group(settings, 2, "Appearance")
+    ttk.Label(appearance_group, text="Theme").grid(row=2, column=0, sticky="w")
+    ttk.Combobox(appearance_group, width=17, values=("Light", "Dark"),
+                 textvariable=appearance, state="readonly").grid(row=2, column=1, sticky="w", padx=12)
+    locations = group(settings, 3, "Bridge configuration")
+    for row, (label, var, directory) in enumerate(
+        (("Server binary", binary, False), ("Workspace", project, True), ("Configuration", config, False)), 2
+    ):
+        ttk.Label(locations, text=label).grid(row=row, column=0, sticky="w", pady=7)
+        ttk.Entry(locations, textvariable=var).grid(row=row, column=1, sticky="ew", padx=12)
+        def choose(v=var, d=directory):
+            selected = filedialog.askdirectory(parent=root) if d else filedialog.askopenfilename(parent=root)
+            if selected:
+                v.set(selected)
+        ttk.Button(locations, text="Browse…", command=choose).grid(row=row, column=2)
+    ttk.Label(locations, text="Development port").grid(row=5, column=0, sticky="w", pady=7)
+    development_port_entry = ttk.Entry(locations, textvariable=development_port_setting, width=12)
+    development_port_entry.grid(row=5, column=1, sticky="w", padx=12)
+    ttk.Label(locations, text="Blank uses the profile’s port. Use Copy Start for terminal launches to match these settings.",
+              style="Muted.TLabel", wraplength=510, justify="left").grid(row=7,column=0,columnspan=3,sticky="w",pady=(4,8))
+    launch = group(settings, 4, "First-time setup & command access")
+    ttk.Label(launch, text="Start Server validates and launches the selected bridge. Close or stop an independently launched server before starting here.",
+              style="Muted.TLabel", wraplength=540, justify="left").grid(row=2, column=0, columnspan=3, sticky="w", pady=(0, 12))
+    launch_buttons = ttk.Frame(launch)
+    launch_buttons.grid(row=3, column=0, columnspan=3, sticky="w")
+
+    performance = pages["Performance"]
+    tuning = group(performance, 2, "Launch profile")
+    ttk.Checkbutton(tuning, text="Use saved performance overrides on next launch", variable=override).grid(row=2, column=0, columnspan=3, sticky="w", pady=(0, 8))
+    ttk.Label(tuning, text="Workload preset").grid(row=3, column=0, sticky="w")
+    combo = ttk.Combobox(tuning, values=(*PRESETS, "custom"), textvariable=profile, state="readonly", width=20)
+    combo.grid(row=3, column=1, sticky="w", padx=12)
+    applying_preset = False
+    def preset(_event=None):
+        nonlocal applying_preset
+        if profile.get() in PRESETS:
+            applying_preset = True
+            try:
+                changed = False
+                for (key, *_), n in zip(FIELDS, PRESETS[profile.get()]):
+                    value = str(n)
+                    if values[key].get() != value:
+                        values[key].set(value)
+                        changed = True
+            finally:
+                applying_preset = False
+            if changed:
+                schedule_save()
+    combo.bind("<<ComboboxSelected>>", preset)
+
+    advanced = group(performance, 3, "Resource limits")
+    fields = ttk.Frame(advanced)
+    fields.grid(row=2, column=0, columnspan=3, sticky="ew")
+    fields.columnconfigure(0, weight=1)
+    fields.columnconfigure(1, weight=1)
+    for index, (key, label, low, high) in enumerate(FIELDS):
+        field = ttk.Frame(fields)
+        field.grid(row=index//2, column=index%2, sticky="ew", padx=(0, 12), pady=5)
+        field.columnconfigure(0, weight=1)
+        ttk.Label(field, text=label).grid(row=0, column=0, sticky="w", padx=(0, 6))
+        ttk.Spinbox(field, from_=low, to=high, textvariable=values[key], width=7).grid(row=0, column=1, sticky="e")
+    def edited(*_):
+        if not applying_preset and profile.get() in PRESETS:
+            if any(values[k].get() != str(n) for (k, *_), n in zip(FIELDS, PRESETS[profile.get()])):
+                profile.set("custom")
+    for variable in values.values():
+        traces.append((variable, variable.trace_add("write", edited)))
+    toggles = ttk.Frame(advanced)
+    toggles.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
+    ttk.Checkbutton(toggles, text="Adaptive workers", variable=adaptive).pack(side="left", padx=(0, 18))
+    ttk.Checkbutton(toggles, text="Local telemetry", variable=telemetry).pack(side="left")
+
+    context = pages["Memory"]
+    health = group(context, 2, "Archive health")
+    ttk.Label(health, text="Inspect local archive counts without reading message bodies. Captured records do not establish full host-history coverage.",
+              style="Muted.TLabel", wraplength=540, justify="left").grid(row=2, column=0, columnspan=3, sticky="w", pady=(0, 10))
+    memory_summary = tk.StringVar(value="Not inspected — check the selected bridge configuration.")
+    ttk.Label(health, textvariable=memory_summary, justify="left", wraplength=540).grid(
+        row=3, column=0, columnspan=3, sticky="w", pady=(0, 10))
+    companion = group(context, 3, "Browser companion")
+    ttk.Label(companion, text="Load the unpacked extension, enter its browser-displayed ID, and register the local helper. Browser permissions remain separate.",
+              style="Muted.TLabel", wraplength=540, justify="left").grid(row=2, column=0, columnspan=3, sticky="w", pady=(0, 10))
+    ttk.Label(companion, text="Browser").grid(row=3, column=0, sticky="w", pady=5)
+    ttk.Combobox(companion, textvariable=browser, values=("chrome", "chromium", "edge"),
+                 state="readonly", width=18).grid(row=3, column=1, sticky="w", padx=12)
+    ttk.Label(companion, text="Extension ID").grid(row=4, column=0, sticky="w", pady=5)
+    ttk.Entry(companion, textvariable=extension_id).grid(row=4, column=1, columnspan=2, sticky="ew", padx=(12, 0))
+    capture_buttons = ttk.Frame(companion)
+    capture_buttons.grid(row=5, column=0, columnspan=3, sticky="w", pady=(12, 0))
+
+    diagnostics = pages["Diagnostics"]
+    diagnostics.rowconfigure(3, weight=1)
+    probe = group(diagnostics, 2, "Local recall check")
+    query = tk.StringVar()
+    probe_budget = tk.StringVar(value="8192")
+    probe_conversation = "probe-" + str(uuid.uuid4())
+    ttk.Label(probe, text="Test whether a relevant memory fits the selected context budget. Query stays local and is not saved.",
+              style="Muted.TLabel", wraplength=540, justify="left").grid(row=2, column=0, columnspan=3, sticky="w")
+    ttk.Entry(probe, textvariable=query).grid(row=3, column=0, columnspan=2, sticky="ew", pady=(8, 4))
+    ttk.Combobox(probe, values=("4096", "8192", "32768"), textvariable=probe_budget,
+                 state="readonly", width=8).grid(row=3, column=2, sticky="e", padx=(8, 0))
+    report_panel = ttk.Frame(diagnostics)
+    report_panel.grid(row=3, column=0, sticky="nsew")
+    report_panel.rowconfigure(0, weight=1)
+    report_panel.columnconfigure(0, weight=1)
+    report = tk.Text(report_panel, height=8, width=45, wrap="word", state="disabled", borderwidth=0,
+                     padx=12, pady=12, font=(family, 10))
+    report.grid(row=0, column=0, sticky="nsew")
+    scrollbar = ttk.Scrollbar(report_panel, orient="vertical", command=report.yview)
+    scrollbar.grid(row=0, column=1, sticky="ns")
+    report.configure(yscrollcommand=lambda a,b:set_scrollbar(scrollbar,a,b))
+    report.configure(state="normal")
+    report.insert("1.0", "No report yet. Validate a workspace or check archive health.")
+    report.configure(state="disabled")
+
+    event_group = group(workspace, 4, "Session events")
+    event_panel = ttk.Frame(event_group)
+    event_panel.grid(row=2, column=0, columnspan=3, sticky="nsew")
+    event_panel.rowconfigure(0, weight=1)
+    event_panel.columnconfigure(0, weight=1)
+    event_text = tk.Text(event_panel, height=5, width=45, wrap="word", state="disabled",
+                         borderwidth=0, padx=12, pady=12, font=(font.nametofont("TkFixedFont", root=root).actual("family"), 10))
+    event_text.grid(row=0, column=0, sticky="nsew")
+    event_scroll = ttk.Scrollbar(event_panel, orient="vertical", command=event_text.yview)
+    event_scroll.grid(row=0, column=1, sticky="ns")
+    event_text.configure(yscrollcommand=lambda a,b:set_scrollbar(event_scroll,a,b))
+    ttk.Label(event_group, text="Only curated lifecycle events are shown. Reported tunnel readiness is not proof of remote connectivity.",
+              style="Muted.TLabel", wraplength=510, justify="left").grid(row=3, column=0, columnspan=3, sticky="w", pady=(10, 0))
+
+    storage = pages["Storage"]
+    disk_free = tk.StringVar(value="Not measured")
+    archive_size = tk.StringVar(value="Not measured")
+    metric_pair(storage, 2, ("Workspace volume free", disk_free), ("Archive database", archive_size))
+    storage_group = group(storage, 3, "Storage inspection")
+    ttk.Label(storage_group, text="Check the selected workspace volume and local archive metadata. No recursive scan, cache deletion or transcript access.",
+              style="Muted.TLabel", wraplength=510, justify="left").grid(row=2, column=0, columnspan=3, sticky="w", pady=(0, 10))
+    def invalidate_storage(*_):
+        if disk_free.get() != "Not measured":
+            disk_free.set("Not measured")
+        if archive_size.get() != "Not measured":
+            archive_size.set("Not measured")
+        if memory_summary.get() != "Not inspected — check the selected bridge configuration.":
+            memory_summary.set("Not inspected — check the selected bridge configuration.")
+    for variable in (binary, project, config):
+        traces.append((variable, variable.trace_add("write", invalidate_storage)))
+
+    def refresh_events():
+        nonlocal last_event_revision, last_events
+        _, revision = manager.state()
+        if revision == last_event_revision:
+            return
+        _, revision, events = manager.snapshot()
+        update_event_text(event_text, last_events, events, revision - last_event_revision,
+                          initial=last_event_revision < 0)
+        last_event_revision, last_events = revision, events
+
+    # Keep the console next to setup and permission review. Other pages
+    # regain the viewport space, while this same widget retains its history.
+    console = ttk.Frame(settings, style="Card.TFrame", padding=CARD_INSET)
+    console.grid(row=5, column=0, sticky="ew", pady=(0, SECTION_GAP))
+    console.columnconfigure(0, weight=1)
+    ttk.Label(console, text="Installation console", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+    console_actions = ttk.Frame(console)
+    console_actions.grid(row=0, column=1, columnspan=2, sticky="e")
+    install_output = InstallOutput()
+    last_install_command = ""
+    console_text = tk.Text(console, height=8, width=30, wrap="word", state="disabled",
+                           font="TkFixedFont", borderwidth=0, padx=8, pady=4)
+    console_text.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+    console_scroll = ttk.Scrollbar(console, orient="vertical", command=console_text.yview)
+    console_scroll.grid(row=1, column=2, sticky="ns", pady=(6, 0))
+    console_text.configure(yscrollcommand=lambda a,b:set_scrollbar(console_scroll,a,b))
+
+    def flush_install_output():
+        value = install_output.drain()
+        if not value:
+            return
+        follow = console_text.yview()[1] >= .999
+        console_text.configure(state="normal")
+        console_text.insert("end-1c", value)
+        cutoff = console_text.index("end-1c - 65536 chars")
+        if console_text.compare(cutoff, ">", "1.0"):
+            console_text.delete("1.0", cutoff)
+        console_text.configure(state="disabled")
+        if follow:
+            console_text.see("end")
+
+    def copy_console():
+        selected_text = console_text.tag_ranges("sel")
+        value = console_text.get(*selected_text) if selected_text else console_text.get("1.0", "end-1c")
+        root.clipboard_clear()
+        root.clipboard_append(value)
+        status.set("Installation output copied.")
+
+    def copy_install_command():
+        if last_install_command:
+            root.clipboard_clear()
+            root.clipboard_append(last_install_command)
+            status.set("Selected setup command copied. Run in a local terminal; review access again afterward.")
+
+    def clear_console():
+        install_output.drain()
+        console_text.configure(state="normal")
+        console_text.delete("1.0", "end")
+        console_text.configure(state="disabled")
+
+    copy_install_button = ttk.Button(console_actions, text="Copy command", command=copy_install_command,
+                                     style="Toolbar.TButton")
+    copy_install_button.pack(side="left", padx=(0, 4))
+    copy_install_button.state(["disabled"])
+    ttk.Button(console_actions, text="Copy output", command=copy_console,
+               style="Toolbar.TButton").pack(side="left", padx=(0, 4))
+    ttk.Button(console_actions, text="Clear", command=clear_console,
+               style="Toolbar.TButton").pack(side="left")
+    install_output.append("Ready. Reviewed installation output appears here and remains after completion.\n")
+    flush_install_output()
+
+
+    def reveal_console():
+        if page_name.get() != "Settings":
+            return
+        def reveal():
+            if console.winfo_ismapped():
+                top = console.winfo_rooty() - page_host.winfo_rooty()
+                page_canvas.yview_moveto(max(0, top-8)/max(1, page_host.winfo_height()))
+        root.after_idle(reveal)
+
+    footer = ttk.Frame(content, padding=(PAGE_INSET, 10))
+    footer.grid(row=2, column=0, sticky="ew")
+    footer.columnconfigure(0, weight=1)
+    ttk.Separator(footer).grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+    ttk.Label(footer, textvariable=status, wraplength=460, style="Muted.TLabel").grid(row=1, column=0, sticky="w")
+    ttk.Label(footer, textvariable=save_status, wraplength=460, style="Muted.TLabel").grid(row=2, column=0, sticky="w", pady=(3, 0))
+
+    def apply_theme(_event=None):
+        palette = PANEL_PALETTES[appearance.get()]
+        if design.palette == palette:
+            return
+        surface, rail, fg, muted, line, accent, selected = (
+            palette[k] for k in ("surface", "rail", "fg", "muted", "line", "accent", "selected"))
+        on_accent, hover, strong, inset = (palette[k] for k in ("on_accent", "hover", "strong", "inset"))
+        canvas = palette["canvas"]
+        root.configure(background=canvas)
+        page_canvas.configure(background=canvas)
+        style.configure(".", background=surface, foreground=fg, bordercolor=line,
+                        lightcolor=line, darkcolor=line, font=(family, 10),
+                        selectbackground=accent, selectforeground=on_accent,
+                        troughcolor=canvas, focuscolor=accent)
+        style.map(".", background=[("disabled", surface), ("active", surface)],
+                  foreground=[("disabled", muted)], selectbackground=[("!focus", selected), ("focus", accent)],
+                  selectforeground=[("!focus", fg), ("focus", on_accent)])
+        style.configure("Canvas.TFrame", background=canvas)
+        style.configure("Card.TFrame", background=surface, borderwidth=1, relief="solid", bordercolor=line)
+        style.configure("Title.TLabel", background=canvas, font=(family, 22, "bold"))
+        style.configure("Metric.TLabel", font=(family, 20, "bold"))
+        style.configure("CanvasMuted.TLabel", background=canvas, foreground=muted)
+        style.configure("Section.TLabel", font=(family, 12, "bold"))
+        style.configure("Muted.TLabel", foreground=muted)
+        style.configure("Sidebar.TFrame", background=rail)
+        style.configure("Brand.TLabel", background=rail, font=(family, 11, "bold"))
+        style.configure("SideEyebrow.TLabel", background=rail, foreground=muted, font=(family, 9, "bold"))
+        style.configure("SideMuted.TLabel", background=rail, foreground=muted, font=(family, 10))
+        style.configure("TButton", padding=(12, 8), background=surface, bordercolor=strong, relief="flat", width=0,
+                        lightcolor=surface, darkcolor=surface, focuscolor=accent)
+        style.map("TButton", background=[("disabled", canvas), ("pressed", selected), ("active", selected)],
+                  lightcolor=[("pressed", selected)], darkcolor=[("pressed", selected)], bordercolor=[("focus", accent)],
+                  foreground=[("disabled", muted)])
+        style.configure("Accent.TButton", background=accent, foreground=on_accent, bordercolor=accent,
+                        lightcolor=accent, darkcolor=accent, focuscolor=on_accent)
+        style.map("Accent.TButton", background=[("disabled", line), ("pressed", hover), ("active", hover)],
+                  foreground=[("disabled", fg), ("!disabled", on_accent)], bordercolor=[("focus", strong)],
+                  lightcolor=[("pressed", hover), ("active", hover)], darkcolor=[("pressed", hover), ("active", hover)])
+        style.configure("Nav.TButton", background=rail, anchor="w", padding=(12, 10), bordercolor=rail,
+                        lightcolor=rail, darkcolor=rail)
+        style.map("Nav.TButton", background=[("pressed", selected), ("active", selected)], bordercolor=[("focus", accent)],
+                  lightcolor=[("pressed", selected)], darkcolor=[("pressed", selected)])
+        style.configure("Selected.Nav.TButton", background=selected, anchor="w", padding=(12, 10),
+                        foreground=accent, font=(family, 10, "bold"), bordercolor=selected,
+                        lightcolor=selected, darkcolor=selected)
+        style.map("Selected.Nav.TButton", background=[("pressed", selected), ("active", selected)], bordercolor=[("focus", accent)])
+        for name in ("TEntry", "TSpinbox", "TCombobox"):
+            style.configure(name, fieldbackground=inset, foreground=fg, insertcolor=fg, bordercolor=strong,
+                            padding=6, background=surface, arrowcolor=fg,
+                            selectbackground=accent, selectforeground=on_accent,
+                            lightcolor=inset, darkcolor=inset)
+            style.map(name, fieldbackground=[("disabled", canvas), ("readonly", inset)],
+                      foreground=[("disabled", muted), ("readonly", fg)],
+                      background=[("disabled", canvas), ("pressed", selected), ("active", selected)],
+                      lightcolor=[("focus", accent)], darkcolor=[("focus", accent)],
+                      bordercolor=[("focus", accent)], arrowcolor=[("disabled", muted), ("!disabled", fg)])
+        style.configure("TCheckbutton", indicatorbackground=surface, indicatorforeground=fg, padding=4,
+                        focuscolor=accent)
+        style.map("TCheckbutton", background=[("active", surface)],
+                  indicatorbackground=[("disabled", canvas), ("selected", accent), ("!selected", surface)],
+                  indicatorforeground=[("disabled", muted), ("selected", on_accent), ("!selected", fg)])
+        style.configure("TScrollbar", background=strong, troughcolor=canvas, arrowcolor=fg,
+                        bordercolor=canvas, lightcolor=strong, darkcolor=strong, borderwidth=0,
+                        arrowsize=10, gripcount=0)
+        style.map("TScrollbar", background=[("disabled", canvas), ("pressed", accent), ("active", accent)],
+                  lightcolor=[("disabled", canvas), ("pressed", accent), ("active", accent)],
+                  darkcolor=[("disabled", canvas), ("pressed", accent), ("active", accent)])
+        style.configure("TSeparator", background=line)
+        root.option_add("*TCombobox*Listbox.background", surface)
+        root.option_add("*TCombobox*Listbox.foreground", fg)
+        root.option_add("*TCombobox*Listbox.selectBackground", accent)
+        root.option_add("*TCombobox*Listbox.selectForeground", on_accent)
+        design.apply(palette)
+        brand.configure(image=design.icon("Workspace","selected"))
+        for name in pages:
+            nav[name].configure(image=design.icon(name,"selected" if name==shown_page else "nav"))
+        # At high DPI the actual system font may need a wider rail.
+        sidebar.configure(width=max(SIDEBAR_WIDTH,brand.winfo_reqwidth()+2*SIDEBAR_INSET+16,
+                                   max(item.winfo_reqwidth() for item in nav.values())+2*SIDEBAR_INSET))
+        for widget in (report, event_text, console_text):
+            widget.configure(background=inset, foreground=fg, insertbackground=fg,
+                             highlightthickness=1, highlightbackground=line,
+                             selectbackground=accent, selectforeground=on_accent)
+    traces.append((appearance, appearance.trace_add("write", lambda *_: apply_theme())))
+    apply_theme()
+    select_page(saved["page"])
+
+    pending = None
+    dirty = False
+    save_revision = 0
+    save_inflight = False
+    save_timer = None
+    save_results = queue.Queue(maxsize=1)
+    def snapshot():
+        return {"version": 1, **{key: var.get() for key, var in variables.items()},
+                "values": {key: var.get() for key, var in values.items()}}
+
+    def save_preferences():
+        nonlocal pending, dirty
+        if save_inflight:
+            save_status.set("Saving preferences; latest changes will be saved next.")
+            return False
+        if pending is not None:
+            root.after_cancel(pending)
+            pending = None
+        try:
+            store.save(snapshot())
+        except (OSError, ValueError, TypeError, OverflowError) as exc:
+            save_status.set("Not saved: " + (str(exc) if isinstance(exc, ValueError) else "Could not write local preferences."))
+            return False
+        dirty = False
+        save_status.set("Preferences saved • applied on next launch")
+        return True
+
+    def receive_save():
+        nonlocal save_timer, save_inflight, dirty, pending
+        save_timer = None
+        try:
+            revision, error = save_results.get_nowait()
+        except queue.Empty:
+            save_timer = root.after(40, receive_save)
+            return
+        save_inflight = False
+        if revision != save_revision:
+            # A newer edit may already have fired its debounce while this
+            # write was in progress. Persist only the newest snapshot next.
+            if pending is None:
+                pending = root.after(0, autosave)
+        elif error:
+            save_status.set(error)
+        else:
+            dirty = False
+            save_status.set("Preferences saved • applied on next launch")
+
+    def autosave():
+        nonlocal pending, save_inflight, save_timer
+        pending = None
+        if save_inflight or not dirty:
+            return
+        try:
+            value = snapshot()
+        except (ValueError, TypeError, OverflowError):
+            save_status.set("Not saved: invalid preferences.")
+            return
+        revision = save_revision
+        save_inflight = True
+        save_status.set("Saving preferences…")
+
+        def worker():
+            error = None
+            try:
+                # The store has exactly one writer. No Tk access here.
+                store.save(value)
+            except (OSError, ValueError, TypeError, OverflowError) as exc:
+                error = "Not saved: " + (str(exc) if isinstance(exc, ValueError) else "Could not write local preferences.")
+            save_results.put((revision, error))
+
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except RuntimeError:
+            save_inflight = False
+            save_status.set("Not saved: could not start preferences worker.")
+            return
+        save_timer = root.after(40, receive_save)
+
+    def schedule_save(*_):
+        nonlocal pending, dirty, save_revision
+        dirty = True
+        save_revision += 1
+        if pending is not None:
+            root.after_cancel(pending)
+        if save_status.get() != "Unsaved preferences…":
+            save_status.set("Unsaved preferences…")
+        pending = root.after(400, autosave)
+
+    # Tcl variable traces fire even for identical assignments. Filter them
+    # before dirtying preferences or scheduling another disk operation.
+    def watch_preference(variable):
+        previous = variable.get()
+        def changed(*_):
+            nonlocal previous
+            current = variable.get()
+            if current == previous:
+                return
+            previous = current
+            if not applying_preset:
+                schedule_save()
+        return variable.trace_add("write", changed)
+
+    for variable in (*variables.values(), *values.values()):
+        traces.append((variable, watch_preference(variable)))
+
+    def schedule_operation(callback):
+        nonlocal operation_timer
+        def run():
+            nonlocal operation_timer
+            operation_timer = None
+            callback()
+        operation_timer = root.after(100, run)
+
+    def dispose(event):
+        # Tk objects and callbacks must be retired on the GUI thread before
+        # any later worker can trigger cyclic garbage collection.
+        if event.widget is not root:
+            return
+        # Destroy events can arrive after Tk child widgets are destroyed.
+        for timer in (pending, process_timer, operation_timer, layout_timer, save_timer, listener_timer):
+            if timer is not None:
+                root.after_cancel(timer)
+        for variable, token in traces:
+            variable.trace_remove("write", token)
+        traces.clear()
+    root.bind("<Destroy>", dispose, add="+")
+
+    def close():
+        nonlocal closing, restarting
+        if closing:
+            return
+        if operation_busy or save_inflight:
+            status.set("Finish the current local operation before closing.")
+            return
+        if dirty and not save_preferences():
+            if not messagebox.askyesno("Unsaved preferences", "Some changes could not be saved. Close without saving them?", parent=root):
+                return
+        if manager.active():
+            if not messagebox.askyesno("Stop managed server?",
+                    "Closing stops the managed server. Independently started servers are unaffected.", parent=root):
+                return
+            closing = True
+            restarting = False
+            if manager.stop_deadline is None:
+                manager.stop()
+            refresh_server_controls()
+            schedule_process_poll()
+        else:
+            root.destroy()
+    root.protocol("WM_DELETE_WINDOW", close)
+    root.bind("<Control-s>", lambda _event: save_preferences())
+    ttk.Button(footer, text="Save settings", command=save_preferences, style="Accent.TButton").grid(row=1, column=1, rowspan=2, sticky="e", padx=(14, 0))
+
+    def arguments(mode):
+        if not binary.get() or not Path(binary.get()).is_file():
+            raise ValueError("Select the server executable")
+        if not project.get() or not Path(project.get()).is_dir():
+            raise ValueError("Select a workspace directory")
+        if not config.get():
+            raise ValueError("Select a configuration path")
+        if mode != "quickstart" and not Path(config.get()).is_file():
+            raise ValueError("Create a configuration with Quickstart first")
+        selected = [Path(v.get()).resolve() for v in (binary, project, config)]
+        if mode == "memory":
+            return memory_args(*selected)
+        if mode == "probe":
+            return probe_args(*selected, probe_conversation, query.get(), int(probe_budget.get()))
+        if mode == "register":
+            return capture_registration_args(__file__, *selected, browser.get(), extension_id.get().strip())
+        overrides = make_overrides(profile.get(), {k:v.get() for k,v in values.items()}, adaptive.get(), telemetry.get()) if override.get() else None
+        args = make_args(*selected, overrides, mode)
+        selected_port = port_override(development_port_setting.get())
+        return args + (["--port", str(selected_port)] if selected_port is not None else [])
+
+    def refresh_server_controls():
+        nonlocal last_control_state
+        current, _ = manager.state()
+        active = manager.active()
+        stopping = manager.stop_deadline is not None
+        label = ("External listener · stop in Terminal" if external_listener and not active else
+                 "Checking configuration…" if operation_busy and not active else current)
+        if managed_status.get() != label:
+            managed_status.set(label)
+        process_label = "Active" if active else "External listener" if external_listener else "Stopped"
+        if process_metric.get() != process_label:
+            process_metric.set(process_label)
+        count = manager.tool_count
+        tool_label = str(count) if count is not None else "Not inspected"
+        if tools_metric.get() != tool_label:
+            tools_metric.set(tool_label)
+        controls = (active, stopping, operation_busy, closing, external_listener)
+        if last_control_state != controls:
+            last_control_state = controls
+            for button, disabled in ((start_button, active or external_listener or operation_busy or closing),
+                                     (stop_button, not active or stopping),
+                                     (restart_button, not active or stopping or operation_busy or closing),
+                                     (command_button, active or external_listener or operation_busy or closing)):
+                if button.instate(["disabled"]) != disabled:
+                    button.state(["disabled" if disabled else "!disabled"])
+            development_port_entry.state(["disabled" if active or operation_busy or closing else "!disabled"])
+        if shown_page == "Workspace":
+            refresh_events()
+
+    def check_listener():
+        # One bounded worker at a time. No process enumeration or credential
+        # transmission. A listener is not proof of a Codex Free identity.
+        nonlocal listener_timer, listener_busy
+        listener_timer = None
+        if listener_busy:
+            return
+        if not manager.active() and not closing:
+            selected = config.get()
+            requested = development_port_setting.get()
+            def worker():
+                try:
+                    occupied = listener_status(selected, override=requested)[1]
+                except (OSError, ValueError):
+                    occupied = None
+                listener_results.put((selected, requested, occupied))
+            listener_busy = True
+            threading.Thread(target=worker, daemon=True).start()
+            listener_timer = root.after(100, check_listener_result)
+        else:
+            listener_timer = root.after(2500, check_listener)
+
+    def check_listener_result():
+        nonlocal listener_timer, listener_busy, external_listener
+        listener_timer = None
+        try:
+            selected, requested, occupied = listener_results.get_nowait()
+        except queue.Empty:
+            listener_timer = root.after(100, check_listener_result)
+            return
+        listener_busy = False
+        if selected == config.get() and requested == development_port_setting.get() and not manager.active() and occupied is not None:
+            external_listener = occupied
+        refresh_server_controls()
+        listener_timer = root.after(2500, check_listener)
+
+    def schedule_process_poll():
+        nonlocal process_timer
+        if process_timer is None and manager.active():
+            interval = poll_interval_ms(manager.state()[0])
+            process_timer = root.after(interval, poll_process)
+
+    def poll_process():
+        nonlocal process_timer, restarting, closing
+        process_timer = None
+        finished = manager.poll()
+        refresh_server_controls()
+        if closing:
+            if not manager.active():
+                root.destroy()
+                return
+            if manager.active() and manager.stop_deadline is None:
+                closing = False
+                status.set("Shutdown incomplete. Retry Stop for the remaining managed server.")
+                refresh_server_controls()
+        if finished is not None:
+            if restarting:
+                restarting = False
+                start_server()
+                schedule_process_poll()
+                return
+        if manager.active():
+            if restarting and manager.stop_deadline is None:
+                closing = restarting = False
+                status.set("Shutdown did not finish. The managed process remains tracked; retry Stop.")
+                refresh_server_controls()
+            schedule_process_poll()
+
+    def start_server():
+        if not manager.active() and not external_listener and not operation_busy and not closing:
+            validate("start")
+
+    def stop_server(restart=False):
+        nonlocal restarting, process_timer
+        if not manager.active() or closing or (restart and operation_busy):
+            return
+        if manager.stop():
+            restarting = restart
+            if process_timer is not None:
+                root.after_cancel(process_timer)
+                process_timer = None
+            refresh_server_controls()
+            schedule_process_poll()
+
+    review_panel = ttk.Frame(launch)
+    review_rows = {}
+    review_actions = {}
+
+    def clear_review():
+        for child in review_panel.winfo_children():
+            child.destroy()
+        review_rows.clear()
+        review_actions.clear()
+        review_panel.grid_remove()
+
+    def show_review(title, description, rows, accept, cancel, action, copy_selected=None):
+        # Inline, native checkboxes. No nested modal event loop, separate
+        # console, or oversized message box. Build only on demand.
+        clear_review()
+        select_page("Settings")
+        review_panel.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(16, 0))
+        review_panel.columnconfigure(0, weight=1)
+        ttk.Separator(review_panel).grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        ttk.Label(review_panel, text=title, style="Section.TLabel").grid(row=1, column=0, sticky="w")
+        ttk.Label(review_panel, text=description, style="Muted.TLabel", wraplength=510,
+                  justify="left").grid(row=2, column=0, sticky="w", pady=(5, 8))
+        toolbar = ttk.Frame(review_panel)
+        toolbar.grid(row=3, column=0, sticky="ew")
+        count = tk.StringVar(master=root)
+        def update_count():
+            total = sum(var.get() for var in review_rows.values())
+            count.set(f"{total} of {len(review_rows)} selected")
+        def choose_all(value):
+            for var in review_rows.values():
+                if var.get() != value:
+                    var.set(value)
+            update_count()
+        ttk.Button(toolbar, text="Select all", command=lambda: choose_all(True)).pack(side="left")
+        ttk.Button(toolbar, text="Deselect all", command=lambda: choose_all(False)).pack(side="left", padx=6)
+        ttk.Label(toolbar, textvariable=count, style="Muted.TLabel").pack(side="right")
+        for index, (key, label) in enumerate(rows, 5):
+            variable = tk.BooleanVar(master=root, value=True)
+            review_rows[key] = variable
+            ttk.Checkbutton(review_panel, text=label, variable=variable,
+                            command=update_count).grid(row=index, column=0, sticky="w", pady=1)
+        def proceed():
+            selected_rows = tuple(key for key, var in review_rows.items() if var.get())
+            clear_review()
+            accept(selected_rows)
+        def dismiss():
+            clear_review()
+            cancel()
+        actions = ttk.Frame(review_panel)
+        actions.grid(row=4, column=0, sticky="w", pady=(10, 6))
+        review_actions["yes"] = ttk.Button(actions, text=action, command=proceed, style="Accent.TButton")
+        review_actions["yes"].pack(side="left")
+        review_actions["cancel"] = ttk.Button(actions, text="Cancel", command=dismiss)
+        review_actions["cancel"].pack(side="left", padx=8)
+        if copy_selected is not None:
+            review_actions["copy"] = ttk.Button(actions, text="Copy selected setup",
+                command=lambda: copy_selected(tuple(key for key, var in review_rows.items() if var.get())))
+            review_actions["copy"].pack(side="left")
+        if len(rows) > 8:
+            bottom = ttk.Frame(review_panel)
+            bottom.grid(row=5+len(rows), column=0, sticky="w", pady=(8, 0))
+            ttk.Button(bottom, text=action, command=proceed, style="Accent.TButton").pack(side="left")
+            ttk.Button(bottom, text="Cancel", command=dismiss).pack(side="left", padx=8)
+        update_count()
+        schedule_fit()
+        # Bring the heading into view, rather than jumping past the list.
+        def reveal():
+            if review_panel.winfo_ismapped():
+                top = review_panel.winfo_rooty() - page_host.winfo_rooty()
+                page_canvas.yview_moveto(max(0, top-8)/max(1, page_host.winfo_height()))
+        root.after_idle(reveal)
+
+    def review_commands(profile="performance"):
+        """Local operator action only, with exact reviewed additions and backup."""
+        nonlocal operation_busy, last_install_command
+        if operation_busy or manager.active() or external_listener or closing:
+            return
+        selected = config.get()
+        if not selected or not Path(selected).is_file():
+            messagebox.showerror("Command access", "Choose an existing configuration first.", parent=root)
+            return
+        operation_busy = True
+        refresh_server_controls()
+        for button in operations:
+            button.state(["disabled"])
+        status.set("Checking installed developer commands…")
+        last_install_command = ""
+        copy_install_button.state(["disabled"])
+        install_output.append("\n[Reviewing installed developer tools]\n")
+        flush_install_output()
+        results = queue.Queue(maxsize=1)
+        system = platform.system()
+        elevated = hasattr(os, "geteuid") and os.geteuid() == 0
+
+        def worker(stage="review", expected=None, candidates=None):
+            try:
+                if stage == "install":
+                    plan, repair = expected
+                    if repair:
+                        install_output.append("[Repairing reviewed LLVM user PATH]\n")
+                        repair_llvm_path(repair)
+                    missing = install_desktop_reviewed(plan, elevated=elevated,
+                        run=lambda args, **kw: stream_install_step(args, output=install_output.append, **kw)) if plan else []
+                    if missing:
+                        results.put((None, None, "Installation returned, but these commands are not on PATH: " +
+                                     ", ".join(missing) + ". Reopen the manager and review again; no permissions changed."))
+                        return
+                # Share PATH discovery only within this read-only operation,
+                # never across package execution or permission confirmation.
+                refresh_windows_path()
+                lookup = lru_cache(maxsize=128)(local_lookup())
+                apply = stage == "apply"
+                result = merge_config(selected, system, apply=apply, which=lookup,
+                                      review=not apply, expected=expected if apply else None,
+                                      candidates=candidates)
+                plan = desktop_provision_plan(system, profile, lookup, elevated) if stage == "review" else None
+                if plan is not None:
+                    result["llvm_repair"] = llvm_path_repair()
+                results.put((result, plan, None))
+            except (OSError, ValueError, UnicodeError, RecursionError, subprocess.SubprocessError) as exc:
+                message = desktop_failure(stage, exc)
+                results.put((None, None, message))
+
+        def finish(message):
+            nonlocal operation_busy
+            operation_busy = False
+            clear_review()
+            for button in operations:
+                button.state(["!disabled"])
+            status.set(message)
+            install_output.append("\n" + message + "\n")
+            flush_install_output()
+            refresh_server_controls()
+
+        def receive(stage="review"):
+            flush_install_output()
+            try:
+                result, plan, error = results.get_nowait()
+            except queue.Empty:
+                schedule_operation(lambda: receive(stage))
+                return
+            if error:
+                finish(error)
+                if stage == "install":
+                    reveal_console()
+            elif stage == "apply":
+                finish("Command access updated; backup retained. Restart the selected bridge to activate the additions."
+                       if result["policy_changed"] else "No command changes needed.")
+            elif config.get() != selected:
+                finish("Configuration selection changed. Review again.")
+            else:
+                if stage == "install":
+                    install_output.append("[Fresh PATH verification complete. Review command permissions separately.]\n")
+                    flush_install_output()
+                repair = result.get("llvm_repair")
+                groups = package_choices(plan) if plan else []
+                rows = [(package, f"{', '.join(names)} — {TOOL_PURPOSES.get(names[0], package)} ({package})")
+                        for package, names in groups if not (repair and package == "LLVM.LLVM")]
+                if repair:
+                    rows.insert(0, ("repair-llvm", f"Clang — repair user PATH ({repair})"))
+                if rows:
+                    def remember_selection(keys):
+                        nonlocal last_install_command
+                        packages = [key for key in keys if key != "repair-llvm"]
+                        narrowed = select_package_plan(plan, packages) if packages else None
+                        last_install_command = tool_setup_command(profile, narrowed["selected"]) if narrowed else ""
+                        copy_install_button.state(["!disabled"] if last_install_command else ["disabled"])
+                        return narrowed
+
+                    def copy_selection(keys):
+                        try:
+                            remember_selection(keys)
+                            if last_install_command:
+                                copy_install_command()
+                            else:
+                                status.set("Select at least one package. LLVM PATH repair is an in-app action.")
+                        except ValueError as exc:
+                            status.set(str(exc))
+
+                    def install_selection(keys):
+                        if config.get() != selected:
+                            finish("Configuration selection changed. Review again.")
+                            return
+                        if not keys:
+                            permission_review(result)
+                            return
+                        try:
+                            narrowed = remember_selection(keys)
+                        except ValueError as exc:
+                            finish(str(exc))
+                            return
+                        status.set("Installing selected tools / repairing PATH…")
+                        install_output.append("[Installing reviewed selection]\n")
+                        if last_install_command:
+                            install_output.append("If authorization fails, use Copy command above and run it in a local terminal.\n")
+                        flush_install_output()
+                        reveal_console()
+                        threading.Thread(target=worker, args=("install", (narrowed, repair if "repair-llvm" in keys else None)), daemon=True).start()
+                        schedule_operation(lambda: receive("install"))
+                    status.set("Choose which packages to install.")
+                    show_review("1. Install or repair developer tools",
+                        "Uncheck anything you do not want. Related commands share a package. "
+                        "Watch the console below. Copy selected setup if administrator authentication is required. "
+                        "Command access is reviewed separately.", rows, install_selection,
+                        lambda: finish("Command access unchanged."), "Install selected", copy_selection)
+                else:
+                    permission_review(result)
+
+        def permission_review(result):
+            proposed = result["suggested_additions"]
+            if not proposed:
+                finish(f"No additions proposed; {len(result['missing_candidates'])} not found, "
+                       f"{len(result['unverified_candidates'])} unverified. Use Copy tool setup for manual installation.")
+                return
+            def apply_selection(names):
+                if config.get() != selected or manager.active() or external_listener:
+                    finish("Configuration or bridge state changed. Review again.")
+                    return
+                if not names:
+                    finish("Command access unchanged.")
+                    return
+                chosen = tuple(name for name in proposed if name in names)
+                token = (result["review_token"][0], chosen)
+                status.set("Applying selected command access…")
+                threading.Thread(target=worker, args=("apply", token, chosen), daemon=True).start()
+                schedule_operation(lambda: receive("apply"))
+            status.set("Choose which installed commands the bridge may run.")
+            show_review("2. Grant command access",
+                f"{len(result['ready_candidates'])} already allowed; "
+                f"{len(result['missing_candidates'])} missing; {len(result['unverified_candidates'])} unverified. "
+                "Only checked, verified command names will be added. The original configuration is backed up.",
+                [(name, f"{name} — {TOOL_PURPOSES[name]}" if name in TOOL_PURPOSES else name)
+                 for name in proposed], apply_selection,
+                lambda: finish("Command access unchanged."), "Yes — allow selected")
+
+        threading.Thread(target=worker, daemon=True).start()
+        schedule_operation(receive)
+
+    def copy(mode):
+        try:
+            command = terminal_command(arguments(mode), os.name == "nt")
+        except (ValueError, OSError) as exc:
+            messagebox.showerror("Check settings", str(exc), parent=root)
+            return
+        root.clipboard_clear()
+        root.clipboard_append(command)
+        status.set("Command copied. Paste into PowerShell." if os.name == "nt" else "Command copied. Paste into Terminal.")
+
+    def copy_extension_folder():
+        folder = Path(__file__).resolve().parent
+        capture = folder / "chatgpt_capture" if default_workspace(__file__)[1] else folder / "packaging/chatgpt_capture"
+        root.clipboard_clear()
+        root.clipboard_append(str(capture / "extension"))
+        status.set("Unpacked extension folder copied.")
+
+    def tool_setup_command(profile, tools=(), review_access=False):
+        # Run package-manager prompts in a real local terminal, never as a
+        # managed bridge command or a silent GUI background subprocess.
+        python = Path(sys.executable)
+        if python.name.lower() == "pythonw.exe":
+            python = python.with_name("python.exe")
+        helper = Path(__file__).resolve().with_name("development_tools.py")
+        args = [str(python), "-I", "-B", str(helper), "--provision", profile, "--install"]
+        for tool in tools:
+            args.extend(("--tool", tool))
+        if review_access:
+            selected = Path(config.get())
+            if manager.active() or external_listener or not selected.is_absolute() or not selected.is_file():
+                raise ValueError("Stop the relevant bridge and choose an existing absolute configuration first.")
+            args.extend(("--config", str(selected)))
+        return terminal_command(args, os.name == "nt")
+
+    def copy_tool_setup(profile, tools=(), review_access=False):
+        try:
+            command = tool_setup_command(profile, tools, review_access)
+        except ValueError as exc:
+            status.set(str(exc))
+            return
+        root.clipboard_clear()
+        root.clipboard_append(command)
+        status.set("Setup command copied. Run in a local terminal; review command access after installation.")
+
+    def display(result, mode, original_args, original_query=None):
+        nonlocal operation_busy, external_listener
+        operation_busy = False
+        for button in operations:
+            button.state(["!disabled"])
+        try:
+            stale = arguments("validate" if mode == "start" else "memory" if mode == "storage" else mode) != original_args or (mode == "probe" and query.get() != original_query)
+        except (ValueError, OSError):
+            stale = True
+        if mode == "start":
+            if stale:
+                status.set("Settings changed during validation. Start again.")
+            elif result is None:
+                status.set("Start blocked: invalid configuration or unavailable bridge.")
+            elif not (result.get("tunnelConfigured") is True or result.get("bearerConfigured") is True):
+                status.set("Start blocked: configure authentication first.")
+            elif result.get("portOccupied"):
+                external_listener = True
+                status.set("Start blocked: selected port already has a listener. Stop the existing server manually.")
+            else:
+                try:
+                    args = arguments("serve")
+                    manager.start(args, operation_directory(args, "serve"))
+                    status.set("Managed launch requested. Watch Workspace session events for reported readiness.")
+                    schedule_process_poll()
+                except (OSError, ValueError):
+                    status.set("Launch failed. Check the selected executable and configuration.")
+            refresh_server_controls()
+            return
+        refresh_server_controls()
+        if mode == "register":
+            status.set(("Registration succeeded for the previous selection." if stale else
+                        "Helper registered. Capture permissions and settings were not changed.") if result is not None else
+                        "Registration failed or was interrupted. Inspect the registration before retrying.")
+            return
+        report.configure(state="normal")
+        report.delete("1.0", "end")
+        if mode in ("memory", "storage") and (stale or result is None):
+            memory_summary.set("Check unavailable or outdated. Run Check archive health again.")
+        if stale:
+            status.set("Settings changed during the check. Run it again.")
+            report.insert("1.0", "Report discarded because its settings are no longer current.")
+        elif result is None:
+            status.set("Recall check unavailable. Verify transcript access and select an updated bridge." if mode == "probe" else
+                       "Check failed or timed out. Verify paths and configuration.")
+            report.insert("1.0", "No valid report was returned.")
+        else:
+            report.insert("1.0", json.dumps(result, indent=2))
+            status.set("Local recall check complete. Matches do not prove accurate or complete recall." if mode == "probe" else
+                       "Local archive health retrieved. Host completeness is not verified." if mode == "memory" else
+                       "Configuration valid. Use Start Server to launch." if result.get("tunnelConfigured") or result.get("bearerConfigured") else
+                       "Configure authentication with Quickstart before starting.")
+            if mode in ("memory", "storage"):
+                size = result.get("database_bytes")
+                archive_size.set(format_bytes(size))
+                memory_summary.set(memory_health_summary(result))
+            if mode == "storage":
+                disk_free.set(format_bytes(result.get("workspace_free_bytes")))
+                archive_size.set(format_bytes(result.get("database_bytes")))
+                status.set("Storage inspection complete. No files changed.")
+            if page_name.get() == "Settings" and mode not in ("memory", "storage"):
+                select_page("Diagnostics")
+        report.configure(state="disabled")
+
+    def validate(mode="validate"):
+        nonlocal operation_busy
+        if operation_busy:
+            return
+        try:
+            args = arguments("validate" if mode == "start" else "memory" if mode == "storage" else mode)
+        except (ValueError, OSError) as exc:
+            messagebox.showerror("Check settings", str(exc), parent=root)
+            return
+        if mode == "register" and not messagebox.askyesno("Register browser helper",
+                "Register this extension for the selected workspace? Existing registrations are not overwritten. Capture permissions will not change.", parent=root):
+            return
+        status.set("Registering browser helper…" if mode == "register" else "Checking local configuration or archive…")
+        original_query = query.get() if mode == "probe" else None
+        for button in operations:
+            button.state(["disabled"])
+        operation_busy = True
+        refresh_server_controls()
+        results = queue.Queue(maxsize=1)
+        def worker():
+            result = None
+            try:
+                checked = subprocess.run(args, cwd=operation_directory(args, mode),
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                    input=original_query,
+                    encoding="utf-8", errors="replace", timeout=30, check=False,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                if checked.returncode == 0:
+                    result = ({"registered": True} if mode == "register" else
+                              parse_memory_report(checked.stdout) if mode in ("memory", "storage") else
+                              parse_probe_report(checked.stdout, int(args[args.index("--context-bytes")+1])) if mode == "probe" else
+                              parse_report(checked.stdout))
+                    if mode == "start":
+                        result["portOccupied"] = port_occupied(result.get("port"))
+                    if mode == "storage":
+                        result["workspace_free_bytes"] = shutil.disk_usage(operation_directory(args, mode)).free
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                result = None
+            results.put(result)
+        def poll():
+            try:
+                result = results.get_nowait()
+            except queue.Empty:
+                schedule_operation(poll)
+                return
+            display(result, mode, args, original_query)
+        threading.Thread(target=worker, daemon=True).start()
+        schedule_operation(poll)
+    validate_button = ttk.Button(launch_buttons, text="Validate configuration", command=validate, style="Accent.TButton")
+    validate_button.pack(side="left", padx=(0, 8))
+    ttk.Button(launch_buttons, text="Copy Quickstart", command=lambda: copy("quickstart")).pack(side="left", padx=(0, 8))
+    ttk.Button(launch_buttons, text="Copy Start", command=lambda: copy("serve")).pack(side="left")
+    start_button = ttk.Button(server_actions, text="Start development", command=start_server, style="Toolbar.Accent.TButton")
+    start_button.pack(side="left", padx=(0, 6))
+    stop_button = ttk.Button(server_actions, text="Stop", command=stop_server, style="Toolbar.TButton")
+    stop_button.pack(side="left", padx=(0, 6))
+    restart_button = ttk.Button(server_actions, text="Restart", command=lambda: stop_server(True), style="Toolbar.TButton")
+    restart_button.pack(side="left")
+    setup_actions = ttk.Frame(launch)
+    setup_actions.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+    command_button = ttk.Button(setup_actions, text="Review command access", command=review_commands,
+                                style="Accent.TButton")
+    command_button.pack(side="left", padx=(0, 8))
+    setup_menu = ttk.Menubutton(setup_actions, text="Copy tool setup")
+    setup_choices = tk.Menu(setup_menu, tearoff=False)
+    for label, setup_profile in (("Essential utilities", "essential"), ("Build toolchain", "build"),
+                                 ("Build + performance tools", "performance")):
+        setup_choices.add_command(label=label, command=lambda p=setup_profile: copy_tool_setup(p))
+    setup_choices.add_separator()
+    setup_choices.add_command(label="Compiler cache only (sccache)",
+                              command=lambda: copy_tool_setup("performance", ("sccache",)))
+    setup_choices.add_command(label="Search only (ripgrep)",
+                              command=lambda: copy_tool_setup("essential", ("rg",)))
+    setup_choices.add_command(label="CMake and Ninja only",
+                              command=lambda: copy_tool_setup("build", ("cmake", "ninja")))
+    setup_choices.add_separator()
+    setup_choices.add_command(label="Performance + review selected configuration",
+                              command=lambda: copy_tool_setup("performance", review_access=True))
+    setup_choices.add_command(label="Install performance tools and review access",
+                              command=lambda: review_commands("performance"))
+    setup_menu.configure(menu=setup_choices)
+    setup_menu.pack(side="left")
+    memory_button = ttk.Button(health, text="Check archive health", command=lambda: validate("memory"))
+    memory_button.grid(row=4, column=0, sticky="w")
+    ttk.Button(health, text="View diagnostics", command=lambda: select_page("Diagnostics")).grid(row=4, column=1, sticky="w", padx=(8, 0))
+    ttk.Button(capture_buttons, text="Copy extension folder", command=copy_extension_folder).pack(side="left", padx=(0, 8))
+    ttk.Button(capture_buttons, text="Copy registration command", command=lambda: copy("register")).pack(side="left", padx=(0, 8))
+    register_button = ttk.Button(companion, text="Register browser", command=lambda: validate("register"), style="Accent.TButton")
+    register_button.grid(row=6, column=0, columnspan=3, sticky="w", pady=(10, 0))
+    probe_button = ttk.Button(probe, text="Check recall locally", command=lambda: validate("probe"), style="Accent.TButton")
+    probe_button.grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
+    storage_button = ttk.Button(storage_group, text="Refresh storage", command=lambda: validate("storage"))
+    storage_button.grid(row=3, column=0, columnspan=3, sticky="w")
+    operations = (validate_button, memory_button, register_button, probe_button, storage_button)
+    refresh_server_controls()
+    listener_timer = root.after(100, check_listener)
+    return {"variables": variables, "values": values, "select_page": select_page,
+            "save": save_preferences, "close": close, "arguments": arguments,
+            "save_status": save_status, "pages": pages, "manager": manager,
+            "start_button": start_button, "stop_button": stop_button, "restart_button": restart_button,
+            "status": status, "managed_status": managed_status, "command_button": command_button,
+            "tool_setup_menu": setup_choices,
+            "page_canvas": page_canvas, "page_host": page_host, "storage_button": storage_button,
+            "horizontal_scroll": horizontal_scroll,
+            "process_metric": process_metric, "tools_metric": tools_metric,
+            "disk_free": disk_free, "archive_size": archive_size,
+            "memory_button": memory_button, "memory_summary": memory_summary,
+            "design": design, "nav": nav, "brand": brand, "sidebar": sidebar,
+            "page_scroll": page_scroll, "review_rows": review_rows,
+            "review_actions": review_actions, "console_text": console_text, "console": console,
+            "setup_card": launch,
+            "copy_install_button": copy_install_button, "copy_console": copy_console}
+
+
+def main():
+    # A console launch validates Tk before detaching. The launcher can
+    # therefore try another interpreter without a separate probe process.
+    try:
+        import tkinter as tk
+    except ImportError:
+        sys.exit("The optional panel requires Python 3 with Tk. On Ubuntu/Debian install python3-tk; on Fedora install python3-tkinter. The server does not require Python.")
+    # Resolve a real console interpreter before spawning its GUI sibling.
+    if os.name == "nt" and sys.argv[1:] == ["--detach-window"]:
+        window_python = Path(sys.executable).with_name("pythonw.exe")
+        if window_python.is_file():
+            try:
+                subprocess.Popen([str(window_python), "-B", str(Path(__file__).resolve())],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, close_fds=True)
+                return
+            except OSError:
+                pass
+    refresh_windows_path()
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        sys.exit("The panel requires a graphical desktop session (X11, Wayland via XWayland, or WSLg).")
+    # Never map an unstyled or partially constructed window. Build one
+    # selected page's geometry before the first visible frame.
+    root.withdraw()
+    build_panel(root)
+    root.update_idletasks()
+    root.deiconify()
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
