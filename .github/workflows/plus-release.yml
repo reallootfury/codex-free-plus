@@ -1,0 +1,115 @@
+name: Assemble Codex Free Plus release draft
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing Git tag to build
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codex-free-plus-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      revision: ${{ steps.revision.outputs.sha }}
+    steps:
+      - name: Check the tag name
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^[[:alnum:]][[:alnum:]._-]{0,99}$ ]]
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Record the revision for every platform
+        id: revision
+        run: |
+          revision="$(git rev-parse HEAD)"
+          printf 'sha=%s\n' "$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Verify source packaging
+        working-directory: packaging
+        run: python -B -m unittest -v test_package_source
+      - name: Package source
+        run: |
+          python -B packaging/package_source.py --committed
+          python -B packaging/package_source.py --committed --capture
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codex-free-plus-source
+          path: |
+            target/plus-dist/codex-free-plus-source.zip*
+            target/plus-dist/codex-free-plus-capture.zip*
+          if-no-files-found: error
+          retention-days: 7
+
+  native:
+    needs: source
+    uses: ./.github/workflows/plus-ci.yml
+    with:
+      source_revision: ${{ needs.source.outputs.revision }}
+      release_targets: true
+
+  draft:
+    needs: [source, native]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Check the tag still points to the tested revision
+        env:
+          TESTED_REVISION: ${{ needs.source.outputs.revision }}
+        run: test "$(git rev-parse HEAD)" = "$TESTED_REVISION"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: codex-free-plus-*
+          path: release-assets
+          merge-multiple: true
+      - name: Verify and attach all assets to one draft
+        shell: bash
+        working-directory: release-assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          TESTED_REVISION: ${{ needs.source.outputs.revision }}
+        run: |
+          set -euo pipefail
+          expected=(
+            codex-free-plus-source.zip
+            codex-free-plus-capture.zip
+            codex-free-plus-windows-x86_64.zip
+            codex-free-plus-windows-x86_64-setup.exe
+            codex-free-plus-linux-x86_64.tar.gz
+            codex-free-plus-linux-arm64.tar.gz
+            codex-free-plus-linux-x86_64.deb
+            codex-free-plus-linux-arm64.deb
+            codex-free-plus-darwin-x86_64.zip
+            codex-free-plus-darwin-arm64.zip
+            codex-free-plus-darwin-x86_64.dmg
+            codex-free-plus-darwin-arm64.dmg
+          )
+          assets=()
+          for file in "${expected[@]}"; do
+            test -f "$file"
+            test -f "$file.sha256"
+            sha256sum --strict --check "$file.sha256"
+            assets+=("$file" "$file.sha256")
+          done
+          gh release create "$RELEASE_TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --target "$TESTED_REVISION" --draft --generate-notes

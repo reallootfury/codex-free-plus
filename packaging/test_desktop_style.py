@@ -1,0 +1,175 @@
+import gc
+import hashlib
+import tempfile
+import unittest
+import os
+import sys
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+from desktop_style import ICONS, rounded_mask, rounded_data, icon_mask, icon_data, update_event_text
+from control_panel import build_panel, PAGES
+
+
+class RasterTests(unittest.TestCase):
+    def test_event_log_appends_only_new_lines_and_preserves_reading_position(self):
+        from unittest.mock import Mock
+        widget = Mock()
+        widget.yview.return_value = (.2, .6)
+        previous = tuple(f"event {i}" for i in range(64))
+        current = previous[1:] + ("new event",)
+        update_event_text(widget, previous, current, 1)
+        widget.delete.assert_called_once_with("1.0", "2.0")
+        widget.insert.assert_called_once_with("end-1c", "\nnew event")
+        widget.see.assert_not_called()
+        widget.reset_mock()
+        update_event_text(widget, current, current, 1)
+        self.assertEqual(widget.mock_calls, [])
+        widget.yview.return_value = (.5, 1.0)
+        update_event_text(widget, ("a",), ("a", "b"), 1)
+        widget.delete.assert_not_called()
+        widget.insert.assert_called_once_with("end-1c", "\nb")
+        widget.see.assert_called_once_with("end")
+
+    def test_event_log_falls_back_when_history_cannot_be_reconciled(self):
+        from unittest.mock import Mock
+        widget = Mock()
+        widget.yview.return_value = (0, 1)
+        update_event_text(widget, ("old", "event"), ("new", "history"), 1)
+        widget.delete.assert_called_once_with("1.0", "end")
+        widget.insert.assert_called_once_with("1.0", "new\nhistory")
+
+    def test_raster_matches_preoptimization_pixels_at_four_scales(self):
+        digest=hashlib.sha256()
+        for name in ICONS:
+            for size in (18,30,36,60):
+                digest.update(icon_mask(name,size))
+        # Frozen from build 149's independent all-segments implementation.
+        self.assertEqual(digest.hexdigest(),"6e98cedd7aa88f74c574698a0ead1f42930224df86ef1be16faec31da603049c")
+
+    def test_bounded_geometry_and_sprite_caches(self):
+        rounded_mask.cache_clear()
+        rounded_data.cache_clear()
+        icon_mask.cache_clear()
+        icon_data.cache_clear()
+        size, radius = 19, 7
+        mask = rounded_mask(size,radius)
+        self.assertEqual(len(mask),size*size)
+        self.assertEqual(mask[0],(0,0))
+        self.assertEqual(mask[size//2],(0,4))
+        self.assertEqual(mask[(size//2)*size+size//2],(4,0))
+        a=rounded_data(size,radius,"#ffffff","#000000","#111111")
+        b=rounded_data(size,radius,"#000000","#ffffff","#222222")
+        self.assertNotEqual(a,b)
+        self.assertEqual(rounded_data(size,radius,"#ffffff","#000000","#111111"),a)
+        self.assertEqual(rounded_mask.cache_info().misses,1)
+        self.assertEqual(rounded_data.cache_info().hits,1)
+        for name in ICONS:
+            alpha=icon_mask(name,18)
+            self.assertEqual(len(alpha),324)
+            self.assertIn(0,alpha)
+            self.assertIn(255,alpha)
+            self.assertNotEqual(icon_data(name,18,"#111111"),icon_data(name,18,"#ffffff"))
+        self.assertEqual(icon_mask.cache_info().misses,len(ICONS))
+
+
+class MappedDesktopTests(unittest.TestCase):
+    def test_native_states_layout_and_reused_images(self):
+        try:
+            import tkinter as tk
+            from tkinter import ttk
+        except ImportError as exc:
+            self.skipTest(f"Tk runtime unavailable: {exc}")
+        gc.collect()
+        try:
+            root=tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        with tempfile.TemporaryDirectory() as directory:
+            root.withdraw()
+            ui=build_panel(root,Path(directory)/"preferences.json")
+            try:
+                for key in ("binary","project","config"):
+                    ui["variables"][key].set("/example/"+key)
+                root.deiconify()
+                root.update()
+                # Exercise Tcl's actual text indices, including eviction
+                # from the bounded ring and a sequence of duplicate events.
+                log = tk.Text(root, height=3, state="disabled")
+                previous = tuple(f"event {i}" for i in range(64))
+                update_event_text(log, (), previous, 64, initial=True)
+                current = previous[2:] + ("same", "same")
+                update_event_text(log, previous, current, 2)
+                self.assertEqual(log.get("1.0", "end-1c"), "\n".join(current))
+                self.assertEqual(log.cget("state"), "disabled")
+                log.destroy()
+                design=ui["design"]
+                ids={key:str(value) for key,value in design.images.items()}
+                self.assertEqual(len(ids),2*len(PAGES))
+                self.assertEqual(design.style.layout("Nav.TButton"), design.style.layout("TButton"))
+                self.assertFalse(any(isinstance(key,tuple) and key[-1]=="heading" for key in ids))
+                self.assertEqual(design.style.layout("Card.TFrame")[0][0],"Frame.border")
+                self.assertEqual(design.style.layout("Vertical.TScrollbar")[0][1]["children"][0][0],"Vertical.Scrollbar.thumb")
+                with patch.object(design,"image",wraps=design.image) as draw:
+                    ui["variables"]["appearance"].set(ui["variables"]["appearance"].get())
+                    root.update()
+                    draw.assert_not_called()
+                for dimensions in ("900x590","1040x740"):
+                    root.geometry(dimensions)
+                    for theme in ("Light","Dark"):
+                        ui["variables"]["appearance"].set(theme)
+                        for name in PAGES:
+                            ui["select_page"](name)
+                            root.update()
+                            page=ui["pages"][name]
+                            self.assertTrue(page.winfo_ismapped())
+                            self.assertEqual(bool(ui["console_text"].winfo_ismapped()), name == "Settings")
+                            if name == "Settings":
+                                self.assertGreaterEqual(ui["console"].winfo_rooty(),
+                                    ui["setup_card"].winfo_rooty()+ui["setup_card"].winfo_height())
+                            self.assertGreater(ui["page_canvas"].winfo_height(), 90)
+                            self.assertEqual([key for key,panel in ui["pages"].items() if panel.winfo_ismapped()],[name])
+                            self.assertGreaterEqual(page.winfo_width(),page.winfo_reqwidth())
+                            self.assertGreaterEqual(ui["brand"].winfo_width(),ui["brand"].winfo_reqwidth())
+                            self.assertEqual(ui["nav"][name].cget("style"),"Selected.Nav.TButton")
+                            self.assertGreater(ui["nav"][name].winfo_height(),24)
+                        self.assertEqual(ids,{key:str(value) for key,value in design.images.items()})
+                # Native scrollbar hit-testing and dragging, not just drawing.
+                root.geometry("900x590")
+                ui["select_page"]("Settings")
+                root.update()
+                canvas=ui["page_canvas"]
+                scroll=ui["page_scroll"]
+                self.assertFalse(scroll.instate(["disabled"]))
+                x=scroll.winfo_width()//2
+                y=10
+                self.assertTrue(scroll.identify(x,y).endswith("thumb"))
+                scroll.event_generate("<ButtonPress-1>",x=x,y=y)
+                scroll.event_generate("<B1-Motion>",x=x,y=y+60)
+                scroll.event_generate("<ButtonRelease-1>",x=x,y=y+60)
+                root.update()
+                self.assertGreater(canvas.yview()[0],0)
+                canvas.yview_moveto(0)
+                root.update()
+                ui["command_button"].event_generate("<FocusIn>")
+                root.update()
+                self.assertGreater(canvas.yview()[0],0)
+                self.assertTrue(ui["stop_button"].instate(["disabled"]))
+                self.assertTrue(ui["restart_button"].instate(["disabled"]))
+                self.assertFalse(ui["start_button"].instate(["disabled"]))
+                style=ttk.Style(root)
+                style.configure("Title.TLabel",font=("TkDefaultFont",36,"bold"))
+                style.configure(".",font=("TkDefaultFont",16))
+                ui["select_page"]("Performance")
+                root.update()
+                page=ui["pages"]["Performance"]
+                self.assertGreaterEqual(page.winfo_width(),page.winfo_reqwidth())
+                self.assertTrue(ui["horizontal_scroll"].winfo_manager())
+            finally:
+                root.destroy()
+        gc.collect()
+
+
+if __name__=="__main__":
+    unittest.main()

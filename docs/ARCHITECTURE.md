@@ -1,0 +1,909 @@
+# codex-free — Architecture & Design
+
+A Rust port of the `codex-free` MCP bridge. codex-free is a local [Model Context
+Protocol](https://modelcontextprotocol.io) server that exposes Codex-style agent
+tools over **Streamable HTTP**, scoped either to one configured working directory
+or to a project root selected independently by each ChatGPT conversation, and can
+additionally **aggregate local or remote MCP servers**, **surface local skills**,
+materialize ChatGPT-native files inside the active project, and return project files
+to ChatGPT as downloadable MCP resources.
+Clients without ChatGPT conversation metadata use an MCP-transport-session fallback.
+
+This document explains how it is put together and why. For usage, see
+[README.md](../README.md).
+
+---
+
+## 1. Overview
+
+```
+ChatGPT / MCP client
+        │
+        ▼
+ OpenAI Secure MCP Tunnel
+        ▲
+        │ outbound HTTPS polling / responses
+        │
+ official tunnel-client-runtime
+        │ loopback HTTP  POST/GET/DELETE /mcp
+        ▼
+┌──────────────────────────────────────────────┐
+│ codex-free  (axum + tokio + rmcp)                │
+│                                               │
+│  /health   /mcp (StreamableHttpService)       │
+│                                               │
+│  ServerHandler ── tools + resources           │
+│        │                                      │
+│        ▼                                      │
+│  registry: Vec<Box<dyn Tool>>                 │
+│    • 28 native tools                          │
+│    • + setup authorization wire tool          │
+│    • + list_projects + set_project_root       │
+│      in multi-project mode                    │
+│    • 4 catalog tools ← private upstream index │
+│    • direct tools    ← upstream MCP servers   │
+│    • gateway tools   ← upstream MCP servers   │
+│                                               │
+│  shared ProjectBindingStore                   │
+│    • openai/session hash → project root       │
+│    • persistent atomic binding records        │
+│                                               │
+│  shared ConversationAuthorizationStore        │
+│    • openai/session hash → authorized          │
+│    • token-scoped persistent markers          │
+│                                               │
+│  shared ConversationExecSessionStore          │
+│    • openai/session hash → resident commands  │
+│    • in-memory ownership + idle cleanup       │
+│                                               │
+│  shared ReviewCheckpointManager               │
+│    • project-open + last-review snapshots     │
+│    • scoped Git refs + MCP Apps resource      │
+│                                               │
+│  shared ArtifactEgressStore                   │
+│    • opaque short-lived resource capabilities │
+│    • bounded immutable in-memory snapshots    │
+│                                               │
+│  optional shared AuditLogger                  │
+│    • redacted JSONL tool lifecycle records    │
+│    • no raw arguments or returned output      │
+│                                               │
+│  per-transport SessionState                   │
+│    • fallback root for generic MCP clients    │
+│    • auth + exec + plan + review fallback     │
+└──────────────────────────────────────────────┘
+        │ reads/writes           │ stdio / Streamable HTTP
+        ▼                        ▼
+   active project root     upstream MCP servers (idasql, remote-docs, …)
+```
+
+Five integration surfaces are exposed to the client:
+
+- **Tools** — `tools/list` + `tools/call` (native, fixed catalog discovery/call,
+  direct compatibility proxies, and gateway compatibility dispatchers).
+- **Skills** — a catalogue in the server `instructions` plus the `skills_list` /
+  `skills_read` tools, discovered from disk.
+- **Instructions** — the agent brief + environment + memory + project doc,
+  rebuilt from the active project config.
+- **Conversation authorization** — an optional authentication-token gate whose
+  durable grant is keyed by ChatGPT's stable conversation metadata rather than
+  by the replaceable MCP transport.
+- **Resources / MCP App** — the self-contained review resource linked from
+  `show_changes`, whose complete diff arrives through component-only result
+  metadata, plus opaque exported-file resources linked from `export_host_file`
+  and resolved through `resources/read`. Unsupported clients ignore review UI
+  metadata and keep the concise ordinary text result; a client must support
+  resource links to retrieve exported file bytes.
+
+---
+
+## 2. Request lifecycle
+
+1. A client opens an MCP session with `POST /mcp` (`initialize`). rmcp's
+   `StreamableHttpService` manages the session and calls the **service factory**
+   once per session, producing a fresh `CodexHandler`.
+2. `CodexHandler::get_info` returns the negotiated protocol version, capabilities
+   (`tools`), server identity, and the `instructions` string. With
+   `conversationAuthToken`, initialization exposes only the model-facing gate protocol;
+   project context is loaded later through `get_agent_brief`. Otherwise,
+   single-project mode builds the full project-aware brief immediately, while
+   multi-project mode emits only the root-selection protocol and a project-neutral
+   environment because ChatGPT's conversation identity arrives in request `_meta`
+   on tool calls, after initialization.
+3. `tools/list` → `CodexHandler::list_tools` maps the shared tool registry into
+   rmcp `Tool` definitions, including optional titles, behavioral annotations,
+   icons, input/output schemas, OpenAI file-parameter metadata, and MCP Apps
+   resource metadata. Transitive definitions held by the private MCP catalog are
+   deliberately absent from this registry. `resources/list` exposes only the
+   embedded review HTML. `resources/read` serves that static resource and also
+   resolves opaque exported-file capabilities returned by `export_host_file`;
+   those dynamic references are intentionally not enumerable.
+4. `tools/call` → `CodexHandler::call_tool` reads `openai/session` from rmcp's
+   `RequestContext::meta`. rmcp moves wire-level request `_meta` into that context
+   before dispatch, so the typed tool parameters are not the authoritative source.
+5. When conversation authorization is configured, the intentionally innocuous
+   `setup` wire tool compares the authentication token submitted as `ref` without
+   echoing it and records only the authorization decision. Every other tool fails
+   before project resolution or dispatch until the hashed ChatGPT conversation is
+   authorized. The marker survives server restarts and is namespaced by the
+   canonical work directory and current token, so rotation invalidates prior
+   grants. Clients without `openai/session` receive a transport-local fallback
+   grant.
+6. In multi-project mode, `list_projects` may run before selection. It rebuilds a
+   read-only catalogue from the user-level native Codex `[projects]` table and the
+   static `projectCatalog.entries` overlay, canonicalizes and filters candidates
+   against the access root, and returns relative selectors without reading project
+   content or creating a binding.
+7. `set_project_root` canonicalizes an existing directory below the configured
+   access root, or parses a strict GitHub repository, branch, pull-request, or
+   commit URL.
+   URL resolution first looks for a matching local Git top level; when none exists,
+   it clones beneath `projectCloneDir` and verifies the resulting remote. A branch
+   URL fetches `refs/heads/<branch>` and a PR URL fetches
+   `refs/pull/<number>/head`; a commit URL fetches its full object ID. If an existing
+   source checkout is not already at the fetched commit, the binding path creates a
+   detached managed worktree at that commit rather than moving the source checkout;
+   worktree mode `Never` rejects that case. With `openai/session`, the immutable
+   selection is written through the shared `ProjectBindingStore`; without it, it is
+   stored in the current `SessionState`. Re-selecting the same canonical root or
+   exact URL selection is idempotent, selecting a different one is rejected before
+   cloning or fetching, and a clone destination collision never overwrites existing
+   data.
+8. Other project-scoped calls resolve the durable conversation binding first, or
+   the transport-session fallback when no conversation identity exists, then
+   receive an effective clone of `AppConfig` whose `work_dir` is that root. Before
+   the first such call, the review manager captures the scoped project-open snapshot.
+   Non-Git projects report review as unavailable; a Git snapshot failure blocks
+   mutating tools before dispatch.
+9. Tool dispatch first resolves a `ToolCallIdentity`. Native tools retain their
+   downstream name; direct, gateway, and catalog MCP proxies map the call to the
+   raw configured upstream server/tool before execution. Dispatch then supplies a
+   request context containing the stable conversation identity, shared
+   authorization store, and shared review manager; tools that do not need it use
+   the default context-free implementation. The server applies the model-output
+   policy to textual `content` and explicit `structuredContent`, then fills default
+   structured text mirrors within the same ceiling. Component-only result `_meta`
+   is deliberately excluded. Every tracing lifecycle event includes the resolved
+   identity. Dispatch assigns one server-wide call ID before observers run.
+   Optional `toolLogging` tracing emits one correlated start and completion record
+   for every tool class, with independently selectable request
+   and response payloads, configurable severity, lazy redaction, and work-bounded
+   UTF-8 previews. Separately, audit logging emits JSONL `tool_start` / `tool_finish`
+   records with the same call ID and resolved MCP identity: conversation and project identities
+   are hashed, and scalar argument values and returned payloads are replaced by
+   schema-bounded shape and size accounting (unknown argument keys and dynamic-map
+   keys are not recorded).
+10. `exec_command` and `write_stdin` opt into resident-process routing. With a
+   ChatGPT conversation identity, dispatch substitutes the shared conversation's
+   exec state while retaining the transport's other mutable state. Without one,
+   the ordinary transport-owned state is used.
+11. When a transport session ends, rmcp drops the `CodexHandler`: its
+    generic-client exec state loses its last owner and kills resident process
+    trees. Conversation-owned process state remains in the server for later
+    connector calls, subject to idle cleanup; server shutdown drops the shared
+    store and kills anything still running. Project bindings, conversation
+    authorizations, and ChatGPT review refs are independently durable on disk across server
+    restarts, but process handles are not.
+
+Cross-cutting HTTP concerns live in the axum layer: a `/health` route, a
+bearer-auth middleware that bypasses `/health`, and—in externally exposed
+mode—a `tower-http` CORS layer exposing `mcp-session-id`. Native tunnel mode
+does not install that permissive CORS layer.
+
+---
+
+## 3. Core abstractions
+
+### `Tool` trait (`tool.rs`)
+Object-safe (`async_trait`) so the registry is `Vec<Box<dyn Tool>>` dispatched by
+name. Every tool — native, bridged, or gateway — implements it:
+
+```rust
+trait Tool: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn description(&self) -> String;
+    fn describe(&self, cfg: &AppConfig) -> String;      // config-aware override
+    fn title(&self) -> Option<String>;                  // host-facing card title
+    fn annotations(&self) -> Option<ToolAnnotations>;  // MCP behavior hints
+    fn meta(&self) -> Option<MetaObject>;               // MCP Apps and extensions
+    fn input_schema(&self) -> Value;
+    fn call_identity(&self, args: &Value) -> ToolCallIdentity; // resolved native/MCP target
+    fn output_schema(&self) -> Option<Value>;
+    fn fills_structured_content(&self) -> bool;         // opt out of default-fill
+    fn manages_model_output_budget(&self) -> bool;      // false by default
+    fn requires_project_root(&self) -> bool;            // true by default
+    fn uses_exec_session_state(&self) -> bool;          // false by default
+    fn may_modify_project(&self) -> bool;               // fail closed on review errors
+    async fn call(&self, args: Value, cfg: &AppConfig, session: &SessionState) -> ToolResult;
+    async fn call_with_context(&self, args: Value, cfg: &AppConfig, session: &SessionState, context: &ToolRequestContext) -> ToolResult;
+}
+```
+
+### `ToolResult` (`types.rs`)
+`{ content: Vec<ToolContent>, is_error: bool, structured_content: Option<Value>, meta: Option<MetaObject>, audit: ToolAuditMetadata }`.
+The server converts it to rmcp's `CallToolResult`. Tools with an `outputSchema`
+whose text *is* the structured form rely on the server's default-fill
+(`{ "content": <joined text> }`); tools that build their own structured content —
+or bridge it from upstream — return `fills_structured_content() == false`.
+Before conversion, the server applies `output.maxToolOutputTokens` to every
+non-self-managed textual result. Default text mirrors are fitted after JSON
+escaping. Oversized explicit structured data becomes an error response because
+arbitrary partial JSON cannot be guaranteed to satisfy the advertised schema.
+`exec_command` and `write_stdin` self-manage the policy around their nested output
+receipt. Result `_meta`, images and resource links are not text-truncated.
+`ToolAuditMetadata` is not sent over MCP; bounded-output and resident-process tools
+use it to report truncation, original token count, exec-session ID and PID without
+putting operational fields into their public output schema.
+
+### `ProjectBindingStore` (`project_bindings.rs`)
+Shared, durable conversation-to-project bindings. `ConversationIdentity` hashes
+ChatGPT's `openai/session` value before it reaches a filename; no raw conversation
+identifier is written to disk. Records are namespaced by canonical access-root
+hash, written atomically under a per-record lock, and validated again on every
+load so a deleted project or changed symlink fails closed. A new store instance
+can recover the same binding after a server restart. URL-created bindings also
+persist the canonical GitHub selection URL, allowing transport/case variants of a
+repository root—and equivalent encodings of an exact branch, PR, or commit
+selection—to remain idempotent without another remote inspection.
+
+### GitHub project resolution (`project_clone.rs`)
+`ProjectReference` distinguishes ordinary filesystem selectors from HTTPS/SSH
+GitHub repository-root URLs and HTTPS GitHub branch, pull-request, or commit URLs
+without widening `set_project_root` to arbitrary Git transports. Parsing accepts
+repository roots, `/tree/<branch>`, `/pull/<number>`, and
+`/commit/<40-character-hex-ID>` on `github.com`; it rejects credentials, queries,
+fragments, unsupported subpages, and insecure/non-GitHub transports. Repository
+identity is normalized case-insensitively as owner/repository, while checkout
+identity retains the case-sensitive branch name, PR number, or lowercase commit ID
+and the parser retains a safe HTTPS or SSH clone URL.
+
+Resolution revalidates `projectCloneDir` beneath the canonical access root, then
+checks the normal `<clone-dir>/<repository-name>` destination, live catalogue
+candidates, and immediate clone-directory children by inspecting each Git top
+level's remotes. One match is reused; multiple matches require an explicit path.
+When cloning is necessary, a repository-keyed cross-process lock serializes
+requests, `git clone` runs non-interactively under a bounded timeout into a private
+temporary directory, the remote is verified, and publication refuses an existing
+destination. Binding locks are acquired and checked before this resolver runs, so
+an already-bound conversation/session cannot produce a rejected clone side effect.
+For an explicit checkout target, resolution fetches the exact GitHub ref or commit
+ID into a private deterministic ref and resolves its commit. Fresh branch clones
+check out the named branch; fresh PR and commit clones detach at the selected
+commit. Existing matching source checkouts are only fetched, never checked out or
+reset.
+
+### `ConversationAuthorizationStore` (`conversation_auth.rs`)
+The configured authentication token is validated at startup and compared in
+constant time. A successful ChatGPT call writes a private authorization marker
+whose filename uses the existing hashed `ConversationIdentity`; marker contents
+contain only the grant. Markers are grouped under a digest of the canonical work
+directory and current token, which avoids plaintext token storage and makes
+rotation a new authorization namespace. The in-memory set avoids disk reads after
+recovery. Generic clients have no durable conversation identity, so their grant
+is an atomic flag shared only by the current `SessionState` views.
+
+### Worktree isolation (`worktrees.rs`)
+In multi-project mode, `set_project_root` can bind a conversation to a **detached
+managed Git worktree** instead of the source checkout, so two chats editing the
+same repository never share a working tree. `worktrees.mode` selects the policy:
+`Never` binds the source root directly, `Always` requires a worktree, and `Auto`
+(the default) uses an unassigned source checkout directly but creates a worktree
+when that checkout is already assigned. An explicit branch, PR, or commit selection
+also forces a worktree in `Auto` when the source is on another commit; `Never`
+rejects that mismatch rather than mutating the source. Managed worktrees are
+created with `git worktree add --detach` under `worktrees.root` (default: Codex's
+configured worktree location), one per conversation-and-repository, at either the
+ordinary starting commit or the exact fetched target commit.
+
+The binding therefore carries two roots: `source_project_root`, the operator-
+authorized directory beneath the access root, and `project_root`, the managed
+checkout that becomes the effective `work_dir`. The managed worktree lives
+*outside* the access root by design, so `effective_config` re-validates the pair
+on every dispatch — `source_project_root` must still canonicalize to a path under
+the access root (fails closed if a symlink or the directory moved), while
+`project_root` is only required to still exist as a directory. Attacker-controlled
+input never selects `project_root` independently: it is either the validated
+source root or a path deterministically derived from `worktrees.root` plus the
+repository's Git-relative workspace path.
+
+Stale managed worktrees from ended conversations are swept on startup when
+`worktrees.autoCleanupEnabled` is set, retaining the most recent `keepCount`
+(default 15) and skipping any root still referenced by a live binding. On Windows
+the extended-length `\\?\` prefix that `fs::canonicalize` returns is stripped
+before the root is handed to `git worktree add`, which otherwise cannot create the
+worktree's leading directories. Per-worktree Codex environment setup is a security
+boundary of its own: the environment file is neither copied into the worktree nor
+its setup script executed unless `worktrees.allowSetupScript` is explicitly `true`
+(default `false`), because both the file and its script path are selectable through
+the source repository's local Git config and the script runs outside the
+`allowedCommands`/exec policy.
+
+### `ConversationExecSessionStore` and `SessionState` (`exec_sessions.rs`)
+`SessionState` is the per-MCP-transport view: it owns the optional fallback
+project root and authorization flag for generic clients, the current plan, a
+transport-owned exec state, and the generic-client review fallback. The exec state is
+reference-counted and kills running process trees when its last owner disappears.
+
+`ConversationExecSessionStore` is shared by all handlers in the server process.
+For the two unified-exec tools, dispatch uses the hashed `openai/session` identity
+to substitute conversation-owned exec state into a temporary `SessionState`
+view. That state survives replacement transports, is isolated from other
+conversations, and is removed after its sessions finish or expire. It is not
+written to disk and therefore does not survive server restart.
+
+### `ReviewCheckpointManager` (`review.rs`)
+Shared project-review state. ChatGPT owners are keyed by the existing hashed
+conversation identity and persist two refs under `refs/codex-free/review/`; generic
+clients use the transport state above. Snapshots seed a private index with only
+tracked entries beneath the logical project path, refresh that scope from the
+working tree, and create root commits without touching the user's index. Comparisons
+repeat the same literal pathspec, return project-relative file records and patch
+headers, bound file and patch results, and advance `last-review` through `git update-ref`
+compare-and-swap. The same per-owner/project lock spans mutating tool calls through
+completion so reviews cannot capture an in-process write halfway through.
+
+### `AppConfig` (`types.rs`)
+The fully-resolved config handed to every tool. `config.rs` selects one JSON file
+from explicit `--config`, `CODEX_FREE_CONFIG`, the user-level
+`~/.codex-free/codex.config.json`, or the warned legacy working-directory fallback,
+in that order. It parses camelCase fields for backward compatibility, imports
+user-level Codex MCP definitions through `codex_mcp.rs`, opportunistically adds
+plugin-provided entries from the Codex CLI's effective catalogue, then applies
+explicit `mcpServers` entries as field overlays. Optional sub-configs (`projectDoc`,
+`projectCatalog`, `output`, `review`, `artifactIngress`, `artifactEgress`, `worktrees`,
+`memory`, `skills`, `ignore`, `audit`) fall back to per-module defaults, as does `codexMcp`
+(Codex MCP import and CLI enrichment). In multi-project mode, dispatch clones this
+config per call and substitutes the conversation's selected root—or the transport
+fallback—for `work_dir`; the static server policy, catalogue overlay, and bridge
+configuration remain shared. Native Codex project entries are intentionally re-read
+when the catalogue tool is called rather than copied into `AppConfig` at startup.
+`conversationAuthToken` is a top-level optional authentication secret with no CLI
+override; its presence also controls registry inclusion of the authorization gate
+and authorization-only initialization instructions. Only the ChatGPT-facing MCP
+surface disguises that gate as `setup(ref)`: ChatGPT can otherwise mistake a
+token-looking connector call for a dangerous secret leak and refuse it. The token
+itself is a 64-character lowercase hexadecimal string shaped like SHA-256, not a
+digest of a different configured secret, and `ref` carries that exact token. These
+wire names are a compatibility workaround for ChatGPT's account-level connector
+OAuth and safety behavior; the implementation, persistence, and operator-facing
+documentation continue to treat the value as an authentication token and the
+result as a conversation authorization grant.
+
+### `quickstart` CLI (`quickstart.rs`)
+The `quickstart` subcommand runs before server configuration is loaded. It uses a
+testable line-oriented wizard for ordinary prompts and terminal-hidden input for
+the runtime API key. Without an explicit CLI or environment override, it writes
+`~/.codex-free/codex.config.json` and its generated launch command relies on normal
+user-config discovery rather than adding `--config`. The wizard canonicalizes the
+project directory, validates the tunnel credentials with the same helpers as normal
+startup, merges only the managed fields into the existing JSON object, and stores
+the key outside the project behind an absolute `file:` reference. Config and
+credential replacement use temporary files in the destination directory. Once
+setup is complete, the same process can pass the selected work directory through
+`load_config`; normal config discovery reselects the file the wizard just wrote
+before entering the ordinary supervised server lifecycle. There is no separate
+quickstart runtime.
+The wizard does not expose the advanced `conversationAuthToken` policy as an
+onboarding choice. If an existing config already contains a valid token, it
+preserves the token, protects the config as a private file on Unix, and prints the
+one-line instruction needed by an individual chat or ChatGPT Project.
+
+---
+
+## 4. MCP server layer (`server.rs`, `auth.rs`)
+
+- **Transport**: `rmcp::transport::streamable_http_server::StreamableHttpService`,
+  configured with `json_response = true`. Externally exposed mode preserves the
+  legacy behavior: bind `0.0.0.0`, allow arbitrary Host values unless
+  `allowedHosts` is configured, and install permissive CORS for MCP clients.
+  Native tunnel mode instead binds `127.0.0.1`, forces Host validation to
+  loopback authorities, omits permissive CORS, and requires a random
+  process-private bearer token generated at startup.
+- **Session model**: the factory runs per MCP transport session. `SessionState`
+  owns the generic-client root and authorization fallbacks, current plan, and generic-client
+  resident commands. ChatGPT identity is taken from
+  `RequestContext::meta["openai/session"]`: the persistent
+  `ProjectBindingStore` resolves its project, the persistent
+  `ConversationAuthorizationStore` resolves the optional token grant, and the in-memory
+  `ConversationExecSessionStore` resolves resident commands across replacement
+  transports, and `ArtifactEgressStore` preserves short-lived exported-file
+  snapshots across the same replacement. Upstream MCP connections, all four stores,
+  and the tool registry are shared (`Arc`) across transports.
+- **`get_info`** advertises server name `codex-free` (wire-compatible identity),
+  version, tools/resources capabilities, the `io.modelcontextprotocol/ui` extension,
+  and the `instructions`. The review resource is embedded in the binary and has no
+  external network or asset dependency.
+- **Tool descriptors and results** preserve generic titles, MCP annotations and
+  `_meta` extensions. `import_host_file` uses the descriptor path for
+  `_meta["openai/fileParams"]`; `export_host_file` returns a standard
+  `resource_link`, and `resources/read` resolves only locally issued opaque
+  artifact capabilities. The conversion layer has no tool-name special case.
+- **Errors**: a tool that fails returns `Ok(CallToolResult::error(...))`
+  (`isError: true`) so the caller sees the message; only an unknown tool name is
+  an error *result* as well. Protocol errors are avoided.
+
+### 4.1 Native OpenAI tunnel (`openai_tunnel.rs`)
+
+The native tunnel is a supervised sidecar, not a second MCP implementation.
+Codex Free continues to serve its existing Streamable HTTP endpoint, while the
+official OpenAI `tunnel-client-runtime` forwards tunnel commands to
+`http://127.0.0.1:<port>/mcp`.
+
+Startup is ordered and fail-closed:
+
+1. Generate a high-entropy internal bearer token and bind the authenticated MCP
+   listener to loopback.
+2. Resolve an explicit official client binary or install the pinned runtime-only
+   release under `~/.codex-free/openai-tunnel/`.
+3. Verify the official release archive against the per-platform SHA-256 embedded
+   in the Codex Free build, install the exact expected executable atomically with
+   private permissions, and persist a local integrity manifest. Re-check the
+   executable hash and compatibility on later starts.
+4. Resolve the configured runtime-key reference, launch the client with a clean
+   allowlisted environment, and inject both the runtime key and internal MCP
+   bearer under child-only synthetic variable names. Static MCP and discovery
+   headers carry the internal bearer to the loopback endpoint. Model-controlled
+   and upstream MCP subprocesses explicitly remove the original key variable.
+5. Require the runtime-only surfaces it actually exports: `/readyz` must return
+   success and the labeled
+   `commands_poll_last_successful_timestamp_seconds` metric must be non-zero.
+
+Codex Free watches the HTTP server, tunnel child, `SIGINT`, and `SIGTERM`
+concurrently. Failure of either process shuts down the other. Normal shutdown
+sends `SIGTERM` on Unix, waits under a deadline, then force-kills if necessary;
+Windows uses the child-process kill path. The MCP cancellation token and Axum
+graceful-shutdown signal are triggered together; lingering HTTP connections are
+aborted after a bounded grace period. Runtime logs and health URL files live in
+a private per-run temporary directory and are removed after shutdown.
+
+---
+
+## 5. Native tools (28 default, 30 multi-project)
+
+| Group | Tools |
+|-------|-------|
+| File / code | `read_file`, `write_file`, `import_host_file`, `export_host_file`, `apply_patch`, `glob`, `grep`, `list_directory`, `tree`, `view_image` |
+| Commands | `run_command` (allowlisted argv), `exec_command` / `write_stdin` (resident shell sessions) |
+| Git / review | `git_status`, `show_changes`, `git_push`, `git_commit`, `git_log` |
+| Environment / project | `get_environment`, `get_project_doc`, `get_agent_brief` |
+| Task state | `update_plan`, `remember`, `recall` |
+| Skills | `skills_list`, `skills_read` |
+| Timing | `clock_curr_time`, `clock_sleep` |
+| Project selection (multi-project only) | `list_projects`, `set_project_root` |
+
+Conversation authorization prepends the ChatGPT-facing `setup` wire tool; multi-project mode then
+prepends `list_projects` and `set_project_root`. The optional tools are omitted
+from the ordinary single-project registry, preserving the 28-tool default surface
+and behaviour. Enabling the gate raises the applicable count by one.
+`artifactIngress.enabled = false` independently removes `import_host_file`, while
+`artifactEgress.enabled = false` independently removes `export_host_file`; each
+reduces the applicable count by one. Project-catalogue discovery and
+selection, clocks, the four transitive-MCP catalog tools, and direct/gateway
+compatibility tools are project-independent; every other native tool is blocked
+until a conversation binding or transport fallback is available.
+
+Each lives in `src/tools/<name>.rs`; the registry (`registry.rs`) lists them in
+the original order and rejects duplicate names.
+
+---
+
+## 6. Infrastructure modules
+
+| Module | Responsibility |
+|--------|----------------|
+| `safe_path.rs` | Lexical path-traversal guard (no `canonicalize`; component-wise containment) used by the ordinary filesystem tools. Native file ingress and egress use their own capability-confined boundaries below. |
+| `artifact_ingress/` | OpenAI native-file validation and streaming plus capability-confined, atomic no-overwrite workspace publication. It never accepts a local source path, and constrains the download URL and every redirect hop to the configurable `artifactIngress.allowedHosts` allowlist (default `"*"`, which still rejects loopback, private, link-local, unique-local, CGNAT, `localhost`, and metadata addresses). |
+| `artifact_egress.rs` | Capability-confined regular-file snapshotting plus a process-wide bounded store of immutable bytes. It returns random opaque `codex-free://artifact/...` resource capabilities, enforces per-file/total-byte/reference/TTL limits, and serves blobs only through `resources/read`; absolute paths, traversal, symlink escapes, and delayed path rereads are excluded. |
+| `logging.rs` | Tracing initialization with default filters for normal, `-v`, and `-vv` operation (an explicit `RUST_LOG` remains authoritative), plus a non-overridable filter that suppresses RMCP framework events, preventing native-file bearer URLs from appearing in logs before tool dispatch or malformed-session errors. |
+| `tool_logging.rs` | Opt-in configurable-level invocation tracing for every native and bridged tool, monotonic call pairing, resolved raw MCP identities, compact MCP-shaped response rendering, MCP image content-block and resource-capability elision, a serializer that stops at the byte budget, and UTF-8-safe prefix markers. |
+| `redaction.rs` | Shared value/JSON/argv redaction for audit command previews and tool payload tracing. It collects configured and environment-backed connector/MCP/tunnel secrets, removes secret/checksum-labelled fields and native-file capability URLs, applies schema sensitivity and credential-syntax heuristics, and supplies lazy serialization wrappers so payload redaction does not require cloning the full value. |
+| `output_budget.rs` | Line/byte windowing and list caps, each cut announced with the continuation argument. |
+| `audit.rs` | Private append-only JSONL tool lifecycle records, resolved raw MCP identities, stable hashed conversation/project identities, redacted argument summaries, output accounting, and opt-in bounded command previews using the shared redactor. |
+| `conversation_auth.rs` | Authentication-token generation and validation, constant-time comparison, copyable ChatGPT instruction rendering with the innocuous wire vocabulary, durable per-conversation authorization markers, and transport-session fallback. |
+| `ignore_rules.rs` | One `.gitignore`-accurate matcher (the `ignore` crate) shared by glob/grep/tree/list_directory. |
+| `exec_policy.rs` | Shell-string allowlist guard for `exec_command` (a guardrail, not a sandbox). |
+| `project_bindings.rs` | Canonical project-root validation plus durable ChatGPT conversation bindings keyed by a hash of `openai/session`, namespaced by access root, locked per record, and atomically written. |
+| `project_clone.rs` | Strict GitHub repository/branch/PR/commit URL parsing, normalized remote matching, existing-checkout discovery, exact target-ref or object-ID fetching, bounded non-interactive cloning below `projectCloneDir`, cross-process repository locks, collision refusal, and post-clone verification. |
+| `worktrees.rs` | Per-conversation managed Git worktree lifecycle: create a detached checkout under `worktrees.root` via `git worktree add`, optionally at an exact fetched commit, dual source/worktree root tracking, startup sweep bounded by `keepCount`, Windows `\\?\`-prefix handling, and the opt-in `allowSetupScript` gate for per-worktree environment setup. |
+| `project_catalog.rs` | Live, read-only project discovery from native Codex plus explicit metadata; canonical access-root filtering, deduplication, deterministic query ranking, sanitized MCP warnings, and local diagnostics. |
+| `exec_sessions.rs` | Generic-client transport fallback plus conversation-owned unified-exec sessions and transport-local review state: shell resolution, PowerShell exit-code wrapping, background stdout/stderr drain tasks, process-group kill, idle cleanup, and output truncation (UTF-16 units to match the TS). |
+| `review.rs` | Project-scoped Git snapshots, persistent conversation refs, transport-local fallbacks, incremental compare-and-swap checkpoints, diff parsing and component-payload budgets. |
+| `review_ui.rs` | Embedded MCP Apps resource, component-only review-result metadata, and persisted private interaction state for the interactive `show_changes` card. |
+| `apply_patch.rs` | The Codex patch format: parse then apply, atomically, with fuzzy context matching and CRLF preservation. |
+| `memory.rs` | Working memory outside the repo, keyed by a hash of the normalized active root, with `O_EXCL` locking and atomic writes. In multi-project mode, a configured `memory.dir` is a base containing one hashed child per project. |
+| `quickstart.rs` | Interactive first-install wizard for project scope, native tunnel credentials, JSON config merging, preservation of preconfigured advanced conversation authorization, and the ChatGPT developer-mode connector handoff. |
+| `openai_tunnel.rs` | Verified installation and lifecycle supervision for OpenAI's outbound Secure MCP Tunnel runtime. |
+| `process_env.rs` | Child-process environment boundaries: isolate the tunnel runtime and remove tunnel credentials from model-controlled and upstream subprocesses. |
+| `project_doc.rs` | `AGENTS.md` discovery from project root down to the work dir under a byte budget. Multi-project mode treats the selected directory as the exact project root and never walks into the common access-root parent. |
+| `skills.rs` | `SKILL.md` discovery (see §8). |
+| `codex_config.rs` | Shared secret-safe resolver and TOML reader for `$CODEX_HOME/config.toml` or `~/.codex/config.toml`. |
+| `codex_mcp.rs` | Read-only import of local stdio and remote Streamable HTTP MCP definitions from the shared native Codex configuration reader, plus bounded `codex mcp list/get --json` enrichment for plugin-provided servers, with secret-safe diagnostics. |
+| `mcp_catalog.rs` | Private transitive MCP source/tool catalogue, collision-safe model identifiers, weighted BM25 index, exact metadata/schema lookup, and the fixed source/search/get/call tools. |
+| `instructions.rs` | Assembles the agent brief + environment + saved state + skills + project doc. Authorization-enabled initialization emits only the intentionally innocuous model-facing gate protocol; otherwise multi-project initialization emits a project-neutral selector brief because conversation metadata is available only on subsequent tool calls. `get_agent_brief` builds the full brief after authorization and project resolution. |
+| `environment.rs` | OS / shell / policy description, shared by `get_environment` and the instructions. |
+
+---
+
+## 7. MCP bridging (aggregator)
+
+codex-free can act as an MCP **client** to local stdio and remote Streamable HTTP
+servers and materialize their complete filtered tool catalogues at startup.
+`bridge.rs` owns transport connection/lifecycle and compatibility proxies;
+`mcp_catalog.rs` owns the private catalogue, index, and fixed progressive-
+disclosure tools. `server.rs::start_http_server` connects upstreams before it
+constructs the downstream registry.
+
+### 7.1 Configuration provenance and effective exposure
+
+`config.rs` first imports compatible `[mcp_servers.<name>]` entries from Codex's
+user-level config. Unless `codexMcp.useCli = false`, it then runs
+`codex mcp list --json` and fetches additional servers with `codex mcp get` so
+plugin-provided transport settings, enablement, and tool filters are retained.
+`CODEX_CLI_PATH` or `codexMcp.cliPath` selects the executable; otherwise `codex`
+is resolved from `PATH`. Missing/incompatible CLI discovery warns in automatic
+mode and is fatal only when `--codex-cli` explicitly requires it.
+
+Every `McpServerSpec` retains internal provenance after explicit
+`codex.config.json.mcpServers` overlays are applied:
+
+| Provenance | Default exposure |
+|------------|------------------|
+| `Explicit` (standalone local entry) | `Direct` — backward-compatible flattening |
+| `CodexConfig` | `Catalog` — private catalogue |
+| `CodexCli` (including plugin-only servers) | `Catalog` — private catalogue |
+
+The typed `mode` override (`direct`, `gateway`, or `catalog`) always wins. A
+same-name explicit overlay preserves imported provenance unless it sets `mode`;
+this allows bridge-only fields to be added without accidentally restoring a
+large flattened capability set. Exposure is never inferred from tool count.
+
+For each sorted, non-disabled effective server, `connect_one`:
+
+1. Selects stdio from `command`, or Streamable HTTP from `url`.
+2. For stdio, launches through `TokioChildProcess`. For HTTP, resolves bearer and
+   environment-backed headers and builds a reqwest client with redirects disabled,
+   preventing caller-supplied authorization/custom headers from being replayed to
+   another target.
+3. Runs the MCP handshake and complete paginated `list_all_tools()` under
+   `startupTimeoutSec` (20 s by default).
+4. Applies `tools` as an allow-list over raw names, then `disabledTools` as a
+   deny-list.
+5. Materializes the filtered definitions according to effective exposure.
+
+Failures are reported rather than fatal. The banner distinguishes `direct (N
+tool(s))`, `catalog (N private tool(s))`, `gateway (N functions via <tool>)`,
+`disabled`, and `FAILED: <reason>`. `RunningService` handles remain in
+`Bridge.services` for the entire downstream server lifetime; dropping one closes
+the HTTP session or terminates its stdio child.
+
+### 7.2 Catalog mode and ranked progressive disclosure
+
+Each catalog-mode server becomes a private `CatalogSource` containing:
+
+- its raw configured name, provenance, transport, implementation identity,
+  initialization instructions, upstream `Peer`, and optional call timeout;
+- every filtered raw `rmcp::model::Tool`, including title, description,
+  input/output schemas, annotations, icons, and `_meta`;
+- separate collision-disambiguated model-facing source/tool IDs. Raw names are
+  retained and are the only names used for upstream dispatch.
+
+All catalog sources share one immutable `Arc<Catalog>` and one set of four
+downstream `Tool` objects. If no source uses catalog mode, these tools are absent:
+
+| Fixed tool | Internal operation |
+|------------|--------------------|
+| `mcp_list_sources` | Returns source IDs plus raw names, provenance, transport, tool count, implementation metadata, and instructions; optionally token-filters sources |
+| `mcp_search_tools` | Executes ranked full-text search across all documents or one source ID and returns compact matches |
+| `mcp_get_tool` | Serializes the exact selected raw tool definition, augmented with its model-facing ID and source metadata |
+| `mcp_call_tool` | Resolves source/tool IDs to stored raw names and invokes the selected upstream peer |
+
+The local search index is weighted BM25 (`k1 = 1.2`, `b = 0.75`). A document
+includes source ID/name/provenance/transport, upstream implementation metadata and
+instructions, tool ID/raw name/title/description, and recursively useful
+input/output-schema property names, descriptions, required names, and enum values.
+Tool names receive the highest term weights, descriptions and schema text lower
+weights, and exact normalized name/title matches receive deterministic boosts.
+Search returns summaries; full schemas are loaded only through `mcp_get_tool`.
+
+The fixed tool descriptions include a bounded source manifest, making available
+systems visible in the downstream connector catalogue without placing every
+transitive schema there. All four tools return project-independent exposure and
+read-only discovery annotations except `mcp_call_tool`, which advertises
+conservative potentially-destructive/open-world hints.
+
+That conservative dispatcher annotation is an unavoidable semantic loss. The
+downstream host approves one generic tool before its runtime `source`/`tool`
+selection is known, so ChatGPT cannot enforce the selected upstream tool's
+individual read-only/destructive/open-world hints. `mcp_get_tool` exposes those
+exact annotations to the model, but only direct mode preserves them as host-level
+per-tool capabilities. The dispatcher deliberately has no fixed output schema,
+because selected upstream output schemas differ.
+
+`mcp_call_tool`, direct proxies, and the gateway all use `forward_tool_call`.
+Results retain text, images, structured content, `isError`, and result `_meta`;
+unsupported content variants use the existing JSON-text fallback. RMCP request
+handles preserve configured timeouts and emit cancellation. Downstream request
+cancellation is also forwarded to the upstream request and returns promptly.
+
+The catalogue is a startup snapshot. Dynamic `tools/list_changed` notifications
+are not used to mutate the downstream fixed surface; restart the process to
+rematerialize an upstream catalogue.
+
+### 7.3 Direct compatibility mode (`"mode": "direct"`)
+
+Each selected upstream tool becomes a `BridgedTool` named `<server>__<tool>`
+(sanitized to `[A-Za-z0-9_]`, so `remote-exec` becomes
+`remote_exec__exec`). Calls forward by stored raw server/tool name. Direct
+descriptors retain the upstream title, description, input/output schemas,
+annotations, icons, and `_meta`; call results use the common passthrough path. A
+name colliding with an existing downstream tool is skipped with a warning.
+
+This is the default only for standalone explicit `mcpServers` entries. It is the
+strongest compatibility mode and the only mode that preserves per-tool host
+approval semantics, at the cost of placing every selected transitive definition
+in downstream `tools/list` and therefore the ChatGPT connector capability
+catalogue.
+
+### 7.4 Gateway compatibility mode (`"mode": "gateway"`)
+
+The whole server becomes one `GatewayTool` named from the sanitized server name,
+with input `{ function: <enum>, arguments: object }`. It validates the raw
+function name, forwards through the common call path, and writes an auto-generated
+skill containing every raw function and full input schema (see §8.3). Its compact
+description also contains a bounded function summary.
+
+An 84-tool upstream therefore contributes one tool plus one skill. Gateway mode
+is retained unchanged for compatibility, but unlike catalog mode it has no ranked
+search or exact metadata lookup and shares the generic-dispatch approval
+limitation.
+
+### 7.5 Transports and unsupported capabilities
+
+The upstream client supports the two transports exposed by current Codex:
+
+- **stdio**, inferred from `command`;
+- **Streamable HTTP**, inferred from `url`, with `http`, `streamable-http`, and
+  `streamable_http` accepted as aliases.
+
+HTTP configuration supports `bearerTokenEnvVar`, static `httpHeaders`,
+environment-backed `envHttpHeaders`, `startupTimeoutSec`, and `toolTimeoutSec`.
+Environment-backed headers override static headers. Legacy SSE and WebSocket types
+are rejected explicitly.
+
+OAuth login/token persistence, `http_headers_helper`, remote Codex execution
+environments, MCP resources/templates/prompts, and dynamic capability forwarding
+remain outside this tool-transport bridge. Catalog mode exposes upstream
+initialization instructions as source metadata but does not inject them into the
+downstream server's own initialization instructions.
+
+---
+
+## 8. Skills discovery (`skills.rs`)
+
+A skill is a directory holding a `SKILL.md` whose YAML frontmatter carries a
+`name` and `description`. codex-free discovers three kinds, all merged (deduped by
+lowercased name, repo > user precedence) and surfaced through the instructions
+catalogue and `skills_list` / `skills_read`.
+
+### 8.1 Standalone skills
+`.agents/skills`, `.codex/skills`, and `.claude/skills` — in each project
+directory (root → work dir) and under the home directory. Scope `repo` / `user`.
+
+### 8.2 Plugin skills
+Installed Claude Code plugins under
+`~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/skills/*`. The highest
+installed version per plugin is used; each skill is namespaced `<plugin>:<skill>`
+(e.g. `idasql:decompiler`). Scope `plugin`. Enabled by default; suppressed when an
+explicit `skills.dirs` override is set (which is also how the test suite isolates
+from the real home). Toggle with `skills.includePlugins`.
+
+### 8.3 Generated gateway skills
+For each gateway-mode MCP server, codex-free writes a `SKILL.md` to a per-port temp
+directory (`<temp>/codex-free-gateway-skills/<port>/<server>/SKILL.md`, rebuilt fresh
+each start) documenting every function and its argument schema. That directory is
+added to the skill roots, so the generated skill is discovered like any other and
+read through `skills_read`. Scope `plugin`.
+
+---
+
+## 9. Configuration reference
+
+The server selects one `codex.config.json`: `--config`, then
+`CODEX_FREE_CONFIG`, then an existing `~/.codex-free/codex.config.json`, then an
+existing `./codex.config.json` compatibility fallback. If none exists, built-in
+defaults are used. Relative explicit paths resolve from the startup directory; the
+startup banner prints the exact source, and selecting the legacy fallback emits a
+migration warning. `quickstart` writes the user-level path by default rather than
+the legacy fallback. All fields are optional.
+
+```jsonc
+{
+  "port": 3000,
+  "apiKey": "…",                      // or --api-key; bearer token
+  "conversationAuthToken": "0123456789abcdef…", // exactly 64 lowercase hex characters
+  "multiProject": false,               // or --multi-project; work-dir becomes access root
+  "projectCloneDir": ".",             // existing path below access root; or --project-clone-dir
+  "allowedCommands": ["git", "node", …],   // run_command allowlist
+  "allowedHosts": [],                  // DNS-rebinding allowlist; empty = any host
+  "openaiTunnel": {
+    "tunnelId": "tunnel_0123456789abcdef0123456789abcdef",
+    "apiKeyRef": "env:CONTROL_PLANE_API_KEY",
+    "clientPath": "…",                // optional; otherwise verified managed install
+    "organizationId": "org_…"          // optional
+  },
+  "tree":   { "defaultDepth": 3, "ignore": ["node_modules", ".git", …] },
+  "command":{ "defaultTimeout": 30000, "maxTimeout": 120000 },   // ms
+  "exec":   { "mode": "allowlist"|"unrestricted",
+              "extraAllowedCommands": ["ls", "cat", …], "maxSessions": 8,
+              "defaultShell": "…" },
+  "ignore": { "useGitignore": true, "useDefaultPatterns": true, "customPatterns": [] },
+  "output": { "maxToolOutputTokens": 10000, "maxFileLines": 1000, "maxFileBytes": 131072, "maxEntries": 500, "maxTreeNodes": 1000 },
+  "review": { "maxPatchBytes": 4194304 },
+  "toolLogging": { "mode": "off",       // off | requests | responses | all
+                   "level": "info",      // trace | debug | info | warn | error
+                   "maxRequestBytes": 2048, "maxResponseBytes": 4096,
+                   "redactEnv": [] },
+  "audit": { "logFile": null, "includeCommandPreview": false,
+             "commandPreviewMaxBytes": 512, "redactEnv": [] },
+  "artifactIngress": { "enabled": true, "maxFileBytes": 104857600,
+                       "requestTimeoutMs": 120000, "idleTimeoutMs": 30000,
+                       "maxRedirects": 3, "maxConcurrentDownloads": 2,
+                       "allowedHosts": ["*"] },
+  "artifactEgress": { "enabled": true, "maxFileBytes": 104857600,
+                      "maxCachedBytes": 268435456, "maxReferences": 64,
+                      "referenceTtlMs": 300000 },
+  "worktrees": { "mode": "auto",        // auto | always | never; or --worktree-mode
+                 "root": "…",            // default: $CODEX_HOME/worktrees; or --worktree-root
+                 "upstreamRefreshMode": "never",   // never | best-effort
+                 "autoCleanupEnabled": true, "keepCount": 15,
+                 "allowSetupScript": false },      // opt-in; runs arbitrary setup outside exec policy
+  "projectDoc": { "maxBytes": 32768, "fallbackFilenames": [], "rootMarkers": [".git"] },
+  "memory": { "enabled": true, "dir": "…", "maxBytes": 16384 },
+  "skills": { "enabled": true, "dirs": ["…"], "includePlugins": true },
+  "codexMcp": { "enabled": true,        // import MCP servers from Codex's config.toml
+                "useCli": true,          // also run `codex mcp list/get --json` for plugin-provided servers
+                "cliPath": "…" },        // default: CODEX_CLI_PATH, then `codex` on PATH
+  "projectCatalog": {                    // multi-project discovery; independent of codexMcp
+    "codexConfig": { "enabled": true, "trustedOnly": true },  // read native Codex [projects] table
+    "entries": [ { "path": "…", "name": "…",     // path is absolute or relative to the access root
+                   "aliases": ["…"], "description": "…" } ]
+  },
+
+  "mcpServers": {
+    "local-exec": {
+      "command": "D:\\mcphub\\mcp-server-windows-x86_64.exe",
+      "args": [], "env": {},
+      "type": "stdio",
+      "disabled": false,
+      "tools": ["exec", "machine_list"],   // optional allow-list of upstream names
+      "mode": "gateway"                    // direct | gateway | catalog
+    },
+    "remote-docs": {
+      "url": "https://mcp.example.com/mcp",
+      "bearerTokenEnvVar": "REMOTE_MCP_TOKEN",
+      "httpHeaders": { "X-Client": "codex-free" },
+      "envHttpHeaders": { "X-Tenant": "REMOTE_MCP_TENANT" },
+      "startupTimeoutSec": 20,
+      "toolTimeoutSec": 60
+    }
+  }
+}
+```
+
+---
+
+## 10. Startup & diagnostics
+
+The banner is designed so failures are never silent:
+
+```
+Config: C:\Users\alice\.codex-free\codex.config.json (user config)
+Tools loaded (35): 31 native + 4 upstream-facing MCP tools
+Upstream MCP servers:
+  idalib      -> catalog (66 private tool(s))
+  remote-exec -> catalog (84 private tool(s))
+Auth: disabled (no --api-key)
+Conversation authorization: enabled (one token check per chat)
+Tool payload logging: disabled
+Audit log: /private/path/tools.jsonl
+Audit command previews: disabled
+```
+
+- `Config:` names both the selected file and its source. Explicit relative paths
+  resolve from the launch directory; implicit discovery normally selects the
+  stable user-level file instead. The legacy working-directory fallback also
+  emits a migration warning on stderr.
+- The `Upstream MCP servers:` block reports each server's outcome.
+- In native tunnel mode, the banner also reports loopback-only exposure, the
+  internal-auth boundary, managed runtime version or operator-supplied client,
+  and local `/readyz` and `/metrics` URLs. The tunnel ID, runtime key, and
+  internal bearer are never printed.
+- Multi-project startup also prints `Project access root:`, `Project mode:
+  persistent ChatGPT conversation binding`, and the conversation-binding state
+  directory; its native count is 30 because the selectors are present.
+- Conversation authorization adds one native tool and prints only whether the
+  gate is enabled; neither the token nor its derived namespace is printed.
+- Tool completion diagnostics always include the resolved raw MCP server/tool when
+  a direct proxy, gateway dispatcher, or catalog dispatcher selected one.
+- `-v` and `-vv` increase Codex Free diagnostics without dumping raw tool payloads;
+  `RUST_LOG` overrides those defaults. `toolLogging` / `--log-tool-payloads` is the
+  separate payload opt-in; the banner prints its mode, severity, and byte limits.
+  If the selected payload severity is filtered out, dispatch retains the ordinary
+  info-level completion record rather than suppressing all call visibility. When audit
+  logging is configured, the banner prints its destination and whether command
+  previews are enabled.
+
+---
+
+## 11. Notes on the JS → Rust port
+
+Faithful to the TypeScript original; unavoidable differences, each documented in
+the README:
+
+- `grep` uses the Rust `regex` crate (no lookaround / backreferences).
+- Filename sort uses byte/Unicode ordering, not JS `localeCompare`.
+- `write_file`'s byte count is UTF-8 bytes.
+- `exec_command` runs with plain pipes, not a PTY.
+- `glob` walks the tree itself (no symlink-dir following); its `dot: false`
+  handling is approximate for mixed literal-dot / wildcard patterns.
+- A trailing-slash ignore pattern hides the directory entry itself.
+
+`exec_command` output truncation and token counting deliberately use UTF-16 code
+units to match the TS `text.length` / `text.slice`.
+
+---
+
+## 12. Testing
+
+- Unit tests inside modules plus integration tests under `tests/`
+  (`tempfile`-isolated), including the suite ported from the TS Bun project.
+- Memory / skills tests pin `memory.dir` / `skills.dirs` to temp dirs so they never
+  touch the real home; plugin discovery is suppressed when `skills.dirs` is set.
+- `tests/project_selection.rs` covers pre-selection blocking, immutable canonical
+  bindings, concurrent session isolation, traversal and symlink escapes,
+  project-keyed persistent state, deferred project instructions, and CLI/config
+  activation.
+- `tests/review_checkpoints.rs` uses real repositories to cover monorepo scoping,
+  byte-for-byte real-index preservation, persistent and transport owners, live ref
+  reset, mutation/review serialization, incremental baselines, unborn repositories,
+  malformed Git state, renames, deletions, binaries, relative patches, and patch-budget omission.
+- `artifact_ingress` unit tests use scripted response bodies and capability-rooted
+  temporary directories to cover provider-host validation, redirects, declared
+  and streamed size limits, idle and caller cancellation, exact hashes, partial
+  cleanup, symlink escapes, no-overwrite publication, and concurrent writers.
+- `artifact_egress` unit tests cover opaque resource generation, exact immutable
+  byte snapshots after source replacement, MIME and SHA-256 receipts, traversal,
+  symlink escape and oversize rejection, caller cancellation boundaries, cache-byte
+  and reference eviction, and reference expiry.
+- `tests/review_fixes.rs` locks the behavioral-fidelity fixes found by the
+  adversarial review of the port. The bridge/gateway/skills code was reviewed the
+  same way; the confirmed low-severity findings (name-collision dedup, YAML-safe
+  generated frontmatter, non-object `arguments` rejection, version ordering) are
+  fixed with regression tests in `bridge.rs` / `skills.rs`.
+- `examples/mock_mcp.rs` is a minimal stdio MCP server used to exercise the bridge
+  end-to-end.
+- `bridge.rs` starts loopback Streamable HTTP MCP servers to verify bearer/custom
+  headers, many-tool private catalogues, source discovery, ranked schema-aware
+  search, exact metadata retrieval, collision-safe IDs, raw dispatch, filters,
+  result passthrough, direct/gateway compatibility, deadlines, and caller
+  cancellation.
+
+Run: `cargo test`. Build a standalone binary: `cargo build --release`.
+
+---
+
+## 13. Troubleshooting
+
+| Symptom | Cause / fix |
+|---------|-------------|
+| An upstream is unavailable; banner shows `-> FAILED` | For stdio, verify that `command` is runnable on the machine where Codex Free runs. For Streamable HTTP, verify the URL, TLS trust, bearer/header environment variables, and upstream authentication. |
+| Banner shows a server you didn't configure (e.g. `idasql -> disabled`) | Codex Free loaded a *different* `codex.config.json` than you edited. Check the `Config:` line and edit that file, set `CODEX_FREE_CONFIG`, or pass `--config`. |
+| codex-free exposes a newer tool set but the client still shows the old one | The client caches the tool manifest — **remove and re-add the connector** so it re-fetches `tools/list`. |
+| A direct-mode upstream floods the connector catalogue or some tools disappear | Use `"mode": "catalog"` for ranked progressive disclosure, or keep direct mode and curate raw names with `"tools": [...]`. Gateway mode remains available for compatibility with its generated-skill workflow. |
+| Upstream uses `type: "sse"` or `"websocket"` | Current Codex transport parity is stdio plus Streamable HTTP. Point the entry at a Streamable HTTP endpoint and use `url` (or an HTTP type alias). |
+| Native tunnel never becomes ready | Check the banner's loopback `/readyz` and `/metrics` URLs and the redacted startup error. Codex Free requires runtime readiness plus one successful control-plane poll; the runtime key needs the applicable Tunnels **Read** + **Use** permissions. The runtime-only binary has no `/ui` or `/api/status` surface. |
+| Native tunnel key is rejected before startup | `apiKeyRef` must be `env:NAME` or `file:/path`. The referenced value must exist; on Unix, key files must not grant group/other access. |
+| `import_host_file` is missing | `artifactIngress.enabled` is false, or the connector cached an older manifest. Enable it and remove/re-add the connector so ChatGPT refreshes `tools/list`. |
+| Native file import reports an untrusted URL | The supplied value was not a ChatGPT-native file parameter or its temporary provider URL no longer matches the supported OpenAI file-service boundary. Reattach or regenerate the file instead of passing a URL manually. |
+| `export_host_file` is missing | `artifactEgress.enabled` is false, or the connector cached an older manifest. Enable it and remove/re-add the connector so ChatGPT refreshes `tools/list`. |
+| An exported-file resource is unknown or expired | Its opaque capability exceeded `artifactEgress.referenceTtlMs`, was evicted by the byte/reference bounds, or Codex Free restarted. Call `export_host_file` again to create a fresh immutable snapshot. |

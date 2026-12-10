@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Chat Capture</title>
+  <link rel="stylesheet" href="capture.css">
+  <link rel="stylesheet" href="popup.css">
+  <script src="popup.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div><p class="brand">CODEX FREE PLUS</p><h1>Chat Capture</h1></div>
+      <span id="version" aria-label="Extension version"></span>
+    </header>
+
+    <section class="status" aria-live="polite" aria-atomic="true" data-tone="neutral">
+      <h2 id="state-title">Checking this tab</h2>
+      <p id="state-detail">Reading capture status.</p>
+      <p id="mode" hidden></p>
+    </section>
+
+    <div class="actions">
+      <button id="toggle" type="button" disabled>Start capture</button>
+      <button id="check" class="secondary" type="button" disabled>Check archive</button>
+    </div>
+    <section class="capture-tools" aria-labelledby="tools-heading">
+      <h2 id="tools-heading">Capture tools</h2>
+      <div class="tool-grid">
+        <button id="rescan" class="secondary" type="button" disabled>Rescan loaded messages</button>
+        <button id="capture-history" class="secondary" type="button" aria-describedby="history-detail" disabled>Capture earlier by scrolling</button>
+        <button id="capture-history-extended" class="secondary" type="button" aria-describedby="history-detail" disabled>Extended earlier-message sweep</button>
+        <button id="inventory" class="secondary" type="button" aria-describedby="inventory-detail" disabled>Inspect visible chat list</button>
+      </div>
+    </section>
+    <p id="history-detail" aria-live="polite" hidden></p>
+    <p id="inventory-detail" aria-live="polite" hidden></p>
+    <p id="error" role="alert" hidden></p>
+    <p id="archive-detail" aria-live="polite" hidden></p>
+
+    <section class="settings-card" aria-label="Capture mode">
+      <label for="capture-mode">Automatic capture</label>
+      <select id="capture-mode" disabled>
+        <option value="forget-capture">Off (manual only)</option>
+        <option value="remember-capture">Remember this chat</option>
+        <option value="durable-capture">Remember with disk recovery</option>
+        <option value="opened-capture">All opened chats with disk recovery</option>
+      </select>
+      <p id="mode-help">Automatic modes require permission. All opened chats can include other accounts in this browser profile.</p>
+      <button id="settings" class="secondary" type="button">Settings &amp; recovery</button>
+    </section>
+
+    <details>
+      <summary>Setup and privacy</summary>
+      <p>Use a registered Codex Free Plus native host for your project and enable transcript storage in its settings.</p>
+      <p>Capture saves supported text rendered in the selected ChatGPT tab. Other messages may be unavailable.</p>
+    </details>
+  </main>
+</body>
+</html>

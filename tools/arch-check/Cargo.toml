@@ -1,0 +1,11 @@
+[package]
+name = "codex-free-output-accounting-check"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "../../src/output_accounting.rs"
+
+[dev-dependencies]
+serde_json = "1"

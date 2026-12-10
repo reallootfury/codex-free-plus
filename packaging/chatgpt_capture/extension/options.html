@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Chat Capture — Settings</title>
+  <link rel="stylesheet" href="capture.css">
+  <link rel="stylesheet" href="options.css">
+  <script src="options.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#settings-content">Skip to settings</a>
+  <main id="settings-content" tabindex="-1">
+    <header><div><p class="brand">CODEX FREE PLUS</p><h1>Chat Capture settings</h1><p class="intro">Manage local conversation capture, archive health and recovery.</p></div><span id="version" aria-label="Extension version"></span></header>
+    <div id="notice" role="status" aria-live="polite">Reading settings…</div>
+    <div class="layout">
+      <nav aria-label="Settings sections">
+        <a href="#archive-heading">Archive folder</a>
+        <a href="#automatic-heading">Automatic capture</a>
+        <a href="#health-heading">Archive health</a>
+        <a href="#performance-heading">Performance</a>
+        <a href="#recovery-heading">Local recovery</a>
+        <a href="#remembered-heading">Remembered chats</a>
+        <a href="#loaded-heading">Loaded tabs</a>
+        <a href="#coverage-heading">Capture coverage</a>
+        <a href="#excluded-heading">Excluded chats</a>
+        <a href="#privacy-heading">Privacy</a>
+      </nav>
+      <div class="settings-sections">
+      <section aria-labelledby="archive-heading">
+        <h2 id="archive-heading">Archive folder</h2>
+        <code id="archive-directory" class="archive-path" hidden></code>
+        <p id="archive-status" role="status" class="fine">Looking up the configured archive folder…</p>
+        <div class="actions">
+          <button id="archive-reveal" type="button" disabled hidden>Show archive folder</button>
+          <button id="archive-refresh" type="button" class="secondary">Refresh folder</button>
+        </div>
+      </section>
+      <section aria-labelledby="automatic-heading">
+        <h2 id="automatic-heading">Automatic capture</h2>
+        <p id="permission">Checking optional site permission…</p>
+        <p id="global-mode">Checking capture mode…</p>
+        <p>All opened-chat capture includes supported conversations visited in this browser profile, potentially across different ChatGPT accounts. When enabled or restored, it also attempts to resume up to 64 other eligible loaded tabs, two at a time, and stores pending text locally on disk. Frozen or discarded tabs are skipped until eligible. Open a conversation to visit its older messages, then use the toolbar’s earlier-message control to scan while scrolling.</p>
+        <div class="actions"><button id="enable" disabled>Enable all opened chats</button><button id="disable-opened" class="secondary" disabled>Disable all-opened mode</button><button id="stop" class="secondary" disabled>Stop all automatic capture</button></div>
+        <p class="fine">Disabling all-opened mode preserves individually remembered approvals and their permitted disk batches.</p>
+        <p class="fine">Stopping automatic capture discards its pending batches but preserves committed history. Manually started capture remains separate.</p>
+      </section>
+      <section aria-labelledby="health-heading">
+        <h2 id="health-heading">Archive health</h2>
+        <p>Inspect committed records across the local capture-helper archive. This is a separate check from the current tab's collector status.</p>
+        <div class="metrics"><div><strong id="health-records">—</strong><span>Browser-origin records</span></div><div><strong id="health-chats">—</strong><span>Browser conversations</span></div><div><strong id="health-policy">—</strong><span>Helper transcript access</span></div></div>
+        <div class="metrics"><div><strong id="health-ids">—</strong><span>Distinct observed message IDs</span></div><div><strong id="health-multiple">—</strong><span>IDs with multiple revisions</span></div><div><strong id="health-unrecognized">—</strong><span>Unrecognized record IDs</span></div></div>
+        <p class="fine">Message IDs are counted within each conversation. Multiple revisions do not establish which version is current.</p>
+        <p id="health-capacity" class="fine">Database capacity not inspected.</p>
+        <progress id="health-utilization" aria-label="Main database size relative to configured quota" hidden></progress>
+        <div class="actions"><button id="health-refresh" class="secondary">Inspect archive health</button></div>
+        <p id="health-status" role="status" class="fine">Not inspected. Complete host history is unknown.</p>
+      </section>
+      <section aria-labelledby="performance-heading">
+        <h2 id="performance-heading">Capture performance</h2>
+        <div class="preferences">
+          <label for="capture-profile">Scan workload</label>
+          <select id="capture-profile" aria-describedby="capture-profile-help" disabled>
+            <option value="balanced">Balanced</option>
+            <option value="low-impact">Low impact</option>
+          </select>
+          <p id="capture-profile-help" class="fine">Low impact scans fewer elements at a time and keeps fewer messages waiting for confirmation. Large chats may take longer to save.</p>
+          <label class="checkbox"><input type="checkbox" id="capture-background" aria-describedby="capture-background-help" checked disabled> Capture in background tabs</label>
+          <p id="capture-background-help" class="fine">Turn this off to pause scanning while a chat is hidden. Pending archive deliveries can still finish.</p>
+          <div class="actions"><button id="reset-preferences" class="secondary" disabled>Restore capture defaults</button></div>
+        </div>
+      </section>
+      <section aria-labelledby="recovery-heading">
+        <h2 id="recovery-heading">Local recovery</h2>
+        <div class="metrics"><div><strong id="queue">—</strong><span>Occupied batch keys</span></div><div><strong id="bytes">—</strong><span>Storage used by queue</span></div><div><strong id="busy">—</strong><span>Recovery state</span></div></div>
+        <div class="actions"><button id="retry" class="secondary" disabled>Retry pending delivery</button><button id="refresh" class="secondary">Refresh status</button></div>
+        <p id="recovery-status" class="fine" role="status" aria-live="polite">Not checked yet.</p>
+        <p class="fine">Refresh checks the local retry queue, not the committed archive. An empty queue does not prove that all chat messages were saved. Extended batches can reserve more than one capacity unit.</p>
+        <p class="fine">Up to eight standard 768 KiB reservations; an extended frame uses two reservations. Buffered text is not yet committed and is not app-encrypted. Status reads sizes only, not conversation contents.</p>
+        <p class="fine">Individual rendered messages can be up to 2 MiB of UTF-8 text with a compatible native helper and bridge. Messages above 512 KiB travel alone; messages above 1 MiB require the extended capability and use an atomic frame of at most 3 MiB. The shared durable queue retains its 6 MiB wire budget. Longer messages and unsupported rendered content can still be skipped.</p>
+      </section>
+      <section aria-labelledby="remembered-heading">
+        <h2 id="remembered-heading">Remembered conversations <span id="remembered-count" class="count"></span></h2>
+        <p>Change the recovery mode or remove approval for individual saved conversation IDs. Use the toolbar popup for the conversation you are visiting.</p>
+        <div id="remembered"></div>
+      </section>
+      <section aria-labelledby="loaded-heading">
+        <h2 id="loaded-heading">Loaded conversation health</h2>
+        <p>Inspect currently open conversation tabs, up to 16 per page. Counts are collector-session acknowledgements, not unique archived records. Inspection alone never starts capture.</p>
+        <div class="actions"><button id="loaded-refresh" class="secondary">Inspect loaded tabs</button><button id="loaded-next" class="secondary" disabled>Next page</button><button id="loaded-recheck" class="secondary">Recheck approved loaded chats</button><button id="loaded-resume" class="secondary">Resume approved inactive tabs</button></div>
+        <p class="fine">Read-only inspection probes up to four loaded collectors concurrently. Recheck acknowledgements time out after one second; a timeout leaves the outcome unknown, not confirmed off.</p>
+        <p class="fine">Resume attempts to restart up to eight inactive, already approved collectors on the inspected page. It respects paused and retired chats and does not navigate, open new tabs, wake discarded or frozen tabs, or grant permission. Unresponsive collectors are skipped rather than assumed inactive. Repeat or inspect the next page for larger groups.</p>
+        <p class="fine">Recheck requests a fresh sweep of supported rendered text in up to eight already-active, automatically approved collectors. It does not visit other chats or prove delivery; the archive deduplicates exact revisions.</p>
+        <p class="fine">The toolbar also offers standard (12 steps / 60 seconds) and confirmed extended (48 steps / 3 minutes) earlier-message sweeps. Both require the active visible conversation and stop on user interaction.</p>
+        <p class="fine">At the top of the current view, the sweep waits for a quiet period after the latest observed layout or capture change. Reaching this point does not prove that all server-side history was loaded.</p>
+        <p id="loaded-status" role="status" class="fine">Not inspected.</p>
+        <div id="loaded-rows"></div>
+      </section>
+      <section aria-labelledby="coverage-heading">
+        <h2 id="coverage-heading">Historical capture coverage</h2>
+        <p class="fine">Local metadata from approved automatic capture. Inspection reconciles up to 32 observed IDs with the configured local archive in one request. Known gaps remain flagged even after a later sweep. Committed IDs are not a complete conversation inventory; the host total is unknown. No message text is stored here.</p>
+        <div class="actions"><button id="coverage-refresh" class="secondary">Inspect coverage</button><button id="coverage-next" class="secondary" disabled>Next page</button><button id="coverage-recheck" class="secondary">Recheck loaded gaps</button><button id="coverage-clear" class="secondary">Clear coverage metadata</button></div>
+        <p class="fine">Recheck targets up to eight already-active, approved chats with a recorded gap; it never opens or unpauses a chat. Historical flags are retained.</p>
+        <p class="fine" id="coverage-status" role="status">Not inspected.</p>
+        <div id="coverage-rows"></div>
+      </section>
+      <section aria-labelledby="excluded-heading">
+        <h2 id="excluded-heading">Excluded conversations <span id="excluded-count" class="count"></span></h2>
+        <p>Excluded conversations are not automatically captured, including when all-opened mode is enabled. Explicitly reapprove only conversations you intend to store.</p>
+        <div id="excluded"></div>
+      </section>
+      <section aria-labelledby="privacy-heading">
+        <h2 id="privacy-heading">Privacy and coverage</h2>
+        <p>Capture uses supported rendered message text only. It does not retrieve unopened conversations, hidden messages, or a complete server-side history. Archive contents are stored locally by the configured native helper.</p>
+        <p>Manage the native helper and archive destination in Codex Free Plus configuration. This page cannot change filesystem paths or delete committed conversation history.</p>
+        <div class="actions"><button id="revoke" class="secondary" disabled>Revoke ChatGPT site permission</button></div>
+      </section>
+      </div>
+    </div>
+  </main>
+</body>
+</html>
