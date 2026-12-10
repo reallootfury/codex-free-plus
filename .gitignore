@@ -1,0 +1,28 @@
+# Rust build output
+/target
+/packaging/chatgpt_capture/windows-launcher/target
+/packaging/native-manager/target
+
+# Local build artifacts
+*.exe
+/codex-free
+.DS_Store
+__pycache__/
+*.py[cod]
+
+# Leftovers from the previous Bun/TypeScript build
+node_modules/
+
+# Source archive drops (reference material, not part of the repo)
+*.zip
+
+# Local pre-optimization backups (kept on disk, never staged)
+*.pre-*.bak
+/docs/LOCAL_DEVELOPMENT_HISTORY.md
+
+# Local bridge configuration and environment files
+/mac-settings.json
+/codex.config.json
+/.env
+/.env.*
+!/.env.example
