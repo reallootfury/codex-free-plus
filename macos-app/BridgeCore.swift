@@ -550,9 +550,14 @@ struct BrewProvisionPlan: Decodable, Equatable {
     }
 }
 
-func commandInstallBlocker(plan: BrewProvisionPlan?, busy: Bool, running: Bool) -> String? {
+func commandBulkInstallBlocker(busy: Bool, running: Bool) -> String? {
     if busy { return "Review or installation in progress." }
     if running { return "Stop the bridge or resolve the occupied port before installing." }
+    return nil
+}
+
+func commandInstallBlocker(plan: BrewProvisionPlan?, busy: Bool, running: Bool) -> String? {
+    if let blocker = commandBulkInstallBlocker(busy: busy, running: running) { return blocker }
     guard let plan else { return "Review command access to prepare an installation plan." }
     if let blocked = plan.blocked { return blocked }
     if plan.packages.isEmpty {

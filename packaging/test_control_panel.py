@@ -544,6 +544,7 @@ class PreferenceTests(unittest.TestCase):
                     self.assertTrue(ui["start_button"].instate(["disabled"]))
                     self.assertTrue(ui["stop_button"].instate(["disabled"]))
                     self.assertFalse(ui["command_button"].instate(["disabled"]))
+                    self.assertTrue(ui["bulk_install_button"].instate(["disabled"]))
                     with patch("control_panel.desktop_provision_plan", return_value=None), \
                          patch("control_panel.local_lookup", return_value=lambda name: name == "git"):
                         original = config_file.read_bytes()
@@ -580,6 +581,7 @@ class PreferenceTests(unittest.TestCase):
                 self.assertEqual(ui["tools_metric"].get(), "42")
                 self.assertEqual(ui["process_metric"].get(), "Active")
                 self.assertFalse(ui["command_button"].instate(["disabled"]))
+                self.assertTrue(ui["bulk_install_button"].instate(["disabled"]))
                 with patch("control_panel.desktop_provision_plan", return_value=None), \
                      patch("control_panel.local_lookup", return_value=lambda name: name == "git"):
                     original = config_file.read_bytes()
@@ -647,8 +649,11 @@ class PreferenceTests(unittest.TestCase):
                  patch("control_panel.desktop_provision_plan", return_value=plan), \
                  patch("control_panel.llvm_path_repair", return_value=None), \
                  patch("control_panel.install_desktop_reviewed", return_value=["rg"]) as install:
-                ui["command_button"].invoke()
+                self.assertFalse(ui["bulk_install_button"].instate(["disabled"]))
+                ui["bulk_install_button"].invoke()
                 until(lambda: "ripgrep" in ui["review_rows"])
+                self.assertTrue(all(var.get() for var in ui["review_rows"].values()))
+                install.assert_not_called()
                 for key, variable in ui["review_rows"].items():
                     variable.set(key == "ripgrep")
                 ui["review_actions"]["copy"].invoke()

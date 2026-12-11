@@ -1226,7 +1226,8 @@ def build_panel(root, preferences_path=None):
             for button, disabled in ((start_button, active or external_listener or operation_busy or closing),
                                      (stop_button, not active or stopping),
                                      (restart_button, not active or stopping or operation_busy or closing),
-                                     (command_button, operation_busy or closing)):
+                                     (command_button, operation_busy or closing),
+                                     (bulk_install_button, active or external_listener or operation_busy or closing)):
                 if button.instate(["disabled"]) != disabled:
                     button.state(["disabled" if disabled else "!disabled"])
             development_port_entry.state(["disabled" if active or operation_busy or closing else "!disabled"])
@@ -1362,7 +1363,7 @@ def build_panel(root, preferences_path=None):
         inventory_summary.set(f"{len(result['installed_candidates'])} found · "
                               f"{len(result['missing_candidates'])} missing · "
                               f"{len(result['unverified_candidates'])} unverified. Selected file and local PATH only.")
-        inventory_panel.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        inventory_panel.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         schedule_fit()
 
     def clear_review():
@@ -1377,7 +1378,7 @@ def build_panel(root, preferences_path=None):
         # console, or oversized message box. Build only on demand.
         clear_review()
         select_page("Settings")
-        review_panel.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(16, 0))
+        review_panel.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         review_panel.columnconfigure(0, weight=1)
         ttk.Separator(review_panel).grid(row=0, column=0, sticky="ew", pady=(0, 10))
         ttk.Label(review_panel, text=title, style="Section.TLabel").grid(row=1, column=0, sticky="w")
@@ -1779,6 +1780,10 @@ def build_panel(root, preferences_path=None):
     command_button = ttk.Button(setup_actions, text="Review command access", command=review_commands,
                                 style="Accent.TButton")
     command_button.pack(side="left", padx=(0, 8))
+    bulk_install_button = ttk.Button(launch, text="Install all missing tools…",
+                                     command=lambda: review_commands("performance"),
+                                     style="Accent.TButton")
+    bulk_install_button.grid(row=5, column=0, columnspan=3, sticky="w", pady=(8, 0))
     setup_menu = ttk.Menubutton(setup_actions, text="Copy tool setup")
     setup_choices = tk.Menu(setup_menu, tearoff=False)
     for label, setup_profile in (("Essential utilities", "essential"), ("Build toolchain", "build"),
@@ -1817,6 +1822,7 @@ def build_panel(root, preferences_path=None):
             "save_status": save_status, "pages": pages, "manager": manager,
             "start_button": start_button, "stop_button": stop_button, "restart_button": restart_button,
             "status": status, "managed_status": managed_status, "command_button": command_button,
+            "bulk_install_button": bulk_install_button,
             "tool_setup_menu": setup_choices,
             "page_canvas": page_canvas, "page_host": page_host, "storage_button": storage_button,
             "horizontal_scroll": horizontal_scroll,
