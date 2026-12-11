@@ -453,14 +453,17 @@ final class EventReader: @unchecked Sendable {
                         dropping = true
                     } else if newline != nil && pending.isEmpty {
                         // A complete line can be decoded from the pipe buffer directly.
-                        let line = String(bytes: UnsafeBufferPointer(start: bytes, count: length), encoding: .utf8)
-                        if let event = parse(line) { result.append(event) }
+                        if length > 0 && couldContainEvent(bytes[0]) {
+                            let line = String(bytes: UnsafeBufferPointer(start: bytes, count: length), encoding: .utf8)
+                            if let event = parse(line) { result.append(event) }
+                        }
                     } else if length != 0 {
                         pending.append(bytes, count: length)
                     }
                 }
                 guard newline != nil else { break }
-                if !dropping, !pending.isEmpty, let event = parse(String(data: pending, encoding: .utf8)) {
+                if !dropping, let first = pending.first, couldContainEvent(first),
+                   let event = parse(String(data: pending, encoding: .utf8)) {
                     result.append(event)
                 }
                 pending.removeAll(keepingCapacity: true)
@@ -468,6 +471,16 @@ final class EventReader: @unchecked Sendable {
                 offset += length + 1
             }
             return result
+        }
+    }
+
+    // Curated event prefixes start with C, O or T. Preserve the existing
+    // newline trimming and Unicode semantics by decoding all other possible
+    // leading newline bytes and non-ASCII bytes through the original parser.
+    private func couldContainEvent(_ first: UInt8) -> Bool {
+        switch first {
+        case 67, 79, 84, 10...13, 128...255: return true
+        default: return false
         }
     }
 
