@@ -7,9 +7,23 @@ final class BridgeController: ObservableObject {
     static let shared = BridgeController()
     let paths = BridgePaths.installed
     @Published var project: String { didSet { if project != oldValue { settingsMessage = "Workspace preferences changed."; transcriptAccess = .configured; invalidateMemory() } } }
-    @Published var configuration: String { didSet { if configuration != oldValue { settingsMessage = "Workspace preferences changed."; transcriptAccess = .configured; invalidateMemory(); commandReview = ""; commandInventory = []; commandPlan = nil } } }
+    @Published var configuration: String {
+        didSet {
+            guard configuration != oldValue else { return }
+            settingsMessage = "Workspace preferences changed."
+            transcriptAccess = .configured
+            invalidateMemory()
+            commandReview = ""; commandInventory = []; commandPlan = nil
+            mcpInventory = nil; mcpConfigurationGeneration = UUID()
+            mcpStatus = "Inspect the selected configuration on demand."
+        }
+    }
     @Published var executable: String { didSet { if executable != oldValue { settingsMessage = "Workspace preferences changed."; transcriptAccess = .configured; invalidateMemory() } } }
     @Published var captureConfiguration: String { didSet { if captureConfiguration != oldValue { invalidateMemory() } } }
+    @Published private(set) var savedProfiles = [SavedBridgeProfile]()
+    @Published private(set) var selectedProfile: String?
+    @Published var profileName = ""
+    private var profileStoreReadable = true
     @Published var tuning: BridgeTuning {
         didSet {
             if tuning != oldValue, let data = try? JSONEncoder().encode(tuning) {
@@ -24,6 +38,10 @@ final class BridgeController: ObservableObject {
     @Published private(set) var commandReviewBusy = false
     @Published private(set) var commandInventory = [CommandInventoryRow]()
     @Published private(set) var commandPlan: BrewProvisionPlan?
+    @Published private(set) var mcpInventory: MCPInventory?
+    @Published private(set) var mcpStatus = "Inspect the selected configuration on demand."
+    @Published private(set) var mcpInspection: UUID?
+    private var mcpConfigurationGeneration = UUID()
     @Published private(set) var active = false
     @Published private(set) var externalListener = false
     @Published var developmentPort = UserDefaults.standard.string(forKey: "plusDevelopmentPort") ?? "" {
@@ -50,17 +68,35 @@ final class BridgeController: ObservableObject {
     @Published var transcriptAccess: TranscriptAccess = .configured {
         didSet { if transcriptAccess != oldValue { invalidateMemory() } }
     }
-    private var process: Process?
-    private var outputPipe: Pipe?
-    private var launchID = UUID()
-    private var onStopped: (() -> Void)?
+    private var runs = BridgeProcessRegistry()
+    @Published private var profileStates = [BridgeProfileSlot: String]()
+    private var profileLogs = [BridgeProfileSlot: [String]]()
+    @Published private(set) var pendingStart: UUID?
+    @Published private(set) var startingAll = false
+    private var startSequence: UUID?
+    private var onAllStopped: (() -> Void)?
+    private var workspaceSelection: BridgeSelection?
+    private var slot: BridgeProfileSlot { selectedProfile.map(BridgeProfileSlot.saved) ?? .workspace }
+    private var selection: BridgeSelection {
+        BridgeSelection(project: project, configuration: configuration, executable: executable,
+                        port: developmentPort, capture: captureConfiguration)
+    }
+    private let listenerSnapshot = BridgeListenerSnapshot()
+
+    var runningCount: Int { runs.count }
+    func profileRunning(_ profile: SavedBridgeProfile) -> Bool { runs[.saved(profile.name)] != nil }
+    func profileStatus(_ profile: SavedBridgeProfile) -> String { profileStates[.saved(profile.name)] ?? "Stopped" }
+
     func monitorExternalListeners() async {
         while !Task.isCancelled {
             let selected = configuration
             let devPort = developmentPort
             let checkDevelopment = !active
+            let snapshot = listenerSnapshot
             let occupied = await Task.detached(priority: .utility) {
-                checkDevelopment && portOccupied(parsedPortOverride(devPort) ?? configuredPort(selected))
+                guard checkDevelopment else { return false }
+                if let port = parsedPortOverride(devPort) { return portOccupied(port) }
+                return await portOccupied(snapshot.port(selected))
             }.value
             if Task.isCancelled { return }
             if !active && selected == configuration && devPort == developmentPort && externalListener != occupied {
@@ -78,15 +114,137 @@ final class BridgeController: ObservableObject {
         executable = defaults.string(forKey: "executablePath").map(paths.restoreSavedPath) ?? paths.defaultExecutable
         let captureCandidate = URL(fileURLWithPath: selectedConfiguration).deletingLastPathComponent()
             .appendingPathComponent("chatgpt-capture-settings.json").path
-        captureConfiguration = FileManager.default.isReadableFile(atPath: captureCandidate) ? captureCandidate : ""
+        captureConfiguration = defaults.string(forKey: "captureConfigurationPath").map(paths.restoreSavedPath)
+            ?? (FileManager.default.isReadableFile(atPath: captureCandidate) ? captureCandidate : "")
         tuning = defaults.data(forKey: "plusPerformanceSettings")
             .flatMap { try? JSONDecoder().decode(BridgeTuning.self, from: $0) } ?? BridgeTuning()
         stagedCandidate = paths.stagedRelease
+        if let data = defaults.data(forKey: "plusSavedBridgeProfiles") {
+            if let decoded = SavedBridgeProfile.decode(data) { savedProfiles = decoded }
+            else { profileStoreReadable = false }
+        }
+    }
+
+    var profileBusy: Bool {
+        pendingStart != nil || startingAll || maintenanceBusy || commandReviewBusy || memoryBusy || probeBusy || runs[slot]?.restart == true
+    }
+
+    func saveProfile() {
+        guard !active, !profileBusy, profileStoreReadable else {
+            settingsMessage = "Profiles unavailable while busy or stored profiles are invalid."
+            return
+        }
+        let value = SavedBridgeProfile(name: profileName.trimmingCharacters(in: .whitespacesAndNewlines),
+            project: project, configuration: configuration, executable: executable,
+            port: developmentPort, capture: captureConfiguration)
+        guard value.valid else { settingsMessage = "Use a name, absolute paths and a valid port."; return }
+        guard !profileRunning(value) else { settingsMessage = "Stop that profile before replacing it."; return }
+        guard FileManager.default.isReadableFile(atPath: value.configuration) else {
+            settingsMessage = "Select an existing configuration; no credentials are copied."
+            return
+        }
+        var next = savedProfiles
+        if let index = next.firstIndex(where: { $0.name == value.name }) { next[index] = value }
+        else if next.count < 16 { next.append(value) }
+        else { settingsMessage = "Profile limit reached (16)."; return }
+        guard storeProfiles(next) else { return }
+        if selectedProfile == nil { workspaceSelection = selection }
+        selectedProfile = value.name
+        profileName = value.name
+        settingsMessage = "Profile saved. The server configuration is unchanged."
+    }
+
+    private func storeProfiles(_ next: [SavedBridgeProfile]) -> Bool {
+        guard let data = try? JSONEncoder().encode(next), SavedBridgeProfile.decode(data) != nil else {
+            settingsMessage = "Profiles could not be saved within the storage limit."
+            return false
+        }
+        UserDefaults.standard.set(data, forKey: "plusSavedBridgeProfiles")
+        savedProfiles = next
+        return true
+    }
+
+    func loadProfile(_ value: SavedBridgeProfile) {
+        guard !profileBusy, value.valid else { return }
+        selectProfile(value)
+    }
+
+    private func selectProfile(_ value: SavedBridgeProfile) {
+        if selectedProfile == nil { workspaceSelection = selection }
+        selectedProfile = value.name
+        let saved = BridgeSelection(project: paths.restoreSavedPath(value.project),
+            configuration: paths.restoreSavedPath(value.configuration), executable: paths.restoreSavedPath(value.executable),
+            port: value.port, capture: value.capture.isEmpty ? "" : paths.restoreSavedPath(value.capture))
+        select(runs[slot]?.selection ?? saved)
+    }
+
+    func loadWorkspace() {
+        guard !profileBusy, selectedProfile != nil, let saved = workspaceSelection else { return }
+        selectedProfile = nil
+        select(runs[slot]?.selection ?? saved)
+    }
+
+    private func select(_ value: BridgeSelection) {
+        project = value.project
+        configuration = value.configuration
+        executable = value.executable
+        captureConfiguration = value.capture
+        developmentPort = value.port
+        profileName = selectedProfile ?? ""
+        report = nil
+        commandReview = ""
+        commandInventory = []
+        commandPlan = nil
+        externalListener = false
+        syncSelectedRun()
+        diagnosticMessage = active ? "Selected a running managed server." : "Profile changed; validate before starting."
+        invalidateMemory()
+        persistPaths(executable: executable)
+        settingsMessage = active ? "Running profile selected." : "Profile loaded. Validate or start when ready."
+    }
+
+    func removeProfile(_ value: SavedBridgeProfile) {
+        guard !profileBusy, !profileRunning(value), profileStoreReadable else { return }
+        guard storeProfiles(savedProfiles.filter { $0.name != value.name }) else { return }
+        profileStates[.saved(value.name)] = nil
+        profileLogs[.saved(value.name)] = nil
+        if selectedProfile == value.name { loadWorkspace() }
+        if profileName == value.name { profileName = "" }
+        settingsMessage = "Profile removed. Configuration and project files retained."
+    }
+
+    func copyProfileStart(_ value: SavedBridgeProfile) {
+        guard value.valid, let ports = portArguments(value.port) else { return }
+        let arguments = [value.executable, "--work-dir", value.project, "--config", value.configuration,
+                         "--require-authentication"] + ports
+        let command = arguments.map { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }.joined(separator: " ")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(command, forType: .string)
+        settingsMessage = "Start command copied. Uses the saved configuration and port."
     }
 
     private func addEvent(_ message: String) {
         events.append(Date().formatted(date: .omitted, time: .standard) + "  " + message)
         if events.count > 100 { events.removeFirst(events.count - 100) }
+        if runs[slot] == nil { profileLogs[slot] = events }
+    }
+
+    private func syncSelectedRun() {
+        let run = runs[slot]
+        let nextStatus = run?.status ?? profileStates[slot] ?? "Stopped"
+        let nextEvents = run?.events ?? profileLogs[slot] ?? []
+        if active != (run != nil) { active = run != nil }
+        if status != nextStatus { status = nextStatus }
+        if toolCount != run?.toolCount { toolCount = run?.toolCount }
+        if events != nextEvents { events = nextEvents }
+    }
+
+    private func record(_ message: String, run: OwnedBridgeRun, at target: BridgeProfileSlot) {
+        run.events.append(Date().formatted(date: .omitted, time: .standard) + "  " + message)
+        if run.events.count > 100 { run.events.removeFirst(run.events.count - 100) }
+        if runs[target] == nil { profileLogs[target] = run.events }
+        if profileStates[target] != run.status { profileStates[target] = run.status }
+        if target == slot { syncSelectedRun() }
     }
 
     func choose(_ target: ReferenceWritableKeyPath<BridgeController, String>, directory: Bool) {
@@ -102,6 +260,7 @@ final class BridgeController: ObservableObject {
         defaults.set(project, forKey: "projectPath")
         defaults.set(configuration, forKey: "configurationPath")
         defaults.set(binary, forKey: "executablePath")
+        defaults.set(captureConfiguration, forKey: "captureConfigurationPath")
         settingsMessage = "Workspace preferences saved for the next launch."
     }
 
@@ -112,6 +271,36 @@ final class BridgeController: ObservableObject {
             return
         }
         persistPaths(executable: executable)
+    }
+
+    func inspectIntegrations() {
+        guard mcpInspection == nil, configuration.hasPrefix("/"),
+              let helper = Bundle.main.url(forResource: "development_tools", withExtension: "py") else { return }
+        let selected = configuration
+        let generation = mcpConfigurationGeneration
+        let env = paths.environment(base: ProcessInfo.processInfo.environment)
+        let home = paths.home
+        let request = UUID()
+        mcpInspection = request
+        mcpStatus = "Inspecting explicitly configured entries…"
+        Task {
+            let inventory = await Task.detached(priority: .utility) {
+                guard let result = try? runUtility("/usr/bin/env", arguments: ["python3", "-I", "-B", helper.path,
+                    "--config", selected, "--mcp-inventory"], cwd: home, environment: env,
+                    retainedOutputLimit: 65_536), result.status == 0 else { return nil as MCPInventory? }
+                return MCPInventory.parse(result.text)
+            }.value
+            guard mcpInspection == request else { return }
+            mcpInspection = nil
+            guard mcpConfigurationGeneration == generation else { return }
+            mcpInventory = inventory
+            if let inventory, inventory.issue == nil {
+                mcpStatus = inventory.truncated ? "Showing \(inventory.rows.count) of \(inventory.total) entries." :
+                    "\(inventory.total) explicitly configured entries."
+            } else {
+                mcpStatus = "Could not inspect the selected integration configuration."
+            }
+        }
     }
 
     func copyToolSetup(profile: String, tools: [String] = [], reviewAccess: Bool = false) {
@@ -293,8 +482,51 @@ final class BridgeController: ObservableObject {
     }
 
     func start() {
-        guard !externalListener else { return }
+        guard !startingAll, onAllStopped == nil else { return }
         validate(startAfter: true)
+    }
+
+    func startProfile(_ profile: SavedBridgeProfile) {
+        guard !profileBusy, !profileRunning(profile) else { return }
+        loadProfile(profile)
+        if selectedProfile == profile.name { start() }
+    }
+
+    func cancelStart() {
+        guard pendingStart != nil || startingAll else { return }
+        pendingStart = nil
+        startSequence = nil
+        startingAll = false
+        diagnosticMessage = "Start cancelled while validation finishes."
+    }
+
+    func startAll() {
+        guard !profileBusy, onAllStopped == nil else { return }
+        let profiles = savedProfiles.filter { !profileRunning($0) }
+        guard !profiles.isEmpty else { return }
+        let id = UUID()
+        startSequence = id
+        startingAll = true
+        startNext(profiles[...], sequence: id)
+    }
+
+    private func startNext(_ profiles: ArraySlice<SavedBridgeProfile>, sequence: UUID) {
+        guard startSequence == sequence else { return }
+        guard let profile = profiles.first else {
+            startSequence = nil
+            startingAll = false
+            settingsMessage = "Finished starting saved profiles. Check each profile’s status."
+            return
+        }
+        selectProfile(profile)
+        validate(startAfter: true) { [weak self] in
+            self?.startNext(profiles.dropFirst(), sequence: sequence)
+        }
+    }
+
+    private func startStatus(_ value: String) {
+        status = value
+        if profileStates[slot] != value { profileStates[slot] = value }
     }
 
     func selectStagedRelease() {
@@ -311,84 +543,113 @@ final class BridgeController: ObservableObject {
         if stagedCandidate != current { stagedCandidate = current }
     }
 
-    func validate(startAfter: Bool = false) {
-        guard !active, !maintenanceBusy else { return }
+    func validate(startAfter: Bool = false, finished: (() -> Void)? = nil) {
+        guard !active, !maintenanceBusy else { finished?(); return }
         let fm = FileManager.default
         var isDir: ObjCBool = false
         guard project.hasPrefix("/"), fm.fileExists(atPath: project, isDirectory: &isDir), isDir.boolValue,
               configuration.hasPrefix("/"), fm.isReadableFile(atPath: configuration),
               paths.canLaunch(executable) else {
-            status = "Check project, configuration and executable paths"
+            startStatus("Check project, configuration and executable paths")
             addEvent("Start rejected: invalid paths")
+            finished?()
             return
         }
         guard let ports = portArguments(developmentPort) else {
-            status = "Port must be blank or 1024–65535"
+            startStatus("Port must be blank or 1024–65535")
+            finished?()
             return
         }
         let selectedPort = developmentPort
+        let selectedSlot = slot
+        let selectedConfiguration = configuration
+        let startID = startAfter ? UUID() : nil
         let arguments = ["--work-dir", project, "--config", configuration] + tuning.arguments() + transcriptAccess.arguments + ports
         let binary = executable
         let cwd = URL(fileURLWithPath: project, isDirectory: true)
         let env = paths.environment(base: ProcessInfo.processInfo.environment)
         maintenanceBusy = true
+        pendingStart = startID
         report = nil
         diagnosticMessage = "Validating selected configuration..."
         Task {
+            defer { finished?() }
             let checkedAndOccupied = await Task.detached(priority: .utility) {
-                guard let result = try? runUtility(binary, arguments: arguments + ["--check-config"],
-                    cwd: cwd, environment: env), result.status == 0 else { return (nil as BridgeReport?, false) }
+                guard let stamp = BridgeConfigurationStamp(selectedConfiguration),
+                      let result = try? runUtility(binary, arguments: arguments + ["--check-config"],
+                    cwd: cwd, environment: env), result.status == 0 else {
+                    return (nil as BridgeReport?, false, nil as BridgeConfigurationStamp?, nil as String?)
+                }
                 let report = BridgeReport.parse(result.text)
-                return (report, startAfter && portOccupied(report?.port))
+                let tunnel = startAfter && report?.tunnelConfigured == true ? configuredTunnelIdentity(selectedConfiguration) : nil
+                return (report, startAfter && portOccupied(report?.port), Optional(stamp), tunnel)
             }.value
             let checked = checkedAndOccupied.0
             maintenanceBusy = false
-            guard selectedPort == self.developmentPort,
+            guard pendingStart == startID else { return }
+            pendingStart = nil
+            guard selectedSlot == self.slot, selectedPort == self.developmentPort,
                   arguments == ["--work-dir", self.project, "--config", self.configuration] + self.tuning.arguments() + self.transcriptAccess.arguments + ports,
                   binary == self.executable else {
                 diagnosticMessage = "Selected settings changed during validation; validate again."
+                if startAfter { startStatus("Settings changed during validation") }
                 return
             }
             report = checked
             guard let checked, checked.valid else {
                 diagnosticMessage = "Validation failed. Check paths, CLI compatibility and settings in Terminal."
-                if startAfter { status = "Configuration invalid" }
+                if startAfter { startStatus("Configuration invalid") }
                 return
             }
             diagnosticMessage = checked.safeToLaunch ? "Configuration valid." : "Configure a native tunnel or bearer authentication first."
             guard startAfter else { return }
+            guard let stamp = checkedAndOccupied.2, BridgeConfigurationStamp(selectedConfiguration) == stamp,
+                  !checked.tunnelConfigured || checkedAndOccupied.3 != nil else {
+                startStatus("Configuration changed or tunnel identity unavailable")
+                addEvent("Start blocked: validate the configuration again.")
+                return
+            }
+            let identity = BridgeLaunchIdentity(port: checked.port, tunnel: checkedAndOccupied.3)
+            guard !runs.conflicts(identity) else {
+                startStatus("Port or tunnel already managed")
+                addEvent("Start blocked: another managed profile uses this port or tunnel.")
+                return
+            }
             if checkedAndOccupied.1 {
                 externalListener = true
-                status = "External listener · stop in Terminal"
+                startStatus("External listener · stop in Terminal")
                 addEvent("Start blocked: configured port is already occupied.")
                 return
             }
             guard checked.safeToLaunch else {
-                status = "Authentication required"
+                startStatus("Authentication required")
                 addEvent("Start blocked: no tunnel or bearer authentication configured.")
                 return
             }
-            launch(arguments: arguments + ["--require-authentication"], binary: binary, cwd: cwd, environment: env)
+            externalListener = false
+            launch(arguments: arguments + ["--require-authentication"], binary: binary, cwd: cwd,
+                   environment: env, target: selectedSlot, identity: identity)
         }
     }
 
-    private func launch(arguments: [String], binary: String, cwd: URL, environment: [String: String]) {
+    private func launch(arguments: [String], binary: String, cwd: URL, environment: [String: String],
+                        target: BridgeProfileSlot, identity: BridgeLaunchIdentity) {
         guard paths.canLaunch(binary) else {
-            status = "Selected executable is unavailable"
+            startStatus("Selected executable is unavailable")
             addEvent("Launch blocked: select an available executable.")
             return
         }
-        let child = Process()
+        let run = OwnedBridgeRun(selection: selection, identity: identity)
+        let child = run.process
         child.executableURL = URL(fileURLWithPath: binary)
         child.arguments = arguments
         child.currentDirectoryURL = cwd
         child.environment = environment
         child.standardInput = FileHandle.nullDevice
-        let pipe = Pipe()
+        let pipe = run.pipe
         child.standardOutput = pipe
         child.standardError = pipe
-        let id = UUID()
-        launchID = id
+        let id = run.id
         let reader = EventReader()
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
@@ -396,61 +657,84 @@ final class BridgeController: ObservableObject {
             let updates = reader.feed(data)
             if !updates.isEmpty {
                 Task { @MainActor [weak self] in
-                    guard let self, self.launchID == id, self.active else { return }
-                    for event in updates { self.receive(event) }
+                    guard let self, let current = self.runs[target], current.id == id else { return }
+                    for event in updates { self.receive(event, run: current, at: target) }
                 }
             }
         }
         child.terminationHandler = { [weak self] finished in
             let exit = finished.terminationStatus
             Task { @MainActor [weak self] in
-                guard let self, self.launchID == id else { return }
-                self.outputPipe?.fileHandleForReading.readabilityHandler = nil
-                self.process = nil
-                self.outputPipe = nil
-                self.active = false
-                self.status = exit == 0 ? "Stopped" : "Exited (status \(exit))"
-                self.addEvent("Server exited with status \(exit).")
-                let callback = self.onStopped
-                self.onStopped = nil
-                callback?()
+                guard let self, let ended = self.runs.retire(target, launchID: id) else { return }
+                ended.pipe.fileHandleForReading.readabilityHandler = nil
+                ended.status = exit == 0 ? "Stopped" : "Exited (status \(exit))"
+                self.record("Server exited with status \(exit).", run: ended, at: target)
+                if ended.restart, self.slot == target { self.start() }
+                self.completeShutdownIfIdle()
             }
         }
-        toolCount = nil
-        status = "Starting"
-        active = true
-        process = child
-        outputPipe = pipe
+        guard runs.reserve(run, at: target) else {
+            pipe.fileHandleForReading.readabilityHandler = nil
+            startStatus("Profile, port or tunnel already managed")
+            return
+        }
         do {
             try child.run()
             persistPaths(executable: binary)
-            addEvent("Started server process.")
+            record("Started server process.", run: run, at: target)
         } catch {
             pipe.fileHandleForReading.readabilityHandler = nil
-            process = nil
-            outputPipe = nil
-            active = false
-            status = "Launch failed"
-            addEvent("Launch failed. Check paths and executable permissions.")
+            _ = runs.retire(target, launchID: id)
+            run.status = "Launch failed"
+            record("Launch failed. Check paths and executable permissions.", run: run, at: target)
         }
     }
 
-    private func receive(_ event: BridgeEvent) {
-        if status == "Stopping" { return }
+    private func receive(_ event: BridgeEvent, run: OwnedBridgeRun, at target: BridgeProfileSlot) {
+        if run.status == "Stopping" || run.status == "Shutdown pending" { return }
         switch event {
-        case .listening: status = "Local server listening"; addEvent("Local MCP server started.")
-        case .ready: status = "Tunnel ready (reported)"; addEvent("Server reported tunnel readiness.")
-        case .reconnecting: status = "Tunnel reconnecting"; addEvent("Server is attempting tunnel recovery.")
-        case .toolCount(let n): toolCount = n; addEvent("\(n) tools loaded.")
+        case .listening: run.status = "Local server listening"; record("Local MCP server started.", run: run, at: target)
+        case .ready: run.status = "Tunnel ready (reported)"; record("Server reported tunnel readiness.", run: run, at: target)
+        case .reconnecting: run.status = "Tunnel reconnecting"; record("Server is attempting tunnel recovery.", run: run, at: target)
+        case .toolCount(let n): run.toolCount = n; record("\(n) tools loaded.", run: run, at: target)
         }
     }
 
-    func stop(completion: (() -> Void)? = nil) {
-        guard let process else { completion?(); return }
-        onStopped = completion ?? onStopped
-        status = "Stopping"
-        addEvent("Requested graceful shutdown.")
-        if process.isRunning { process.terminate() }
+    func stop() { stop(slot) }
+    func stopProfile(_ profile: SavedBridgeProfile) { stop(.saved(profile.name)) }
+    func restart() { stop(slot, restart: true) }
+
+    private func stop(_ target: BridgeProfileSlot, restart: Bool = false) {
+        guard let run = runs[target] else { return }
+        run.restart = restart
+        guard run.status != "Stopping" else { return }
+        run.status = "Stopping"
+        record("Requested graceful shutdown.", run: run, at: target)
+        run.requestStop()
+        let id = run.id
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard let self, let current = self.runs[target], current.id == id, current.status == "Stopping" else { return }
+            current.restart = false
+            current.status = "Shutdown pending"
+            self.record("The owned process is still exiting.", run: current, at: target)
+        }
+    }
+
+    func stopAll(completion: (() -> Void)? = nil) {
+        cancelStart()
+        onAllStopped = completion ?? onAllStopped
+        for target in runs.slots { stop(target) }
+        completeShutdownIfIdle()
+    }
+
+    func cancelShutdownReply() { onAllStopped = nil }
+
+    private func completeShutdownIfIdle() {
+        guard runs.count == 0 else { return }
+        let completion = onAllStopped
+        onAllStopped = nil
+        completion?()
     }
 
     func refreshStorage(message: String? = nil) {
@@ -568,7 +852,7 @@ final class BridgeController: ObservableObject {
     }
 
     func cleanDebug() {
-        guard !active, !maintenanceBusy else { return }
+        guard runs.count == 0, !maintenanceBusy else { return }
         maintenanceBusy = true
         maintenanceMessage = "Cleaning generated debug build artifacts..."
         let p = paths
@@ -590,23 +874,39 @@ final class BridgeController: ObservableObject {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var terminationRequest: UUID?
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let controller = BridgeController.shared
+        controller.cancelStart()
         if controller.maintenanceBusy || controller.commandReviewBusy { return .terminateCancel }
-        if controller.active {
-            controller.stop { sender.reply(toApplicationShouldTerminate: true) }
-            return .terminateLater
+        guard controller.runningCount > 0 else { return .terminateNow }
+        if terminationRequest != nil { return .terminateLater }
+        let request = UUID()
+        terminationRequest = request
+        controller.stopAll {
+            guard self.terminationRequest == request else { return }
+            self.terminationRequest = nil
+            sender.reply(toApplicationShouldTerminate: true)
         }
-        return .terminateNow
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 13_000_000_000)
+            guard let self, self.terminationRequest == request else { return }
+            self.terminationRequest = nil
+            controller.cancelShutdownReply()
+            sender.reply(toApplicationShouldTerminate: false)
+        }
+        return .terminateLater
     }
 }
 
 enum Page: String, CaseIterable, Identifiable {
-    case bridge = "Workspace", performance = "Performance", memory = "Memory", storage = "Storage", diagnostics = "Diagnostics", settings = "Settings"
+    case bridge = "Workspace", integrations = "Integrations", performance = "Performance", memory = "Memory", storage = "Storage", diagnostics = "Diagnostics", settings = "Settings"
     var id: String { rawValue }
     var symbol: String {
         switch self {
         case .bridge: return "point.3.connected.trianglepath.dotted"
+        case .integrations: return "puzzlepiece.extension"
         case .memory: return "brain"
         case .storage: return "internaldrive"
         case .performance: return "speedometer"
@@ -745,8 +1045,8 @@ struct MainView: View {
             }
             Spacer(minLength: InterfaceMetrics.smallGap)
             Divider()
-            Label(controller.active ? "Managed process active" : "Managed process stopped",
-                  systemImage: controller.active ? "circle.fill" : "circle")
+            Label("Managed servers: \(controller.runningCount)",
+                  systemImage: controller.runningCount > 0 ? "circle.fill" : "circle")
                 .font(.caption).foregroundStyle(.secondary)
                 .padding(.vertical, InterfaceMetrics.smallGap)
         }
@@ -763,17 +1063,24 @@ struct MainView: View {
             VStack(spacing: 0) {
                 VStack(spacing: 8) {
                 HStack(spacing: 10) {
-                    Label(controller.active ? "Development active" : controller.externalListener ? "External listener" : "Development stopped",
+                    Label(controller.selectedProfile ?? "Workspace",
                           systemImage: controller.active ? "circle.fill" : "circle")
+                        .lineLimit(1)
                         .font(.callout).foregroundStyle(.secondary)
                     Spacer()
                     Button { controller.start() } label: { Label("Start development", systemImage: "play.fill") }
                         .buttonStyle(.borderedProminent)
-                        .disabled(controller.active || controller.externalListener || controller.maintenanceBusy)
+                        .disabled(controller.active || controller.maintenanceBusy || controller.startingAll)
+                    if controller.pendingStart != nil {
+                        Button("Cancel start") { controller.cancelStart() }
+                    }
                     Button { controller.stop() } label: { Label("Stop", systemImage: "stop.fill") }
                         .disabled(!controller.active || controller.status == "Stopping")
-                    Button { controller.stop { controller.start() } } label: { Label("Restart", systemImage: "arrow.clockwise") }
+                    Button { controller.restart() } label: { Label("Restart", systemImage: "arrow.clockwise") }
                         .disabled(!controller.active || controller.status == "Stopping" || controller.maintenanceBusy)
+                    if controller.runningCount > (controller.active ? 1 : 0) {
+                        Button("Stop all") { controller.stopAll() }
+                    }
                 }
                 }
                 .padding(.horizontal, InterfaceMetrics.pageInset)
@@ -783,6 +1090,7 @@ struct MainView: View {
                     VStack(alignment: .leading, spacing: InterfaceMetrics.sectionGap) {
                         switch page {
                         case .bridge: dashboard
+                        case .integrations: integrations
                         case .memory: memoryDashboard
                         case .storage: storage
                         case .performance: performance
@@ -883,6 +1191,7 @@ struct MainView: View {
             HStack {
                 Button("Refresh") { controller.refreshStorage() }.disabled(controller.maintenanceBusy)
                 Button("Clean Debug Cache...") { confirmCleanup = true }
+                    .disabled(controller.runningCount > 0)
                     .disabled(controller.active || controller.maintenanceBusy)
                 if controller.maintenanceBusy { ProgressView().controlSize(.small) }
             }
@@ -891,6 +1200,82 @@ struct MainView: View {
                 .font(.caption).foregroundStyle(.secondary)
         }.onAppear {
             if controller.totalKiB == nil { controller.refreshStorage() }
+        }
+    }
+
+    private var integrations: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            PageHeading(title: "MCP integrations", subtitle: "Inspect external servers for the selected bridge profile.")
+            WorkspaceSection("Selected bridge profile") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(controller.configuration).font(.caption).foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    HStack {
+                        Menu(controller.selectedProfile ?? "Workspace") {
+                            if controller.selectedProfile != nil {
+                                Button("Workspace") { controller.loadWorkspace() }
+                            }
+                            ForEach(controller.savedProfiles) { profile in
+                                Button(profile.name) { controller.loadProfile(profile) }
+                            }
+                        }.disabled(controller.profileBusy || controller.savedProfiles.isEmpty)
+                        Button("Manage profiles") { page = .settings }
+                    }
+                    Text("Select your saved Roblox profile, then inspect its configuration. Selecting a profile does not start or stop a server.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.padding(6)
+            }
+            WorkspaceSection("Roblox Studio") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Open Roblox Studio and enable its MCP server. The Roblox_Studio preset uses the StudioMCP executable with direct tool exposure.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Button("Copy Roblox configuration example") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString("""
+                        {"mcpServers":{"Roblox_Studio":{"command":"/Applications/RobloxStudio.app/Contents/MacOS/StudioMCP","mode":"direct"}}}
+                        """, forType: .string)
+                    }
+                    Text("Merge only the Roblox entry into the existing mcpServers object. Do not replace your configuration. Changes require restarting the relevant bridge and refreshing the client tool inventory.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.padding(6)
+            }
+            externalIntegrations
+            Text("Configuration inspection does not start servers, connect to Studio, or prove live connectivity.")
+                .font(.caption).foregroundStyle(.secondary)
+        }.onAppear {
+            if controller.mcpInventory == nil { controller.inspectIntegrations() }
+        }
+    }
+
+    private var externalIntegrations: some View {
+        WorkspaceSection("External MCP integrations") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text(controller.mcpStatus).font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Inspect configurations") { controller.inspectIntegrations() }
+                        .disabled(controller.mcpInspection != nil)
+                }
+                if let inventory = controller.mcpInventory {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(inventory.rows) { entry in
+                            VStack(alignment: .leading, spacing: 5) {
+                                let state = entry.displayState
+                                Text("\(entry.preset ?? "Entry \(entry.index)") · \(state) · \(entry.transport) · \(entry.exposure)")
+                                    .font(.callout.weight(.medium))
+                                let included = entry.allowCount.map(String.init) ?? (entry.issue == nil ? "all" : "unspecified")
+                                let excluded = entry.excludeCount.map(String.init) ?? "unknown"
+                                Text("Included tools: \(included). Exclusions: \(excluded). Startup timeout: \(entry.startupTimeout). Tool timeout: \(entry.toolTimeout).")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                if entry.issue != nil {
+                                    Text("Review this entry in the selected configuration.")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }.padding(6)
         }
     }
 
@@ -927,6 +1312,42 @@ struct MainView: View {
                     }
                 }.padding(8).disabled(controller.active || controller.maintenanceBusy)
             }
+            WorkspaceSection("Saved server profiles") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        TextField("Profile name", text: $controller.profileName)
+                        Button("Save current profile") { controller.saveProfile() }
+                    }.disabled(controller.active || controller.profileBusy)
+                    if controller.savedProfiles.count > 1 {
+                        Button("Start all saved profiles") { controller.startAll() }
+                            .disabled(controller.profileBusy || controller.savedProfiles.allSatisfy { controller.profileRunning($0) })
+                    }
+                    if controller.selectedProfile != nil {
+                        Button("Select workspace") { controller.loadWorkspace() }
+                            .disabled(controller.profileBusy)
+                    }
+                    ForEach(controller.savedProfiles) { profile in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(profile.name).font(.headline)
+                                Text(profile.project).font(.caption).foregroundStyle(.secondary)
+                                Text(controller.profileStatus(profile)).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Select") { controller.loadProfile(profile) }.disabled(controller.profileBusy)
+                            if controller.profileRunning(profile) {
+                                Button("Stop") { controller.stopProfile(profile) }
+                                    .disabled(controller.profileStatus(profile) == "Stopping")
+                            } else {
+                                Button("Start") { controller.startProfile(profile) }.disabled(controller.profileBusy)
+                            }
+                            Button("Copy start") { controller.copyProfileStart(profile) }
+                            Button("Remove") { controller.removeProfile(profile) }
+                                .disabled(controller.profileBusy || controller.profileRunning(profile))
+                        }
+                    }
+                }.padding(6)
+            }
             HStack(alignment: .center) {
                 Text(controller.settingsMessage).font(.caption).foregroundStyle(.secondary)
                 Spacer()
@@ -958,6 +1379,7 @@ struct MainView: View {
                     }
                 }.padding(6)
             }
+            Button("Manage MCP integrations") { page = .integrations }
             WorkspaceSection("Command access") {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Review executable availability and configured permissions separately. The running bridge may use a different PATH or configuration.")

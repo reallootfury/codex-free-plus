@@ -307,7 +307,12 @@ async fn targeted_github_urls_use_isolated_worktrees_without_moving_the_source()
         .await
         .unwrap();
     assert!(!repeated.newly_selected);
-    assert_eq!(repeated.project_root, selection.project_root);
+    // Creation uses a plain Windows path for git worktree add; persisted
+    // bindings are canonicalized on reload. Compare the actual directories.
+    assert_eq!(
+        fs::canonicalize(&repeated.project_root).unwrap(),
+        fs::canonicalize(&selection.project_root).unwrap()
+    );
 
     let fetched_refs_before_switch = git(
         &project_root,
@@ -386,7 +391,10 @@ async fn targeted_github_urls_use_isolated_worktrees_without_moving_the_source()
         .await
         .unwrap();
     assert!(!repeated_commit.newly_selected);
-    assert_eq!(repeated_commit.project_root, commit_selection.project_root);
+    assert_eq!(
+        fs::canonicalize(&repeated_commit.project_root).unwrap(),
+        fs::canonicalize(&commit_selection.project_root).unwrap()
+    );
 
     let mut never = auto.clone();
     never.worktrees.mode = WorktreeMode::Never;

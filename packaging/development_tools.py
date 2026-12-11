@@ -8,6 +8,7 @@ import argparse
 import codecs
 from functools import lru_cache
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -40,6 +41,7 @@ NATIVE = {
 }
 DEFAULT_ALLOWED = ("bun", "npm", "npx", "node", "git", "python", "pip", "cargo", "make")
 CONFIG_LIMIT = 1024 * 1024
+MCP_INVENTORY_LIMIT = 128
 
 # Ordered groups: a package is requested once even when several commands
 # share it. Profiles are cumulative and intentionally omit heavyweight SDKs,
@@ -572,6 +574,118 @@ def reject_constant(_):
     raise ValueError("Nonfinite configuration number")
 
 
+def string_list(value):
+    return isinstance(value, list) and all(isinstance(entry, str) for entry in value)
+
+
+def mcp_transport(spec):
+    command, url, kind = (spec.get(key) for key in ("command", "url", "type"))
+    if any(value is not None and not isinstance(value, str) for value in (command, url, kind)):
+        return "unknown", "The transport settings are invalid."
+    if kind is not None:
+        kind = kind.lower()
+    if command and command.strip() and url is None and kind in (None, "stdio"):
+        transport = "stdio"
+        if (spec.get("bearerTokenEnvVar") is not None or spec.get("httpHeaders") or spec.get("envHttpHeaders")):
+            return transport, "The stdio transport has HTTP settings."
+    elif url and url.strip() and command is None and kind in (None, "http", "streamable-http", "streamable_http"):
+        transport = "http"
+        if spec.get("args") or spec.get("env") or spec.get("cwd") is not None:
+            return transport, "The HTTP transport has stdio settings."
+    else:
+        return "unknown", "The transport settings are missing or inconsistent."
+
+    for key in ("cwd", "bearerTokenEnvVar"):
+        value = spec.get(key)
+        if value is not None and not isinstance(value, str):
+            return transport, "The transport settings are invalid."
+    args = spec.get("args")
+    if args is not None and not string_list(args):
+        return transport, "The transport settings are invalid."
+    for key in ("env", "httpHeaders", "envHttpHeaders"):
+        value = spec.get(key)
+        if value is not None and (not isinstance(value, dict) or any(not isinstance(entry, str) for entry in value.values())):
+            return transport, "The transport settings are invalid."
+    return transport, None
+
+
+def mcp_timeout_status(value):
+    if value is None:
+        return "default"
+    if type(value) in (int, float) and 0 <= value < 2 ** 64 and float(value) < 2 ** 64:
+        return "configured"
+    return "invalid"
+
+
+def mcp_inventory_row(index, spec):
+    valid_object = isinstance(spec, dict)
+    spec = spec if valid_object else {}
+    transport, transport_issue = mcp_transport(spec)
+    disabled = spec.get("disabled")
+    enabled = None
+    if valid_object and (disabled is None or isinstance(disabled, bool)):
+        enabled = not disabled
+    exposure = spec.get("mode")
+    if valid_object and exposure is None:
+        exposure = "direct"
+    if exposure not in ("direct", "gateway", "catalog"):
+        exposure = "unknown"
+    allowed, excluded = spec.get("tools"), spec.get("disabledTools")
+    allow_count = len(allowed) if string_list(allowed) else None
+    exclude_count = 0 if excluded is None else len(excluded) if string_list(excluded) else None
+    startup_timeout = mcp_timeout_status(spec.get("startupTimeoutSec"))
+    tool_timeout = mcp_timeout_status(spec.get("toolTimeoutSec"))
+    issue = transport_issue
+    if not valid_object:
+        issue = "The integration settings must be an object."
+    elif enabled is None:
+        issue = "The enabled setting is invalid."
+    elif issue is None:
+        if exposure == "unknown":
+            issue = "The exposure mode is invalid."
+        elif (allowed is not None and allow_count is None) or exclude_count is None:
+            issue = "The tool filters are invalid."
+        elif "invalid" in (startup_timeout, tool_timeout):
+            issue = "A timeout setting is invalid."
+    return {"index": index, "enabled": enabled, "transport": transport, "exposure": exposure,
+            "allow_count": allow_count, "exclude_count": exclude_count, "startup_timeout": startup_timeout,
+            "tool_timeout": tool_timeout, "issue": issue}
+
+
+def mcp_inventory(path):
+    """Summarize explicit MCP settings without emitting connection details or probing servers."""
+    result = {"rows": [], "total": 0, "truncated": False, "issue": None}
+    try:
+        path = Path(os.path.abspath(path))
+        if path.resolve(strict=True) != path:
+            raise ValueError("Configuration path must not traverse links")
+        raw, info = config_read(path)
+        if os.name != "nt" and info.st_uid != os.getuid():
+            raise ValueError("Configuration must belong to the local operator")
+        config = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=reject_constant)
+        if not isinstance(config, dict):
+            raise ValueError("Expected a configuration object")
+    except (OSError, RuntimeError, ValueError):
+        result["issue"] = "The selected configuration could not be read."
+        return result
+    servers = config.get("mcpServers")
+    if servers is None:
+        return result
+    if not isinstance(servers, dict):
+        result["issue"] = "MCP integrations must be configured as an object."
+        return result
+    # Server labels are arbitrary configuration text and can contain credentials.
+    for index, (name, spec) in enumerate(islice(servers.items(), MCP_INVENTORY_LIMIT), start=1):
+        row = mcp_inventory_row(index, spec)
+        # Only disclose a fixed, known preset label; arbitrary keys may be secrets.
+        if name == "Roblox_Studio":
+            row["preset"] = "Roblox Studio"
+        result["rows"].append(row)
+    result["total"] = len(servers)
+    result["truncated"] = len(servers) > MCP_INVENTORY_LIMIT
+    return result
+
+
 def replace_windows(path, replacement, backup):
     # ReplaceFileW preserves the original file's ACL. Never ignore ACL errors.
     import ctypes
@@ -657,11 +771,18 @@ def main():
     parser.add_argument("--apply", action="store_true", help="Apply installed command additions to --config as the local operator")
     parser.add_argument("--summary", action="store_true", help="Print the human-readable readiness inventory (read-only)")
     parser.add_argument("--inventory", action="store_true", help="Print catalog-only GUI rows (read-only, requires --config)")
+    parser.add_argument("--mcp-inventory", action="store_true", help="Print explicit MCP settings metadata (read-only, requires --config)")
     parser.add_argument("--review-profile", choices=PROFILES, help="Review inventory and install plan together (read-only, requires --config)")
     parser.add_argument("--provision", choices=PROFILES, help="Preview missing packages for an optional development profile")
     parser.add_argument("--tool", action="append", help="Limit provisioning to a mapped command; repeat for multiple tools")
     parser.add_argument("--install", action="store_true", help="Install the reviewed provisioning plan from a local interactive terminal")
     args = parser.parse_args()
+    if args.mcp_inventory:
+        if not args.config or any((args.apply, args.summary, args.inventory, args.review_profile,
+                                   args.provision, args.tool, args.install)):
+            parser.error("--mcp-inventory requires --config and is read-only")
+        print(json.dumps(mcp_inventory(args.config), separators=(",", ":")))
+        return
     if args.review_profile and (not args.config or args.inventory or args.apply or args.summary or args.provision or args.install):
         parser.error("--review-profile requires --config and is read-only")
     if args.inventory and (not args.config or args.apply or args.summary or args.provision or args.install):

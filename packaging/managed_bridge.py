@@ -1,5 +1,9 @@
 """Local desktop-owned bridge lifecycle. No shell, credentials or raw logs."""
+from __future__ import annotations
+
 from collections import deque
+from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,6 +19,9 @@ import time
 LINE_LIMIT = 4096
 EVENT_LIMIT = 64
 STOP_TIMEOUT = 20
+MAX_MANAGED_BRIDGES = 16
+LIFECYCLE_PREFIXES = (b"Codex Free MCP Bridge (Rust) running on http://",
+                      b"OpenAI Secure MCP Tunnel:", b"Tools loaded (")
 
 
 def poll_interval_ms(status):
@@ -25,6 +32,14 @@ def poll_interval_ms(status):
 
 def lifecycle_event(line):
     """Match the same public lifecycle markers as the native Mac manager."""
+    # Most output is ordinary tracing text. Reject it before allocating a
+    # stripped line or invoking the regex engine for a possible tool count.
+    if not line.startswith(LIFECYCLE_PREFIXES):
+        return None
+    return _parse_lifecycle_event(line)
+
+
+def _parse_lifecycle_event(line):
     line = line.rstrip(b"\r\n")
     if line.startswith(b"Codex Free MCP Bridge (Rust) running on http://"):
         return "Local server listening"
@@ -40,16 +55,20 @@ def lifecycle_event(line):
 
 def read_events(stream, emit):
     dropping = False
+    readline = stream.readline
     while True:
-        line = stream.readline(LINE_LIMIT + 1)
+        line = readline(LINE_LIMIT + 1)
         if not line:
             break
-        complete = line.endswith(b"\n")
         if not dropping and len(line) <= LINE_LIMIT:
-            event = lifecycle_event(line)
-            if event:
-                emit(event)
-        dropping = not complete and (dropping or len(line) > LINE_LIMIT)
+            # Ordinary tracing lines never enter the marker parser. Only
+            # overlong lines need newline checks to track dropped fragments.
+            if line.startswith(LIFECYCLE_PREFIXES):
+                event = _parse_lifecycle_event(line)
+                if event:
+                    emit(event)
+            continue
+        dropping = not line.endswith(b"\n")
 
 
 def port_occupied(port):
@@ -65,8 +84,7 @@ def port_occupied(port):
         return False
 
 
-def configured_port(path):
-    """Read only the selected config's port; never return its credential data."""
+def _read_local_config(path):
     if not path:
         return None
     try:
@@ -78,12 +96,26 @@ def configured_port(path):
         if len(raw) > 1024 * 1024:
             return None
         value = json.loads(raw)
-        if not isinstance(value, dict):
-            return None
-        port = value.get("port", 3000)
-        return port if type(port) is int and 0 <= port <= 65535 else None
+        return value if isinstance(value, dict) else None
     except (OSError, ValueError, UnicodeError):
         return None
+
+
+def configured_port(path):
+    """Read only the selected config's port; never return its credential data."""
+    value = _read_local_config(path)
+    port = value.get("port", 3000) if value is not None else None
+    return port if type(port) is int and 0 <= port <= 65535 else None
+
+
+def configured_tunnel_fingerprint(path):
+    """Digest a selected config's tunnel ID for in-memory collision checks."""
+    value = _read_local_config(path)
+    tunnel = value.get("openaiTunnel") if value is not None else None
+    identifier = tunnel.get("tunnelId") if isinstance(tunnel, dict) else None
+    if isinstance(identifier, str) and re.fullmatch(r"tunnel_[a-z0-9]{32}", identifier):
+        return hashlib.sha256(identifier.encode("ascii")).digest()
+    return b""
 
 
 def port_override(value):
@@ -98,10 +130,39 @@ def port_override(value):
     return port
 
 
-def listener_status(path, default=None, override=""):
+class ListenerPortSnapshot:
+    """One-entry advisory cache for the idle GUI worker, not launch validation."""
+    def __init__(self):
+        self.key = None
+        self.port = None
+
+    @staticmethod
+    def fingerprint(path):
+        info = Path(path).stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Not a configuration file")
+        return (os.fspath(path), info.st_dev, info.st_ino, info.st_size,
+                info.st_mtime_ns, info.st_ctime_ns)
+
+    def read(self, path):
+        try:
+            key = self.fingerprint(path)
+            if key == self.key:
+                return self.port
+            self.key = self.port = None
+            port = configured_port(path)
+            if port is not None and self.fingerprint(path) == key:
+                self.key, self.port = key, port
+                return port
+        except (OSError, ValueError):
+            self.key = self.port = None
+        return None
+
+
+def listener_status(path, default=None, override="", *, snapshot=None):
     port = port_override(override)
     if port is None:
-        port = configured_port(path)
+        port = configured_port(path) if snapshot is None else snapshot.read(path)
     if port is None and default is not None and not Path(path).exists():
         port = default
     return port, bool(port and port_occupied(port))
@@ -211,9 +272,22 @@ class ManagedBridge:
     def active(self):
         return self.process is not None
 
+    def available(self):
+        return not (self.active() or (self.reader and self.reader.is_alive()) or
+                    (self.stop_worker and self.stop_worker.is_alive()))
+
+    def reset_inactive_summary(self):
+        if not self.available():
+            return False
+        with self.lock:
+            self.status = "Stopped"
+            self.tool_count = None
+            self.events.clear()
+            self.revision += 1
+        return True
+
     def start(self, args, cwd):
-        if self.process is not None or (self.reader and self.reader.is_alive()) or (
-                self.stop_worker and self.stop_worker.is_alive()):
+        if not self.available():
             raise ValueError("Previous managed session is still finishing")
         if "--require-authentication" not in args:
             raise ValueError("Authentication is required for managed launch")
@@ -303,6 +377,91 @@ class ManagedBridge:
                 self.events.append("Shutdown timed out; no forced termination")
                 self.revision += 1
         return None
+
+
+@dataclass(frozen=True)
+class ManagedBridgeSession:
+    bridge: ManagedBridge
+    label: str
+    port: int
+    tunnel: bytes | None
+
+
+class ManagedBridges:
+    """Own concurrent children and select one for the panel's controls."""
+    def __init__(self):
+        self._sessions = {}
+        self._selected_key = None
+        self.selected = ManagedBridge()
+
+    @staticmethod
+    def config_key(path):
+        if not path:
+            return None
+        try:
+            return os.path.normcase(str(Path(path).resolve()))
+        except (OSError, RuntimeError, ValueError):
+            return None
+
+    def select(self, path):
+        key = self.config_key(path)
+        if key == self._selected_key:
+            return False
+        self._selected_key = key
+        session = self._sessions.get(key)
+        self.selected = session.bridge if session else ManagedBridge()
+        return True
+
+    def active_for(self, path):
+        session = self._sessions.get(self.config_key(path))
+        return bool(session and session.bridge.active())
+
+    def selects(self, path):
+        return self._selected_key is not None and self.config_key(path) == self._selected_key
+
+    def running(self):
+        return tuple(session for session in self._sessions.values() if session.bridge.active())
+
+    def start(self, args, cwd, *, configuration, port, tunnel, label):
+        key = self.config_key(configuration)
+        if key is None:
+            raise ValueError("Select a valid configuration path.")
+        if type(port) is not int or not 0 <= port <= 65535:
+            raise ValueError("Configuration did not report a valid port.")
+        self._prune_finished()
+        if key in self._sessions:
+            raise ValueError("The managed session is active or still finishing.")
+        bridge = self.selected if key == self._selected_key else ManagedBridge()
+        if len(self._sessions) >= MAX_MANAGED_BRIDGES:
+            raise ValueError("Stop a managed session before starting another.")
+        for session in self._sessions.values():
+            if port and session.port == port:
+                raise ValueError("Another managed profile is using the selected port.")
+            if tunnel is not None and session.tunnel is not None:
+                if not tunnel or not session.tunnel:
+                    raise ValueError("Could not verify that the selected tunnel differs from a running profile.")
+                if tunnel == session.tunnel:
+                    raise ValueError("Another managed profile is using the selected tunnel.")
+        bridge.start(args, cwd)
+        self._sessions[key] = ManagedBridgeSession(bridge, label, port, tunnel)
+
+    def _prune_finished(self):
+        for key, session in tuple(self._sessions.items()):
+            if session.bridge.available():
+                del self._sessions[key]
+
+    def poll(self):
+        exited = {}
+        for session in self._sessions.values():
+            code = session.bridge.poll()
+            if code is not None:
+                exited[session.bridge] = code
+        self._prune_finished()
+        return exited
+
+    def stop_all(self):
+        for session in self.running():
+            session.bridge.stop()
 
 
 if __name__ == "__main__":

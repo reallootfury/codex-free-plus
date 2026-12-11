@@ -13,6 +13,148 @@ func portArguments(_ value: String) -> [String]? {
     return parsedPortOverride(value).map { ["--port", String($0)] }
 }
 
+// Profiles reference existing configuration files; they never copy credentials.
+struct SavedBridgeProfile: Codable, Equatable, Identifiable {
+    let name: String
+    let project: String
+    let configuration: String
+    let executable: String
+    let port: String
+    let capture: String
+    var id: String { name }
+    var valid: Bool {
+        !name.isEmpty && name.utf8.count <= 64 &&
+        name == name.trimmingCharacters(in: .whitespacesAndNewlines) &&
+        !name.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) &&
+        [project, configuration, executable].allSatisfy(Self.validPath) &&
+        (capture.isEmpty || Self.validPath(capture)) && portArguments(port) != nil
+    }
+    private static func validPath(_ path: String) -> Bool {
+        path.hasPrefix("/") && path.utf8.count <= 4096 &&
+        !path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+    }
+    static func decode(_ data: Data) -> [Self]? {
+        guard data.count <= 512 * 1024,
+              let profiles = try? JSONDecoder().decode([Self].self, from: data),
+              profiles.count <= 16, profiles.allSatisfy({ $0.valid }),
+              Set(profiles.map(\.name)).count == profiles.count else { return nil }
+        return profiles
+    }
+}
+
+struct BridgeConfigurationStamp: Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let size: off_t
+    let modifiedSeconds: Int
+    let modifiedNanoseconds: Int
+    let changedSeconds: Int
+    let changedNanoseconds: Int
+
+    init?(_ path: String) {
+        var info = stat()
+        guard stat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+        device = info.st_dev
+        inode = info.st_ino
+        size = info.st_size
+        modifiedSeconds = info.st_mtimespec.tv_sec
+        modifiedNanoseconds = info.st_mtimespec.tv_nsec
+        changedSeconds = info.st_ctimespec.tv_sec
+        changedNanoseconds = info.st_ctimespec.tv_nsec
+    }
+}
+
+// One advisory metadata entry for the currently inspected listener. A real
+// start uses fresh bridge validation and a fresh socket probe.
+actor BridgeListenerSnapshot {
+    private var cached: (path: String, stamp: BridgeConfigurationStamp, port: Int?)?
+
+    func port(_ path: String) -> Int? {
+        guard let stamp = BridgeConfigurationStamp(path) else { cached = nil; return nil }
+        if let cached, cached.path == path, cached.stamp == stamp { return cached.port }
+        let port = configuredPort(path)
+        if BridgeConfigurationStamp(path) == stamp { cached = (path, stamp, port) }
+        return port
+    }
+}
+
+enum BridgeProfileSlot: Hashable {
+    case workspace
+    case saved(String)
+}
+
+struct BridgeLaunchIdentity: Equatable {
+    let port: Int
+    // The tunnel ID is a resource identifier, kept only in the run registry.
+    let tunnel: String?
+
+    func conflicts(with other: Self) -> Bool {
+        (port > 0 && port == other.port) || (tunnel != nil && tunnel == other.tunnel)
+    }
+}
+
+struct BridgeSelection {
+    let project: String
+    let configuration: String
+    let executable: String
+    let port: String
+    let capture: String
+}
+
+final class OwnedBridgeRun {
+    let id = UUID()
+    let process = Process()
+    let pipe = Pipe()
+    let selection: BridgeSelection
+    let identity: BridgeLaunchIdentity
+    var status = "Starting"
+    var toolCount: Int?
+    var events = [String]()
+    var restart = false
+
+    init(selection: BridgeSelection, identity: BridgeLaunchIdentity) {
+        self.selection = selection
+        self.identity = identity
+    }
+
+    func requestStop() {
+        if process.isRunning { process.terminate() }
+    }
+}
+
+struct BridgeProcessRegistry {
+    private var owned = [BridgeProfileSlot: OwnedBridgeRun]()
+    var count: Int { owned.count }
+    var slots: [BridgeProfileSlot] { Array(owned.keys) }
+    subscript(slot: BridgeProfileSlot) -> OwnedBridgeRun? { owned[slot] }
+
+    func conflicts(_ identity: BridgeLaunchIdentity) -> Bool {
+        owned.values.contains { $0.identity.conflicts(with: identity) }
+    }
+
+    mutating func reserve(_ run: OwnedBridgeRun, at slot: BridgeProfileSlot) -> Bool {
+        guard owned[slot] == nil, !conflicts(run.identity) else { return false }
+        owned[slot] = run
+        return true
+    }
+
+    mutating func retire(_ slot: BridgeProfileSlot, launchID: UUID) -> OwnedBridgeRun? {
+        guard owned[slot]?.id == launchID else { return nil }
+        return owned.removeValue(forKey: slot)
+    }
+}
+
+func configuredTunnelIdentity(_ path: String) -> String? {
+    guard let file = FileHandle(forReadingAtPath: path) else { return nil }
+    defer { try? file.close() }
+    guard let raw = try? file.read(upToCount: 1024 * 1024 + 1), raw.count <= 1024 * 1024,
+          let config = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+          let tunnel = config["openaiTunnel"] as? [String: Any], let id = tunnel["tunnelId"] as? String,
+          id.hasPrefix("tunnel_"), id.utf8.count == 39,
+          id.dropFirst(7).utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+    return id
+}
+
 // Non-secret bounded discovery of the configured loopback endpoint.
 // Never infer ownership or send credentials to an unknown listener.
 func configuredPort(_ path: String, missingDefault: Int? = nil) -> Int? {
@@ -519,6 +661,50 @@ struct CommandReviewSnapshot: Decodable {
     }
 }
 
+struct MCPInventory: Decodable {
+    struct Entry: Decodable, Identifiable {
+        let index: Int
+        let preset: String?
+        let enabled: Bool?
+        let transport: String
+        let exposure: String
+        let allowCount: Int?
+        let excludeCount: Int?
+        let startupTimeout: String
+        let toolTimeout: String
+        let issue: String?
+        var id: Int { index }
+
+        var displayState: String {
+            guard issue == nil, let enabled else { return "Invalid" }
+            return enabled ? "Enabled" : "Disabled"
+        }
+
+        var isValid: Bool {
+            (preset == nil || preset == "Roblox Studio") &&
+                ["stdio", "http", "unknown"].contains(transport) &&
+                ["direct", "gateway", "catalog", "unknown"].contains(exposure) &&
+                ["default", "configured", "invalid"].contains(startupTimeout) &&
+                ["default", "configured", "invalid"].contains(toolTimeout) &&
+                [allowCount, excludeCount].compactMap { $0 }.allSatisfy { (0...1_048_576).contains($0) }
+        }
+    }
+    let rows: [Entry]
+    let total: Int
+    let truncated: Bool
+    let issue: String?
+
+    static func parse(_ text: String) -> MCPInventory? {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let report = try? decoder.decode(Self.self, from: Data(text.utf8)),
+              report.rows.count <= 128, report.total >= report.rows.count,
+              report.truncated == (report.total > report.rows.count),
+              report.rows.enumerated().allSatisfy({ index, row in row.index == index + 1 && row.isValid }) else { return nil }
+        return report
+    }
+}
+
 struct BrewProvisionPlan: Decodable, Equatable {
     let platform: String
     let profile: String
@@ -568,7 +754,9 @@ func commandInstallBlocker(plan: BrewProvisionPlan?, busy: Bool, running: Bool) 
 }
 
 func runUtility(_ executable: String, arguments: [String], cwd: URL? = nil,
-                environment: [String: String]? = nil, input: Data? = nil) throws -> UtilityResult {
+                environment: [String: String]? = nil, input: Data? = nil,
+                retainedOutputLimit: Int = 16_384) throws -> UtilityResult {
+    guard (1...65_536).contains(retainedOutputLimit) else { throw CocoaError(.fileWriteOutOfSpace) }
     let process = Process()
     process.executableURL = URL(fileURLWithPath: executable)
     process.arguments = arguments
@@ -589,11 +777,11 @@ func runUtility(_ executable: String, arguments: [String], cwd: URL? = nil,
     process.standardOutput = pipe
     process.standardError = pipe
     try process.run()
-    // Drain while the child runs and retain only its last 16 KiB.
+    // Drain while the child runs and retain a bounded tail.
     var retained = Data()
     while let chunk = try pipe.fileHandleForReading.read(upToCount: 8192), !chunk.isEmpty {
         retained.append(chunk)
-        if retained.count > 16384 { retained.removeFirst(retained.count - 16384) }
+        if retained.count > retainedOutputLimit { retained.removeFirst(retained.count - retainedOutputLimit) }
     }
     process.waitUntilExit()
     return UtilityResult(status: process.terminationStatus, text: String(decoding: retained, as: UTF8.self))

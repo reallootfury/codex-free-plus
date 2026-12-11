@@ -20,11 +20,12 @@ import threading
 import uuid
 from time import monotonic
 from collections import deque
-from managed_bridge import ManagedBridge, port_occupied, poll_interval_ms, listener_status, port_override
+from managed_bridge import (ManagedBridges, configured_tunnel_fingerprint, port_occupied,
+                            poll_interval_ms, listener_status, port_override, ListenerPortSnapshot)
 from development_tools import (merge_config, desktop_provision_plan, desktop_failure,
                                install_desktop_reviewed, local_lookup, package_choices,
                                select_package_plan, refresh_windows_path, llvm_path_repair,
-                               repair_llvm_path, stream_install_step, reviewed_inventory_rows)
+                               repair_llvm_path, stream_install_step, reviewed_inventory_rows, mcp_inventory)
 from functools import lru_cache
 from desktop_style import DesktopStyle, set_scrollbar, update_event_text
 
@@ -133,6 +134,7 @@ def inventory_status(row):
 PAGE_INSET, SECTION_GAP, CARD_INSET, SIDEBAR_WIDTH, SIDEBAR_INSET = 24, 16, 16, 224, 12
 PAGE_TITLES = {
     "Workspace": ("Engineering workspace", "Local bridge and resource management"),
+    "Integrations": ("MCP integrations", "Inspect external servers for the selected bridge profile."),
     "Performance": ("Performance", "Tune the next launch without rewriting your server configuration."),
     "Memory": ("Memory & conversation archive", "Inspect local archive health and connect your browser companion."),
     "Storage": ("Storage & maintenance", "Inspect disk capacity and archive usage without deleting files."),
@@ -367,6 +369,51 @@ def operation_directory(args, mode):
     return args[args.index(flag)+1]
 
 
+def checked_locations(binary, project, config, *, allow_missing_config=False):
+    if not binary or not Path(binary).is_file():
+        raise ValueError("Select the server executable")
+    if not project or not Path(project).is_dir():
+        raise ValueError("Select a workspace directory")
+    if not config:
+        raise ValueError("Select a configuration path")
+    if not allow_missing_config and not Path(config).is_file():
+        raise ValueError("Create a configuration with Quickstart first")
+    return tuple(Path(value).resolve() for value in (binary, project, config))
+
+
+def bridge_arguments(locations, overrides, mode, port):
+    args = make_args(*locations, overrides, mode)
+    selected_port = port_override(port)
+    return args + (["--port", str(selected_port)] if selected_port is not None else [])
+
+
+def run_local_check(args, mode, original_query=None):
+    try:
+        if mode == "start":
+            selected_config = args[args.index("--config") + 1]
+            config_stamp = ListenerPortSnapshot.fingerprint(selected_config)
+        checked = subprocess.run(args, cwd=operation_directory(args, mode),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, input=original_query,
+            encoding="utf-8", errors="replace", timeout=30, check=False,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        if checked.returncode:
+            return None
+        result = ({"registered": True} if mode == "register" else
+                  parse_memory_report(checked.stdout) if mode in ("memory", "storage") else
+                  parse_probe_report(checked.stdout, int(args[args.index("--context-bytes")+1])) if mode == "probe" else
+                  parse_report(checked.stdout))
+        if mode == "start":
+            result["portOccupied"] = port_occupied(result.get("port"))
+            result["configStamp"] = config_stamp
+            result["tunnelFingerprint"] = (configured_tunnel_fingerprint(selected_config)
+                                           if result.get("tunnelConfigured") is True else None)
+        if mode == "storage":
+            result["workspace_free_bytes"] = shutil.disk_usage(operation_directory(args, mode)).free
+        return result
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
 PREF_LIMIT = 32768
 PAGES = tuple(PAGE_TITLES)
 LEGACY_PAGES = {"Context & memory": "Memory", "Server events": "Workspace", "Desktop Assistant": "Workspace"}
@@ -379,7 +426,30 @@ def default_preferences(script):
             "appearance": "Light", "page": PAGES[0], "override": False,
             "profile": "balanced", "adaptive": True, "telemetry": False,
             "browser": "chrome", "extension_id": "", "development_port": "",
+            "server_profiles": {},
             "values": dict(zip((f[0] for f in FIELDS), PRESETS["balanced"]))}
+
+
+SERVER_PROFILE_FIELDS = ("binary", "project", "config", "development_port")
+
+
+def validate_server_profiles(profiles):
+    if not isinstance(profiles, dict) or len(profiles) > 16:
+        raise ValueError("Expected at most 16 saved server profiles")
+    result = {}
+    for name, value in profiles.items():
+        if (not isinstance(name, str) or not name or name != name.strip()
+                or len(name.encode("utf-8")) > 64 or not name.isprintable()
+                or not isinstance(value, dict) or set(value) != set(SERVER_PROFILE_FIELDS)):
+            raise ValueError("Invalid saved server profile")
+        for key in SERVER_PROFILE_FIELDS[:-1]:
+            path = value[key]
+            if (not isinstance(path, str) or len(path.encode("utf-8")) > 4096
+                    or not path.isprintable() or not Path(path).is_absolute()):
+                raise ValueError("Saved profiles require absolute paths")
+        port_override(value["development_port"])
+        result[name] = dict(value)
+    return result
 
 
 def validate_preferences(value, defaults):
@@ -400,6 +470,7 @@ def validate_preferences(value, defaults):
         if type(result[key]) is not bool:
             raise ValueError("Invalid preference toggle")
     port_override(result["development_port"])
+    result["server_profiles"] = validate_server_profiles(result["server_profiles"])
     if result["extension_id"] and not re.fullmatch("[a-p]{1,32}", result["extension_id"]):
         raise ValueError("Extension ID uses at most 32 characters (a–p)")
     if not isinstance(result["values"], dict):
@@ -502,21 +573,30 @@ def build_panel(root, preferences_path=None):
     browser = tk.StringVar(value=saved["browser"])
     extension_id = tk.StringVar(value=saved["extension_id"])
     development_port_setting = tk.StringVar(value=saved["development_port"])
+    server_profiles = dict(saved["server_profiles"])
+    server_profile_name = tk.StringVar()
     values = {key: tk.StringVar(value=str(saved["values"][key])) for key, *_ in FIELDS}
     variables = dict(binary=binary, project=project, config=config, appearance=appearance,
                      page=page_name, profile=profile, override=override, adaptive=adaptive,
                      telemetry=telemetry, browser=browser, extension_id=extension_id,
                      development_port=development_port_setting)
     status = tk.StringVar(value="Validate the selected bridge before starting.")
-    manager = ManagedBridge()
+    managed = ManagedBridges()
+    managed.select(config.get())
+    manager = managed.selected
     managed_status = tk.StringVar(value="Managed server stopped")
     operation_busy = False
-    restarting = False
+    launch_batch = None
+    launch_epoch = 0
+    pending_start = False
+    restarting = None
     closing = False
     process_timer = None
     listener_timer = None
+    integration_timer = None
     listener_results = queue.Queue(maxsize=1)
     listener_busy = False
+    listener_snapshot = ListenerPortSnapshot()
     external_listener = False
     operation_timer = None
     layout_timer = None
@@ -694,7 +774,101 @@ def build_panel(root, preferences_path=None):
     metric_pair(workspace, 2, ("Managed process", process_metric), ("Tools reported by bridge", tools_metric))
     overview = group(workspace, 3, "Selected workspace")
     ttk.Label(overview, textvariable=project, wraplength=510, justify="left").grid(row=2, column=0, columnspan=3, sticky="w")
-    ttk.Button(overview, text="Workspace settings", command=lambda: select_page("Settings")).grid(row=3, column=0, columnspan=3, sticky="w", pady=(12, 0))
+    ttk.Button(overview, text="Workspace settings", command=lambda: select_page("Settings")).grid(row=3, column=0, sticky="w", pady=(12, 0))
+    ttk.Button(overview, text="MCP integrations", command=lambda: select_page("Integrations")).grid(row=3, column=1, columnspan=2, sticky="w", pady=(12, 0))
+    running_profiles = tk.StringVar()
+    running_profiles_label = ttk.Label(overview, textvariable=running_profiles, wraplength=510, justify="left")
+    running_profiles_label.grid(row=4, column=0, columnspan=3, sticky="w", pady=(12, 0))
+    running_profiles_label.grid_remove()
+    integration_selection = group(pages["Integrations"], 2, "Selected bridge profile")
+    ttk.Label(integration_selection, textvariable=config, wraplength=510, justify="left").grid(
+        row=2, column=0, columnspan=3, sticky="w")
+    ttk.Label(integration_selection, text="Saved server profile").grid(row=3, column=0, sticky="w", pady=(8, 0))
+    integration_profile_combo = ttk.Combobox(integration_selection, textvariable=server_profile_name,
+                                            values=tuple(sorted(server_profiles)), state="readonly")
+    integration_profile_combo.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+    integration_load_button = ttk.Button(integration_selection, text="Load profile",
+                                         command=lambda: change_server_profile("load"))
+    integration_load_button.grid(row=4, column=2, sticky="w", padx=(8, 0), pady=(6, 0))
+    ttk.Label(integration_selection, text="Load a saved Roblox profile, then inspect its configuration. "
+              "Selecting a profile does not start or stop any server.", style="Muted.TLabel",
+              wraplength=510, justify="left").grid(row=5, column=0, columnspan=3, sticky="w", pady=(8, 0))
+    ttk.Button(integration_selection, text="Manage profiles", command=lambda: select_page("Settings")).grid(
+        row=6, column=0, columnspan=3, sticky="w", pady=(8, 0))
+    integration_group = group(pages["Integrations"], 3, "External MCP integrations")
+    integration_status = tk.StringVar(value="Inspect the selected configuration on demand.")
+    ttk.Label(integration_group, textvariable=integration_status, style="Muted.TLabel",
+              wraplength=510, justify="left").grid(row=2, column=0, columnspan=3, sticky="w")
+    integration_rows = ttk.Treeview(integration_group, columns=("name", "state", "transport", "mode"),
+                                    show="headings", height=7)
+    for column, label, width in (("name", "Integration", 146), ("state", "State", 86),
+                                 ("transport", "Transport", 86), ("mode", "Exposure", 88)):
+        integration_rows.heading(column, text=label)
+        integration_rows.column(column, width=width, minwidth=65, stretch=True)
+    integration_rows.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+    integration_scroll = ttk.Scrollbar(integration_group, orient="vertical", command=integration_rows.yview)
+    integration_scroll.grid(row=4, column=3, sticky="ns", pady=(8, 0))
+    integration_rows.configure(yscrollcommand=integration_scroll.set)
+    integration_generation = 0
+    integration_busy = False
+
+    def invalidate_integrations(*_):
+        nonlocal integration_generation
+        integration_generation += 1
+        integration_rows.delete(*integration_rows.get_children())
+        integration_status.set("Configuration changed. Inspect again.")
+
+    def inspect_integrations():
+        nonlocal integration_busy, integration_timer
+        if integration_busy:
+            return
+        selected, generation = config.get(), integration_generation
+        integration_busy = True
+        integration_button.state(["disabled"])
+        integration_status.set("Inspecting local configuration...")
+        results = queue.Queue(maxsize=1)
+        def worker():
+            try:
+                report = mcp_inventory(selected)
+            except (OSError, ValueError, RuntimeError):
+                report = {"issue": True}
+            results.put(report)
+        def poll():
+            nonlocal integration_busy, integration_timer
+            integration_timer = None
+            try:
+                report = results.get_nowait()
+            except queue.Empty:
+                integration_timer = root.after(100, poll)
+                return
+            integration_busy = False
+            integration_button.state(["!disabled"])
+            if generation != integration_generation:
+                return
+            integration_rows.delete(*integration_rows.get_children())
+            if report["issue"] is not None:
+                integration_status.set("Could not inspect the selected integration configuration.")
+                return
+            for entry in report["rows"]:
+                label = entry.get("preset") or f'Entry {entry["index"]}'
+                enabled = entry["enabled"]
+                state = "Invalid" if entry["issue"] or enabled is None else "Enabled" if enabled else "Disabled"
+                integration_rows.insert("", "end", values=(label, state, entry["transport"], entry["exposure"]))
+            integration_status.set(f'Showing {len(report["rows"])} of {report["total"]} configured entries. Live connectivity is not checked.')
+        threading.Thread(target=worker, daemon=True).start()
+        integration_timer = root.after(100, poll)
+
+    integration_button = ttk.Button(integration_group, text="Inspect configurations", command=inspect_integrations)
+    integration_button.grid(row=3, column=0, sticky="w", pady=(8, 0))
+    traces.append((config, config.trace_add("write", invalidate_integrations)))
+    roblox_group = group(pages["Integrations"], 4, "Roblox Studio")
+    ttk.Label(roblox_group, text="Open Roblox Studio and enable its MCP server on the host. "
+              "The Roblox_Studio configuration entry identifies the known preset. "
+              "Use the StudioMCP executable for your installed Studio version. "
+              "Restart the relevant bridge after configuration changes.",
+              wraplength=510, justify="left").grid(row=2, column=0, columnspan=3, sticky="w")
+    ttk.Button(roblox_group, text="Workspace settings", command=lambda: select_page("Settings")).grid(
+        row=3, column=0, sticky="w", pady=(8, 0))
     settings = pages["Settings"]
     appearance_group = group(settings, 2, "Appearance")
     ttk.Label(appearance_group, text="Theme").grid(row=2, column=0, sticky="w")
@@ -716,6 +890,19 @@ def build_panel(root, preferences_path=None):
     development_port_entry.grid(row=5, column=1, sticky="w", padx=12)
     ttk.Label(locations, text="Blank uses the profile’s port. Use Copy Start for terminal launches to match these settings.",
               style="Muted.TLabel", wraplength=510, justify="left").grid(row=7,column=0,columnspan=3,sticky="w",pady=(4,8))
+    ttk.Label(locations, text="Saved server profiles").grid(row=8, column=0, sticky="w", pady=7)
+    server_profile_combo = ttk.Combobox(locations, textvariable=server_profile_name,
+                                       values=tuple(sorted(server_profiles)))
+    server_profile_combo.grid(row=8, column=1, columnspan=2, sticky="ew", padx=12)
+    profile_actions = ttk.Frame(locations)
+    profile_actions.grid(row=9, column=0, columnspan=3, sticky="w")
+    profile_buttons = []
+    for label, action in (("Save current profile", "save"), ("Load profile", "load"), ("Copy start", "copy"), ("Remove profile", "remove")):
+        button = ttk.Button(profile_actions, text=label, command=lambda a=action: change_server_profile(a))
+        button.pack(side="left", padx=(0, 8))
+        profile_buttons.append(button)
+    ttk.Label(locations, text="Load a profile to control its server. Other managed profiles keep running. Each needs a separate configuration, listener and tunnel.",
+              style="Muted.TLabel", wraplength=510, justify="left").grid(row=10,column=0,columnspan=3,sticky="w",pady=(4,8))
     launch = group(settings, 4, "First-time setup & command access")
     ttk.Label(launch, text="Start Server validates and launches the selected bridge. Close or stop an independently launched server before starting here.",
               style="Muted.TLabel", wraplength=540, justify="left").grid(row=2, column=0, columnspan=3, sticky="w", pady=(0, 12))
@@ -1038,7 +1225,73 @@ def build_panel(root, preferences_path=None):
     save_results = queue.Queue(maxsize=1)
     def snapshot():
         return {"version": 1, **{key: var.get() for key, var in variables.items()},
+                "server_profiles": dict(server_profiles),
                 "values": {key: var.get() for key, var in values.items()}}
+
+    def change_server_profile(action):
+        nonlocal server_profiles, external_listener
+        name = server_profile_name.get().strip()
+        if action == "copy":
+            if name not in server_profiles:
+                save_status.set("Select an existing server profile.")
+                return
+            value = server_profiles[name]
+            args = make_args(value["binary"], value["project"], value["config"],
+                             port=value["development_port"])
+            root.clipboard_clear()
+            root.clipboard_append(terminal_command(args, windows=os.name == "nt"))
+            save_status.set("Start command copied. Uses the saved configuration and port.")
+            return
+        if operation_busy or closing or store.error:
+            save_status.set("Finish the current local operation first.")
+            return
+        if action == "load":
+            if name not in server_profiles:
+                save_status.set("Select an existing server profile.")
+                return
+            for key, value in server_profiles[name].items():
+                variables[key].set(value)
+            if manager.available():
+                manager.reset_inactive_summary()
+            external_listener = False
+            clear_inventory()
+            clear_review()
+            report.configure(state="normal")
+            report.delete("1.0", "end")
+            report.insert("1.0", "Profile changed. Run a new local check.")
+            report.configure(state="disabled")
+            memory_summary.set("Profile changed; inspect the selected configuration.")
+            status.set("Running profile selected." if manager.active() else "Profile loaded. Validate before starting.")
+            refresh_server_controls()
+            return
+        next_profiles = dict(server_profiles)
+        existing = next_profiles.get(name)
+        if existing and managed.active_for(existing["config"]):
+            save_status.set("Stop this profile before replacing or removing its saved settings.")
+            return
+        if action == "save":
+            next_profiles[name] = {key: variables[key].get() for key in SERVER_PROFILE_FIELDS}
+            if not Path(config.get()).is_file():
+                save_status.set("Select an existing configuration first.")
+                return
+        elif action == "remove":
+            if name not in next_profiles:
+                return
+            del next_profiles[name]
+        try:
+            checked = validate_server_profiles(next_profiles)
+            candidate = validate_preferences({**snapshot(), "server_profiles": checked}, store.defaults)
+            if len((json.dumps(candidate, ensure_ascii=False, indent=2) + "\n").encode("utf-8")) > PREF_LIMIT:
+                raise ValueError("Saved profiles exceed preferences size limit")
+        except (ValueError, TypeError, UnicodeError):
+            save_status.set("Invalid profile: use a name, absolute paths, valid port and available profile capacity.")
+            return
+        server_profiles = checked
+        server_profile_combo.configure(values=tuple(sorted(server_profiles)))
+        integration_profile_combo.configure(values=tuple(sorted(server_profiles)))
+        server_profile_name.set(name if action == "save" else "")
+        schedule_save()
+        refresh_server_controls()
 
     def save_preferences():
         nonlocal pending, dirty
@@ -1149,7 +1402,7 @@ def build_panel(root, preferences_path=None):
         if event.widget is not root:
             return
         # Destroy events can arrive after Tk child widgets are destroyed.
-        for timer in (pending, process_timer, operation_timer, layout_timer, save_timer, listener_timer):
+        for timer in (pending, process_timer, operation_timer, layout_timer, save_timer, listener_timer, integration_timer):
             if timer is not None:
                 root.after_cancel(timer)
         for variable, token in traces:
@@ -1167,14 +1420,13 @@ def build_panel(root, preferences_path=None):
         if dirty and not save_preferences():
             if not messagebox.askyesno("Unsaved preferences", "Some changes could not be saved. Close without saving them?", parent=root):
                 return
-        if manager.active():
-            if not messagebox.askyesno("Stop managed server?",
-                    "Closing stops the managed server. Independently started servers are unaffected.", parent=root):
+        if managed.running():
+            if not messagebox.askyesno("Stop managed servers?",
+                    "Closing stops the servers started by this panel.", parent=root):
                 return
             closing = True
-            restarting = False
-            if manager.stop_deadline is None:
-                manager.stop()
+            restarting = None
+            managed.stop_all()
             refresh_server_controls()
             schedule_process_poll()
         else:
@@ -1184,25 +1436,19 @@ def build_panel(root, preferences_path=None):
     ttk.Button(footer, text="Save settings", command=save_preferences, style="Accent.TButton").grid(row=1, column=1, rowspan=2, sticky="e", padx=(14, 0))
 
     def arguments(mode):
-        if not binary.get() or not Path(binary.get()).is_file():
-            raise ValueError("Select the server executable")
-        if not project.get() or not Path(project.get()).is_dir():
-            raise ValueError("Select a workspace directory")
-        if not config.get():
-            raise ValueError("Select a configuration path")
-        if mode != "quickstart" and not Path(config.get()).is_file():
-            raise ValueError("Create a configuration with Quickstart first")
-        selected = [Path(v.get()).resolve() for v in (binary, project, config)]
+        selected = checked_locations(binary.get(), project.get(), config.get(),
+                                     allow_missing_config=mode == "quickstart")
         if mode == "memory":
             return memory_args(*selected)
         if mode == "probe":
             return probe_args(*selected, probe_conversation, query.get(), int(probe_budget.get()))
         if mode == "register":
             return capture_registration_args(__file__, *selected, browser.get(), extension_id.get().strip())
-        overrides = make_overrides(profile.get(), {k:v.get() for k,v in values.items()}, adaptive.get(), telemetry.get()) if override.get() else None
-        args = make_args(*selected, overrides, mode)
-        selected_port = port_override(development_port_setting.get())
-        return args + (["--port", str(selected_port)] if selected_port is not None else [])
+        return bridge_arguments(selected, current_overrides(), mode, development_port_setting.get())
+
+    def current_overrides():
+        return (make_overrides(profile.get(), {k:v.get() for k,v in values.items()}, adaptive.get(), telemetry.get())
+                if override.get() else None)
 
     def refresh_server_controls():
         nonlocal last_control_state
@@ -1220,17 +1466,37 @@ def build_panel(root, preferences_path=None):
         tool_label = str(count) if count is not None else "Not inspected"
         if tools_metric.get() != tool_label:
             tools_metric.set(tool_label)
-        controls = (active, stopping, operation_busy, closing, external_listener)
+        running = managed.running()
+        summary = "\n".join(f"{item.label} · {item.port or 'Automatic port'} · {item.bridge.state()[0]}"
+                            for item in running)
+        if running_profiles.get() != summary:
+            running_profiles.set(summary)
+            if summary:
+                running_profiles_label.grid()
+            else:
+                running_profiles_label.grid_remove()
+            schedule_fit()
+        can_cancel = launch_batch is not None and not launch_batch["cancelled"]
+        can_stop_all = (pending_start or can_cancel or restarting is not None or
+                        any(item.bridge.stop_deadline is None for item in running))
+        controls = (active, stopping, operation_busy, closing, external_listener, restarting is not None,
+                    bool(server_profiles), can_cancel, can_stop_all)
         if last_control_state != controls:
             last_control_state = controls
             for button, disabled in ((start_button, active or external_listener or operation_busy or closing),
                                      (stop_button, not active or stopping),
-                                     (restart_button, not active or stopping or operation_busy or closing),
+                                     (restart_button, not active or stopping or operation_busy or closing or restarting is not None),
+                                     (start_all_button, not server_profiles or operation_busy or closing or restarting is not None),
+                                     (cancel_all_button, not can_cancel),
+                                     (stop_all_button, closing or not can_stop_all),
                                      (command_button, operation_busy or closing),
                                      (bulk_install_button, operation_busy or closing)):
                 if button.instate(["disabled"]) != disabled:
                     button.state(["disabled" if disabled else "!disabled"])
             development_port_entry.state(["disabled" if active or operation_busy or closing else "!disabled"])
+            for index, button in enumerate(profile_buttons):
+                button.state(["disabled" if closing or (index != 2 and operation_busy) else "!disabled"])
+            integration_load_button.state(["disabled" if closing or operation_busy or not server_profiles else "!disabled"])
         if shown_page == "Workspace":
             refresh_events()
 
@@ -1246,7 +1512,7 @@ def build_panel(root, preferences_path=None):
             requested = development_port_setting.get()
             def worker():
                 try:
-                    occupied = listener_status(selected, override=requested)[1]
+                    occupied = listener_status(selected, override=requested, snapshot=listener_snapshot)[1]
                 except (OSError, ValueError):
                     occupied = None
                 listener_results.put((selected, requested, occupied))
@@ -1272,35 +1538,40 @@ def build_panel(root, preferences_path=None):
 
     def schedule_process_poll():
         nonlocal process_timer
-        if process_timer is None and manager.active():
-            interval = poll_interval_ms(manager.state()[0])
+        running = managed.running()
+        if process_timer is None and running:
+            interval = min(poll_interval_ms(item.bridge.state()[0]) for item in running)
             process_timer = root.after(interval, poll_process)
 
     def poll_process():
         nonlocal process_timer, restarting, closing
         process_timer = None
-        finished = manager.poll()
+        finished = managed.poll()
         refresh_server_controls()
         if closing:
-            if not manager.active():
+            running = managed.running()
+            if not running:
                 root.destroy()
                 return
-            if manager.active() and manager.stop_deadline is None:
+            if any(item.bridge.stop_deadline is None and item.bridge.process.poll() is None for item in running):
                 closing = False
-                status.set("Shutdown incomplete. Retry Stop for the remaining managed server.")
+                status.set("Shutdown incomplete. Select the remaining profile and retry Stop.")
                 refresh_server_controls()
-        if finished is not None:
-            if restarting:
-                restarting = False
-                start_server()
-                schedule_process_poll()
-                return
-        if manager.active():
-            if restarting and manager.stop_deadline is None:
-                closing = restarting = False
-                status.set("Shutdown did not finish. The managed process remains tracked; retry Stop.")
+        if restarting is not None:
+            if restarting in finished:
+                target = restarting
+                restarting = None
+                if target is manager and not operation_busy:
+                    start_server()
+                else:
+                    status.set("Restart cancelled after switching profiles." if target is not manager else
+                               "Finish the local check before restarting this profile.")
                 refresh_server_controls()
-            schedule_process_poll()
+            elif restarting.stop_deadline is None:
+                restarting = None
+                status.set("Shutdown did not finish. Select the managed profile and retry Stop.")
+                refresh_server_controls()
+        schedule_process_poll()
 
     def start_server():
         if not manager.active() and not external_listener and not operation_busy and not closing:
@@ -1308,15 +1579,32 @@ def build_panel(root, preferences_path=None):
 
     def stop_server(restart=False):
         nonlocal restarting, process_timer
-        if not manager.active() or closing or (restart and operation_busy):
+        if not manager.active() or closing or (restart and (operation_busy or restarting is not None)):
             return
         if manager.stop():
-            restarting = restart
+            if restart:
+                restarting = manager
             if process_timer is not None:
                 root.after_cancel(process_timer)
                 process_timer = None
             refresh_server_controls()
             schedule_process_poll()
+
+    def stop_all_servers():
+        nonlocal restarting, process_timer, launch_epoch
+        if closing or not (pending_start or launch_batch is not None or
+                           restarting is not None or managed.running()):
+            return
+        launch_epoch += 1
+        cancel_launch_batch()
+        restarting = None
+        managed.stop_all()
+        status.set("Shutdown and launch cancellation requested for this panel.")
+        if process_timer is not None:
+            root.after_cancel(process_timer)
+            process_timer = None
+        refresh_server_controls()
+        schedule_process_poll()
 
     review_panel = ttk.Frame(launch)
     review_rows = {}
@@ -1665,9 +1953,11 @@ def build_panel(root, preferences_path=None):
         root.clipboard_append(command)
         status.set("Setup command copied. Run in a local terminal; review command access after installation.")
 
-    def display(result, mode, original_args, original_query=None):
-        nonlocal operation_busy, external_listener
+    def display(result, mode, original_args, original_query, original_launch_epoch):
+        nonlocal operation_busy, external_listener, pending_start
         operation_busy = False
+        if mode == "start":
+            pending_start = False
         for button in operations:
             button.state(["!disabled"])
         try:
@@ -1675,22 +1965,28 @@ def build_panel(root, preferences_path=None):
         except (ValueError, OSError):
             stale = True
         if mode == "start":
-            if stale:
+            if launch_epoch != original_launch_epoch:
+                status.set("Start cancelled by Stop all managed.")
+            elif stale:
                 status.set("Settings changed during validation. Start again.")
-            elif result is None:
-                status.set("Start blocked: invalid configuration or unavailable bridge.")
-            elif not (result.get("tunnelConfigured") is True or result.get("bearerConfigured") is True):
-                status.set("Start blocked: configure authentication first.")
-            elif result.get("portOccupied"):
-                external_listener = True
-                status.set("Start blocked: selected port already has a listener. Stop the existing server manually.")
             else:
                 try:
                     args = arguments("serve")
-                    manager.start(args, operation_directory(args, "serve"))
+                    selected_config = args[args.index("--config") + 1]
+                    if not managed.selects(selected_config):
+                        raise ValueError("Configuration selection changed. Select the profile again.")
+                    name = server_profile_name.get().strip()
+                    saved_profile = server_profiles.get(name)
+                    if (not saved_profile or
+                            managed.config_key(saved_profile["config"]) != managed.config_key(selected_config)):
+                        name = Path(selected_config).name
+                    if result and result.get("portOccupied"):
+                        external_listener = True
+                    start_checked_profile(args, result, name)
                     status.set("Managed launch requested. Watch Workspace session events for reported readiness.")
-                    schedule_process_poll()
-                except (OSError, ValueError):
+                except ValueError as exc:
+                    status.set(str(exc))
+                except OSError:
                     status.set("Launch failed. Check the selected executable and configuration.")
             refresh_server_controls()
             return
@@ -1729,8 +2025,121 @@ def build_panel(root, preferences_path=None):
                 select_page("Diagnostics")
         report.configure(state="disabled")
 
+    def start_checked_profile(args, result, name):
+        if result is None:
+            raise ValueError("Start blocked: invalid configuration or unavailable bridge.")
+        if not (result.get("tunnelConfigured") is True or result.get("bearerConfigured") is True):
+            raise ValueError("Start blocked: configure authentication first.")
+        if result.get("portOccupied"):
+            if any(item.port == result["port"] for item in managed.running()):
+                raise ValueError("Start blocked: another managed profile is using the selected port.")
+            raise ValueError("Start blocked: selected port already has a listener.")
+        selected_config = args[args.index("--config") + 1]
+        if ListenerPortSnapshot.fingerprint(selected_config) != result["configStamp"]:
+            raise ValueError("Configuration changed during validation. Start again.")
+        managed.start(args, operation_directory(args, "serve"), configuration=selected_config,
+                      port=result["port"], tunnel=result["tunnelFingerprint"], label=name)
+        schedule_process_poll()
+
+    def cancel_launch_batch():
+        if launch_batch is None or launch_batch["cancelled"]:
+            return
+        launch_batch["cancelled"] = True
+        launch_batch["pending"].clear()
+        status.set("Cancelling queued launches after the current check.")
+        refresh_server_controls()
+
+    def start_all_profiles():
+        nonlocal launch_batch, operation_busy
+        if operation_busy or closing or restarting is not None or not server_profiles:
+            return
+        try:
+            overrides = current_overrides()
+        except ValueError as exc:
+            status.set(str(exc))
+            return
+        # Each job owns its configuration paths and port. Validation is
+        # serial and leaves the operator's selected settings untouched.
+        pending = deque((name, tuple(fields[key] for key in SERVER_PROFILE_FIELDS))
+                        for name, fields in sorted(server_profiles.items()))
+        launch_batch = run = {"pending": pending, "cancelled": False, "started": 0, "already_running": 0, "failures": []}
+        operation_busy = True
+        for button in operations:
+            button.state(["disabled"])
+
+        def done():
+            nonlocal launch_batch, operation_busy
+            launch_batch = None
+            operation_busy = False
+            for button in operations:
+                button.state(["!disabled"])
+            prefix = "Launch queue cancelled" if run["cancelled"] else "Launch queue complete"
+            amount = len(run["failures"])
+            status.set(f"{prefix} · {run['started']} requested · {run['already_running']} already running · {amount} failed"
+                       + (". See Diagnostics." if amount else "."))
+            if amount:
+                report.configure(state="normal")
+                report.delete("1.0", "end")
+                report.insert("1.0", "\n".join(f"{name} · {reason}" for name, reason in run["failures"]))
+                report.configure(state="disabled")
+            refresh_server_controls()
+
+        def advance():
+            while pending:
+                name, (executable, workspace, selected_config, port) = pending.popleft()
+                if managed.active_for(selected_config):
+                    run["already_running"] += 1
+                    continue
+                status.set(f"Validating profile {name}…")
+                result_queue = queue.Queue(maxsize=1)
+
+                def worker():
+                    try:
+                        locations = checked_locations(executable, workspace, selected_config)
+                        check_args = bridge_arguments(locations, overrides, "validate", port)
+                        serve_args = bridge_arguments(locations, overrides, "serve", port)
+                        result_queue.put((serve_args, run_local_check(check_args, "start"), None))
+                    except ValueError as exc:
+                        result_queue.put((None, None, str(exc)))
+                    except (OSError, RuntimeError):
+                        result_queue.put((None, None, "Could not resolve the profile paths."))
+
+                def receive():
+                    try:
+                        args, result, error = result_queue.get_nowait()
+                    except queue.Empty:
+                        schedule_operation(receive)
+                        return
+                    if run["cancelled"]:
+                        done()
+                        return
+                    if error is None:
+                        try:
+                            start_checked_profile(args, result, name)
+                            run["started"] += 1
+                        except ValueError as exc:
+                            error = str(exc)
+                        except OSError:
+                            error = "Launch failed. Check the selected executable and configuration."
+                    if error is not None:
+                        run["failures"].append((name, error))
+                    refresh_server_controls()
+                    advance()
+
+                try:
+                    threading.Thread(target=worker, daemon=True).start()
+                except RuntimeError:
+                    run["failures"].append((name, "Could not start the validation worker."))
+                    continue
+                schedule_operation(receive)
+                return
+            done()
+
+        refresh_server_controls()
+        advance()
+
     def validate(mode="validate"):
-        nonlocal operation_busy
+        nonlocal operation_busy, pending_start
         if operation_busy:
             return
         try:
@@ -1743,38 +2152,22 @@ def build_panel(root, preferences_path=None):
             return
         status.set("Registering browser helper…" if mode == "register" else "Checking local configuration or archive…")
         original_query = query.get() if mode == "probe" else None
+        original_launch_epoch = launch_epoch
         for button in operations:
             button.state(["disabled"])
         operation_busy = True
+        pending_start = mode == "start"
         refresh_server_controls()
         results = queue.Queue(maxsize=1)
         def worker():
-            result = None
-            try:
-                checked = subprocess.run(args, cwd=operation_directory(args, mode),
-                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                    input=original_query,
-                    encoding="utf-8", errors="replace", timeout=30, check=False,
-                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-                if checked.returncode == 0:
-                    result = ({"registered": True} if mode == "register" else
-                              parse_memory_report(checked.stdout) if mode in ("memory", "storage") else
-                              parse_probe_report(checked.stdout, int(args[args.index("--context-bytes")+1])) if mode == "probe" else
-                              parse_report(checked.stdout))
-                    if mode == "start":
-                        result["portOccupied"] = port_occupied(result.get("port"))
-                    if mode == "storage":
-                        result["workspace_free_bytes"] = shutil.disk_usage(operation_directory(args, mode)).free
-            except (OSError, ValueError, subprocess.TimeoutExpired):
-                result = None
-            results.put(result)
+            results.put(run_local_check(args, mode, original_query))
         def poll():
             try:
                 result = results.get_nowait()
             except queue.Empty:
                 schedule_operation(poll)
                 return
-            display(result, mode, args, original_query)
+            display(result, mode, args, original_query, original_launch_epoch)
         threading.Thread(target=worker, daemon=True).start()
         schedule_operation(poll)
     validate_button = ttk.Button(launch_buttons, text="Validate configuration", command=validate, style="Accent.TButton")
@@ -1787,6 +2180,13 @@ def build_panel(root, preferences_path=None):
     stop_button.pack(side="left", padx=(0, 6))
     restart_button = ttk.Button(server_actions, text="Restart", command=lambda: stop_server(True), style="Toolbar.TButton")
     restart_button.pack(side="left")
+    batch_actions = ttk.Frame(locations)
+    batch_actions.grid(row=11, column=0, columnspan=3, sticky="w")
+    start_all_button = ttk.Button(batch_actions, text="Start all saved profiles", command=start_all_profiles)
+    cancel_all_button = ttk.Button(batch_actions, text="Cancel queued launches", command=cancel_launch_batch)
+    stop_all_button = ttk.Button(batch_actions, text="Stop all managed", command=stop_all_servers)
+    for button in (start_all_button, cancel_all_button, stop_all_button):
+        button.pack(side="left", padx=(0, 8))
     setup_actions = ttk.Frame(launch)
     setup_actions.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(8, 0))
     command_button = ttk.Button(setup_actions, text="Review command access", command=review_commands,
@@ -1827,14 +2227,29 @@ def build_panel(root, preferences_path=None):
     storage_button = ttk.Button(storage_group, text="Refresh storage", command=lambda: validate("storage"))
     storage_button.grid(row=3, column=0, columnspan=3, sticky="w")
     operations = (validate_button, memory_button, register_button, probe_button, storage_button)
+
+    def select_managed_profile(*_):
+        nonlocal manager, external_listener, last_event_revision, last_events
+        if managed.select(config.get()):
+            manager = managed.selected
+            last_event_revision = -1
+            last_events = ()
+        external_listener = False
+        refresh_server_controls()
+
+    for variable in (config, development_port_setting):
+        traces.append((variable, variable.trace_add("write", select_managed_profile)))
     refresh_server_controls()
     listener_timer = root.after(100, check_listener)
     return {"variables": variables, "values": values, "select_page": select_page,
             "save": save_preferences, "close": close, "arguments": arguments,
-            "save_status": save_status, "pages": pages, "manager": manager,
+            "save_status": save_status, "pages": pages, "managed_bridges": managed,
             "start_button": start_button, "stop_button": stop_button, "restart_button": restart_button,
+            "start_all_button": start_all_button, "cancel_all_button": cancel_all_button, "stop_all_button": stop_all_button,
             "status": status, "managed_status": managed_status, "command_button": command_button,
+            "running_profiles": running_profiles,
             "bulk_install_button": bulk_install_button,
+            "server_profile_name": server_profile_name, "profile_buttons": profile_buttons,
             "tool_setup_menu": setup_choices,
             "page_canvas": page_canvas, "page_host": page_host, "storage_button": storage_button,
             "horizontal_scroll": horizontal_scroll,
@@ -1845,6 +2260,9 @@ def build_panel(root, preferences_path=None):
             "page_scroll": page_scroll, "review_rows": review_rows,
             "review_actions": review_actions, "console_text": console_text, "console": console,
             "inventory_table": inventory_table,
+            "integration_button": integration_button, "integration_rows": integration_rows,
+            "integration_profile_combo": integration_profile_combo, "integration_load_button": integration_load_button,
+            "integration_status": integration_status,
             "setup_card": launch,
             "copy_install_button": copy_install_button, "copy_console": copy_console}
 
