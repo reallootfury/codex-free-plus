@@ -28,7 +28,14 @@ fn contains_folded(text:&str,query:&str)->bool{
     false
 }
 
-fn working_value(config: &AppConfig, args: &Value) -> Result<(String, bool), String> {
+fn cached_working_memory(config: &AppConfig, cache: &std::sync::Mutex<crate::memory::WorkingReadCache>) -> std::sync::Arc<crate::memory::Memory> {
+    match cache.lock() {
+        Ok(mut cache) => cache.load(config),
+        Err(_) => std::sync::Arc::new(load_memory(config)),
+    }
+}
+
+fn working_value(config: &AppConfig, args: &Value, cache: &std::sync::Mutex<crate::memory::WorkingReadCache>) -> Result<(String, bool), String> {
     if args.as_object().is_none_or(|object| {
         object.keys().any(|key| !matches!(
             key.as_str(), "scope" | "key" | "plan_only" | "handoff_only" | "value_offset" | "value_sha256" | "output_tokens"
@@ -40,7 +47,7 @@ fn working_value(config: &AppConfig, args: &Value) -> Result<(String, bool), Str
         if handoff_only != true || args.get("key").is_some() || args.get("plan_only").is_some() {
             return Err("Use handoff_only=true without key or plan_only".into());
         }
-        let memory = load_memory(config);
+        let memory = cached_working_memory(config, cache);
         let handoff = memory.handoff.as_ref().ok_or("No saved continuation checkpoint for this project")?;
         // Hash the entire recovery envelope, including the CAS revision and
         // linked keys, so changes to metadata cannot splice different versions.
@@ -48,13 +55,13 @@ fn working_value(config: &AppConfig, args: &Value) -> Result<(String, bool), Str
             "archive_keys":handoff.archive_keys,"handoff_revision":crate::memory::handoff_revision(Some(handoff))}).to_string();
         return crate::memory_archive::value_chunk_in(config, "handoff", &value, "", args, None);
     }
-    let memory = load_memory(config);
+    let memory = cached_working_memory(config, cache);
     if let Some(plan_only) = args.get("plan_only") {
         if plan_only != true || args.get("key").is_some() {
             return Err("Use plan_only=true without key".into());
         }
-        let plan = memory.plan.ok_or("No saved plan for this project")?;
-        let value = serde_json::to_string(&plan).map_err(|error| error.to_string())?;
+        let plan = memory.plan.as_ref().ok_or("No saved plan for this project")?;
+        let value = serde_json::to_string(plan).map_err(|error| error.to_string())?;
         return crate::memory_archive::value_chunk_in(config, "plan", &value, "", args, None);
     }
     let key = args["key"].as_str().ok_or("Working value paging requires an exact key")?;
@@ -238,7 +245,8 @@ impl Tool for Recall {
         }
         if ["key", "plan_only", "handoff_only", "value_offset", "value_sha256"].iter().any(|key| args.get(key).is_some()) {
             let config = config.clone();
-            return match tokio::task::spawn_blocking(move || working_value(&config, &args)).await {
+            let cache = session.working_read_cache.clone();
+            return match tokio::task::spawn_blocking(move || working_value(&config, &args, &cache)).await {
                 Ok(Ok((text, more))) => ToolResult::text(text).with_truncation(more),
                 Ok(Err(error)) => ToolResult::error(error),
                 Err(error) => ToolResult::error(error.to_string()),
@@ -260,10 +268,7 @@ impl Tool for Recall {
             let include_plan=args.get("include_plan").and_then(Value::as_bool)!=Some(false);
             let cache = session.working_read_cache.clone();
             let memory = match tokio::task::spawn_blocking(move || {
-                match cache.lock() {
-                    Ok(mut cache) => cache.load(&config),
-                    Err(_) => std::sync::Arc::new(load_memory(&config)),
-                }
+                cached_working_memory(&config, &cache)
             }).await {
                 Ok(m) => m,
                 Err(e) => return ToolResult::error(e.to_string()),
@@ -273,7 +278,8 @@ impl Tool for Recall {
                 Err(error)=>ToolResult::error(error),
             };
         }
-        let memory = match tokio::task::spawn_blocking(move || load_memory(&config)).await {
+        let cache = session.working_read_cache.clone();
+        let memory = match tokio::task::spawn_blocking(move || cached_working_memory(&config, &cache)).await {
             Ok(m) => m,
             Err(e) => return ToolResult::error(e.to_string()),
         };
