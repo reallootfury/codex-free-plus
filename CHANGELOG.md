@@ -13,6 +13,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   remote connections or history/transcript replication.
   Exact-key manifests additionally support selective reconciliation without
   transferring full values or unrelated notes.
+  Manifest subqueries now share one bounded archive read snapshot, avoiding
+  repeated connection setup and tool dispatch for independent key groups.
 
 - Historical checkpoint recall accepts up to 16 ranked queries in one
   read snapshot, with independent ranking, cursors and bounded output.

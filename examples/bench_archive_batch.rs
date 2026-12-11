@@ -8,6 +8,49 @@ async fn main(){
     let mut cfg=default_config(root.path().to_path_buf());
     cfg.memory.dir=Some(root.path().join("state").to_string_lossy().into_owned());
     let session=SessionState::new();
+    if std::env::args().any(|a|a=="--grouped-manifest"||a=="--grouped-manifest-baseline"){
+        use sha2::{Digest,Sha256};
+        let grouped=std::env::args().any(|a|a=="--grouped-manifest");
+        cfg.output.max_tool_output_tokens=Some(16000);
+        let value=|i:usize|format!("verified evidence {i} ÉTÉ \\ \n").repeat(200);
+        let hashes=(0..256).map(|i|format!("{:x}",Sha256::digest(value(i).as_bytes()))).collect::<Vec<_>>();
+        for start in (0..256).step_by(64){
+            let notes=(start..start+64).map(|i|json!({"key":format!("note-{i:03}"),"value":value(i)})).collect::<Vec<_>>();
+            let r=Remember.call(json!({"scope":"archive","notes":notes}),&cfg,&session).await;
+            assert!(!r.is_error,"{}",r.joined_text());
+        }
+        for round in 0..8{
+            let sets=(0..16).map(|j|(0..8).map(|i|i*32+(round*4+j)%32).collect::<Vec<_>>()).collect::<Vec<_>>();
+            let queries=sets.iter().map(|set|json!({"manifest":true,"keys":set.iter().map(|i|format!("note-{i:03}")).collect::<Vec<_>>(),"limit":8})).collect::<Vec<_>>();
+            let mut pages=Vec::new();
+            if grouped{
+                let r=Recall.call(json!({"scope":"archive","queries":queries}),&cfg,&session).await;
+                assert!(!r.is_error,"{}",r.joined_text());
+                let v:Value=serde_json::from_str(&r.joined_text()).unwrap();
+                pages=v["pages"].as_array().unwrap().clone();
+            }else{
+                for mut q in queries{
+                    q["scope"]="archive".into();
+                    let r=Recall.call(q,&cfg,&session).await;
+                    assert!(!r.is_error,"{}",r.joined_text());
+                    pages.push(serde_json::from_str(&r.joined_text()).unwrap());
+                }
+            }
+            assert_eq!(pages.len(),sets.len());
+            for (page,set) in pages.iter().zip(&sets){
+                assert!(page["next_after_key"].is_null());
+                let notes=page["notes"].as_array().unwrap();
+                assert_eq!(notes.len(),set.len());
+                for (n,&i) in notes.iter().zip(set){
+                    assert_eq!(n["key"],format!("note-{i:03}"));
+                    assert_eq!(n["value_sha256"],hashes[i]);
+                    assert!(n.get("value").is_none());
+                }
+            }
+            std::hint::black_box(pages);
+        }
+        return;
+    }
     if std::env::args().any(|a|a=="--selected-manifest"||a=="--selected-baseline"){
         use sha2::{Digest,Sha256};
         let manifest=std::env::args().any(|a|a=="--selected-manifest");

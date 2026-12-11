@@ -150,6 +150,10 @@ benchmarks:
     exec: ./target/release/examples/bench_archive_batch --selected-baseline
   - name: archive-selected-hashes
     exec: ./target/release/examples/bench_archive_batch --selected-manifest
+  - name: archive-manifest-groups-independent
+    exec: ./target/release/examples/bench_archive_batch --grouped-manifest-baseline
+  - name: archive-manifest-groups-batched
+    exec: ./target/release/examples/bench_archive_batch --grouped-manifest
   - name: archive-write-individual
     exec: ./target/release/examples/bench_archive_write_batch
   - name: archive-write-batch

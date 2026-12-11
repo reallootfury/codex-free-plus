@@ -960,6 +960,11 @@ async fn archive_reconciliation_tools_reject_mixed_scopes_and_stale_guards(){
     let selected=Recall.call(json!({"scope":"archive","manifest":true,"keys":["missing","shared","shared"],"limit":1}),&cfg,&session).await;
     assert!(!selected.is_error,"{}",selected.joined_text());
     assert_eq!(serde_json::from_str::<serde_json::Value>(&selected.joined_text()).unwrap(),manifest);
+    let grouped=Recall.call(json!({"scope":"archive","queries":[{"manifest":true,"keys":["shared"]},{"manifest":true,"keys":["absent"]}]}),&cfg,&session).await;
+    assert!(!grouped.is_error,"{}",grouped.joined_text());
+    let grouped:serde_json::Value=serde_json::from_str(&grouped.joined_text()).unwrap();
+    assert_eq!(grouped["pages"][0],manifest);
+    assert_eq!(grouped["pages"][1]["notes"],json!([]));
     assert!(Recall.call(json!({"scope":"archive","keys":["shared"],"after_key":""}),&cfg,&session).await.is_error);
     let update=Remember.call(json!({"scope":"archive","notes":[{"key":"shared","value":"new"}],"expected_values":{"shared":hash}}),&cfg,&session).await;
     assert!(!update.is_error,"{}",update.joined_text());
