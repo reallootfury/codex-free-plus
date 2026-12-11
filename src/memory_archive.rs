@@ -312,6 +312,12 @@ pub(crate) fn remember_checked_batch(cfg:&AppConfig,raw:&Value,expected:&Value,n
 /// Bounded metadata-only key inventory for explicit peer comparison.
 /// Each cursor page is a new snapshot; guarded imports remain authoritative.
 pub(crate) fn manifest(cfg:&AppConfig,args:&Value)->R<(String,bool)>{
+    let (after,keys,limit)=parse_manifest(args)?;
+    let conn=open(cfg,false)?;
+    manifest_page(cfg,conn.as_ref(),after,keys,limit)
+}
+
+fn parse_manifest(args:&Value)->R<(&str,Option<Vec<&str>>,u64)>{
     if args.as_object().is_none_or(|o|o.keys().any(|k|!matches!(k.as_str(),"scope"|"manifest"|"keys"|"after_key"|"limit"|"output_tokens"))){
         return Err("Archive manifest accepts keys, after_key and limit only".into());
     }
@@ -320,10 +326,14 @@ pub(crate) fn manifest(cfg:&AppConfig,args:&Value)->R<(String,bool)>{
     if after.len()>MAX_KEY||after.contains('\0'){return Err("Invalid archive continuation key".into());}
     let keys=args.get("keys").map(parse_exact_keys).transpose()?;
     let limit=match args.get("limit"){None=>keys.as_ref().map_or(32,|k|k.len() as u64),Some(v)=>v.as_u64().filter(|n|(1..=64).contains(n)).ok_or("Archive limit must be 1..64")?};
+    Ok((after,keys,limit))
+}
+
+fn manifest_page(cfg:&AppConfig,conn:Option<&Connection>,after:&str,keys:Option<Vec<&str>>,limit:u64)->R<(String,bool)>{
     let budget=page_budget(cfg);
     let mut notes=Vec::new();
     let mut used=0u64;
-    if let Some(conn)=open(cfg,false)?{
+    if let Some(conn)=conn{
         let mut values:Vec<rusqlite::types::Value>=vec![after.to_owned().into(),(limit as i64+1).into()];
         let sql=if let Some(keys)=keys{
             let placeholders=(3..keys.len()+3).map(|i|format!("?{i}")).collect::<Vec<_>>().join(",");
@@ -822,7 +832,7 @@ fn batch_in(cfg:&AppConfig,args:&Value,scope:&str)->R<(String,bool)>{
             "context"=>!matches!(k.as_str(),"goal"|"terms"|"limit"|"keys_only"|"include_working"|"include_history"|"include_transcripts"|"transcript_ranked"|"transcript_coverage_ranked"|"transcript_current_only"|"transcript_concept_fallback"|"transcript_stem_fallback"),
             "checkpoints"=>!matches!(k.as_str(),"task"|"checkpoint_id"|"summary_only"|"evidence_key"|"value_offset"|"value_sha256"|"terms"|"limit"|"before_score"|"before_id"),
             "transcript"=>!matches!(k.as_str(),"conversation"|"message_id"|"goal"|"terms"|"query"|"before_message"|"after_message_id"|"limit"|"keys_only"|"value_offset"|"value_sha256"|"capture_status"|"ranked"|"coverage_ranked"|"current_only"|"concept_fallback"|"stem_fallback"|"source_order"|"after_sequence"|"after_ordinal"),
-            _=>!matches!(k.as_str(),"query"|"key"|"keys"|"terms"|"offset"|"after_key"|"limit"|"keys_only"|"value_offset"|"value_sha256"),
+            _=>!matches!(k.as_str(),"query"|"key"|"keys"|"terms"|"offset"|"after_key"|"limit"|"keys_only"|"value_offset"|"value_sha256"|"manifest"),
         })){
             return Err(format!("Each {scope} query must contain only its page filters"));
         }
@@ -869,6 +879,7 @@ fn batch_in(cfg:&AppConfig,args:&Value,scope:&str)->R<(String,bool)>{
                 None=>crate::context_checkpoints::recall_chunk_in(&bounded,q,tx.as_deref()),
             },
             "transcript"=>crate::context_transcripts::recall_in(&bounded,q,tx.as_deref()),
+            _ if q.get("manifest").is_some()=>parse_manifest(q).and_then(|(after,keys,limit)|manifest_page(&bounded,tx.as_deref(),after,keys,limit)),
             _ if q.get("value_offset").is_some()||q.get("value_sha256").is_some()=>recall_value_in(&bounded,q,tx.as_deref()),
             _=>recall_in(&bounded,q,tx.as_deref()),
         }
@@ -1857,6 +1868,31 @@ mod tests{
         let missing:Value=serde_json::from_str(&manifest(&cfg,&json!({"manifest":true,"keys":["missing"]})).unwrap().0).unwrap();
         assert_eq!(missing["notes"],json!([]));
         assert!(missing["next_after_key"].is_null());
+    }
+    #[test]
+    fn manifest_batch_preserves_independent_pages_and_scope_validation(){
+        let (_root,cfg)=fixture();
+        let queries=json!([{"manifest":true,"keys":["c","a","missing","a"],"limit":1},{"manifest":true,"after_key":"a","limit":2},{"manifest":true,"keys":["missing"]}]);
+        let empty:Value=serde_json::from_str(&recall_batch(&cfg,&json!({"queries":queries})).unwrap().0).unwrap();
+        assert_eq!(empty["pages"].as_array().unwrap().len(),3);
+        assert!(empty["pages"].as_array().unwrap().iter().all(|p|p["notes"]==json!([])));
+        for (key,value) in [("a","ÉTÉ"),("b","second"),("c","third")]{remember(&cfg,key,value,"now").unwrap();}
+        let (text,more)=recall_batch(&cfg,&json!({"queries":queries})).unwrap();
+        let batch:Value=serde_json::from_str(&text).unwrap();
+        assert!(more);
+        for (i,q) in queries.as_array().unwrap().iter().enumerate(){
+            let single:Value=serde_json::from_str(&manifest(&cfg,q).unwrap().0).unwrap();
+            assert_eq!(batch["pages"][i],single);
+        }
+        let mixed:Value=serde_json::from_str(&recall_batch(&cfg,&json!({"queries":[{"manifest":true,"keys":["a"]},{"key":"b","value_offset":0}]})).unwrap().0).unwrap();
+        assert_eq!(mixed["pages"][0]["notes"][0]["value_sha256"],crate::util::sha256_hex("ÉTÉ".as_bytes()));
+        assert_eq!(mixed["pages"][1]["value"],"second");
+        for bad in [json!({"manifest":false}),json!({"manifest":true,"query":"a"}),json!({"manifest":true,"keys":[]}),json!({"manifest":true,"value_offset":0})]{
+            assert!(recall_batch(&cfg,&json!({"queries":[{"manifest":true},bad]})).is_err());
+        }
+        for scope in ["context","checkpoints","transcript"]{
+            assert!(batch_in(&cfg,&json!({"queries":[{"manifest":true}]}),scope).is_err());
+        }
     }
     #[test]
     fn archive_manifest_and_checked_transfer_preserve_conflicts_and_replays(){

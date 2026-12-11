@@ -339,6 +339,14 @@ metadata-only. Repeat the same keys with next_after_key for continuation.
 This uses indexed key selection rather than retrieving unrelated records
 or sending entire note bodies to the client.
 
+To compare independent groups under one consistent read snapshot, use
+`{"scope":"archive","queries":[{"manifest":true,"keys":["renderer"]},{"manifest":true,"keys":["build-baseline"]}]}`.
+The existing 16-query limit and shared output budget apply. Each page has
+its own cursor, and full-value chunk requests may share the same batch.
+Follow each page's continuation independently in a subsequent request;
+later requests are new snapshots. This reuses one database connection and
+prepared statement cache without persistent caching or a schema migration.
+
 On the destination, use remember with scope=archive, notes, and
 expected_values: an object mapping every normalized note key to the
 observed destination SHA-256 or the string "none" when absent.
