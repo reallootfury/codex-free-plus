@@ -3,6 +3,14 @@
 Codex Free Plus is an unofficial extension of the Rust Codex Free MCP bridge.
 You use it with your own ChatGPT or Codex access and an authorized local workspace.
 
+**Original project and credit:** [Codex Free](https://github.com/hypnguyen1209/codex-free)
+was created by [hypnguyen1209](https://github.com/hypnguyen1209).
+Thank you for building the original bridge that made this project possible.
+Codex Free Plus is an independently maintained derivative focused on performance,
+durable project context, and cross-platform desktop packaging; it is not an
+official upstream or OpenAI product. The original MIT copyright and license
+are preserved in [LICENSE](LICENSE).
+
 Start with the [Plus installation guide](packaging/INSTALL.md) or [quick start](#quick-start).
 The [upstream Codex Free wiki](https://github.com/hypnguyen1209/codex-free/wiki)
 covers the base bridge and its configuration.
