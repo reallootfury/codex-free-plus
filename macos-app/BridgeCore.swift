@@ -281,6 +281,7 @@ struct BridgeReport: Codable, Equatable {
     let bearerConfigured: Bool
     let executionMode: String
     let allowedCommands: Int
+    let readOnlyRootCount: Int?
     let profile: String
     let scanSlots: Int
     let batchJobs: Int

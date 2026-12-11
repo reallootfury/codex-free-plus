@@ -971,6 +971,7 @@ pub struct AppConfig {
     // Request-local only; never populated by persisted configuration.
     pub(crate) inspection_snapshots: Option<std::sync::Arc<crate::tools::project_context::SharedSnapshots>>,
     pub work_dir: std::path::PathBuf,
+    pub(crate) read_only_roots: Vec<crate::safe_path::ReadOnlyRoot>,
     pub multi_project: bool,
     pub project_clone_dir: std::path::PathBuf,
     pub project_catalog: ProjectCatalogConfig,
@@ -1009,6 +1010,12 @@ pub struct AppConfig {
     /// Directory where gateway-mode servers write their auto-generated SKILL.md,
     /// added to skill discovery. Set at startup, not from the config file.
     pub generated_skills_dir: Option<std::path::PathBuf>,
+}
+
+impl AppConfig {
+    pub fn read_only_root_count(&self) -> usize {
+        self.read_only_roots.len()
+    }
 }
 
 /// Explicit bounds for optional analysis acceleration. Defaults retain the

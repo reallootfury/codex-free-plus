@@ -196,6 +196,7 @@ fn run(mut cli: Cli) -> anyhow::Result<()> {
             "bearerConfigured": bearer_configured,
             "executionMode": env.exec.mode,
             "allowedCommands": config.allowed_commands.len(),
+            "readOnlyRootCount": config.read_only_root_count(),
             "profile": config.performance.workload_profile,
             "scanSlots": config.scan_scheduler.slots(),
             "batchJobs": config.performance.batch_jobs,
