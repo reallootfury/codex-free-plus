@@ -116,6 +116,20 @@ PANEL_PALETTES = {
                  hover="#F5F5F5", selected="#333333", on_accent="#181818",
                  strong="#858585", inset="#1D1D1D", canvas="#191919"),
 }
+INVENTORY_COLORS = {
+    "Light": dict(ready="#17652D", missing="#A12525", attention="#805500"),
+    "Dark": dict(ready="#84DB99", missing="#FF9292", attention="#F4CB70"),
+}
+
+
+def inventory_status(row):
+    if row["availability"] == "Not found":
+        return "missing"
+    if row["availability"] == "Found on PATH" and row["permission"] == "Allowed":
+        return "ready"
+    return "attention"
+
+
 PAGE_INSET, SECTION_GAP, CARD_INSET, SIDEBAR_WIDTH, SIDEBAR_INSET = 24, 16, 16, 224, 12
 PAGE_TITLES = {
     "Workspace": ("Engineering workspace", "Local bridge and resource management"),
@@ -1324,6 +1338,13 @@ def build_panel(root, preferences_path=None):
     inventory_scroll.pack(side="right", fill="y")
     inventory_table.pack(side="left", fill="both", expand=True)
 
+    def apply_inventory_colors(*_):
+        for tag, color in INVENTORY_COLORS[appearance.get()].items():
+            inventory_table.tag_configure(tag, foreground=color)
+
+    traces.append((appearance, appearance.trace_add("write", apply_inventory_colors)))
+    apply_inventory_colors()
+
     def clear_inventory(*_):
         inventory_panel.grid_remove()
         inventory_table.delete(*inventory_table.get_children())
@@ -1334,7 +1355,8 @@ def build_panel(root, preferences_path=None):
     def show_inventory(result):
         clear_inventory()
         for row in inventory_rows(result):
-            inventory_table.insert("", "end", values=(row["command"], row["availability"], row["permission"]))
+            inventory_table.insert("", "end", values=(row["command"], row["availability"], row["permission"]),
+                                   tags=(inventory_status(row),))
         inventory_summary.set(f"{len(result['installed_candidates'])} found · "
                               f"{len(result['missing_candidates'])} missing · "
                               f"{len(result['unverified_candidates'])} unverified. Selected file and local PATH only.")
