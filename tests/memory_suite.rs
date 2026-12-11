@@ -767,6 +767,34 @@ async fn ordinary_recall_preserves_checkpoint_and_explicit_recovery_under_budget
 }
 
 #[tokio::test]
+async fn working_recall_all_modes_observe_same_size_replacements_and_project_scope() {
+    let root = TempDir::new().unwrap();
+    let cfg = make_config(&root);
+    let session = SessionState::new();
+    assert!(remember(&cfg, "marker", "first", NOW).ok);
+    let before = Recall.call(json!({"key":"marker"}), &cfg, &session).await;
+    assert!(!before.is_error);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&before.joined_text()).unwrap()["value"], "first");
+    let original_len = std::fs::metadata(memory_path(&cfg)).unwrap().len();
+    assert!(remember(&cfg, "marker", "other", NOW).ok);
+    assert_eq!(std::fs::metadata(memory_path(&cfg)).unwrap().len(), original_len);
+    let ordinary = Recall.call(json!({}), &cfg, &session).await;
+    assert!(!ordinary.is_error && ordinary.joined_text().contains("marker: other"));
+    let filtered = Recall.call(json!({"query":"marker","include_plan":false}), &cfg, &session).await;
+    assert!(!filtered.is_error && filtered.joined_text().contains("marker: other"));
+    let exact = Recall.call(json!({"key":"marker"}), &cfg, &session).await;
+    assert!(!exact.is_error);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&exact.joined_text()).unwrap()["value"], "other");
+    let mut wrong = cfg.clone();
+    wrong.work_dir = root.path().join("other-work");
+    assert!(Recall.call(json!({"key":"marker"}), &wrong, &session).await.is_error);
+    assert_eq!(Recall.call(json!({}), &wrong, &session).await.joined_text(), NOTHING_REMEMBERED);
+    std::fs::remove_file(memory_path(&cfg)).unwrap();
+    assert!(Recall.call(json!({"key":"marker"}), &cfg, &session).await.is_error);
+    assert_eq!(Recall.call(json!({}), &cfg, &session).await.joined_text(), NOTHING_REMEMBERED);
+}
+
+#[tokio::test]
 async fn working_handoff_pages_recover_full_checkpoint_and_reject_changed_versions() {
     use codex_free::memory::{handoff_revision, save_handoff_checked};
     let root = TempDir::new().unwrap();

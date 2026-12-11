@@ -85,6 +85,14 @@ skipping it. `next_offset=none` means every matching key was represented, not
 that all values were returned. Offset paging reflects a fresh working-memory
 snapshot per call; changes between calls may reorder results.
 
+All read-only working recall modes (filtered, ordinary, exact note, plan,
+and handoff) share a single session-local parsed snapshot for well-typed
+documents up to 64 KiB of serialized input. Every request still reads the
+current file and checks its exact bytes, path, and project root before reuse.
+Same-size replacements, malformed files, and missing files cannot return a
+stale cached snapshot. Writes retain their independent locked load path;
+output budgets and version-checked continuation semantics are unchanged.
+
 Ordinary working recall also checks the effective mirrored JSON budget.
 When the entire state fits, its historical text format is unchanged.
 Otherwise it retains the complete continuation checkpoint and revision,
