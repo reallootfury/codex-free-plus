@@ -148,7 +148,22 @@ final class BridgeController: ObservableObject {
                               running: active || externalListener)
     }
 
-    func reviewCommands(profile: String = "performance", tools: [String] = [], expected: BrewProvisionPlan? = nil) {
+    var bulkInstallBlocker: String? {
+        commandBulkInstallBlocker(busy: commandReviewBusy || maintenanceBusy, running: active || externalListener)
+    }
+
+    func installAllMissingTools() {
+        if let blocker = bulkInstallBlocker {
+            commandReview = blocker
+            return
+        }
+        // A fresh complete performance-profile plan, not the last targeted row.
+        // The exact packages still require native confirmation and revalidation.
+        reviewCommands(confirmBulk: true)
+    }
+
+    func reviewCommands(profile: String = "performance", tools: [String] = [], expected: BrewProvisionPlan? = nil,
+                        confirmBulk: Bool = false) {
         guard !commandReviewBusy, !maintenanceBusy else { return }
         let selected = configuration
         guard selected.hasPrefix("/"), !selected.contains("\0"),
@@ -206,16 +221,16 @@ final class BridgeController: ObservableObject {
                 commandReview += "\nStop the running bridge or resolve the occupied port before installing."
                 return
             }
-            guard let expected else {
-                commandReview += "\nReview the packages below and click Install missing tools."
+            guard expected != nil || (confirmBulk && profile == "performance" && tools.isEmpty && plan.selected == nil) else {
+                commandReview += "\nUse Install all missing tools for the full profile, or Install reviewed package for a targeted plan."
                 return
             }
-            guard expected == plan else {
+            guard expected == nil || expected == plan else {
                 commandReview += "\nInstallation plan changed; review the updated list before installing."
                 return
             }
             let alert = NSAlert()
-            alert.messageText = "Install missing developer tools?"
+            alert.messageText = confirmBulk ? "Install all supported missing tools?" : "Install reviewed developer tools?"
             alert.informativeText = plan.packages.joined(separator: ", ") + "\n\n" +
                 step.joined(separator: " ") +
                 "\n\nHomebrew may install or update dependencies. This does not grant command permissions."
@@ -950,12 +965,21 @@ struct MainView: View {
                         Button(controller.commandReviewBusy ? "Reviewing…" : "Review command access") {
                             controller.reviewCommands()
                         }.disabled(controller.commandReviewBusy || controller.maintenanceBusy)
-                        Button("Install missing tools") { controller.installReviewedTools() }
+                        Button("Install all missing tools…") { controller.installAllMissingTools() }
                             .buttonStyle(.borderedProminent)
-                            .disabled(controller.installBlocker != nil)
+                            .disabled(controller.bulkInstallBlocker != nil)
                     }
-                    if let blocker = controller.installBlocker {
+                    if let blocker = controller.bulkInstallBlocker {
                         Text(blocker).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text("Install all reviews every supported missing package in the performance profile. Unsupported commands need manual setup.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if controller.commandPlan?.selected != nil {
+                        Button("Install reviewed package…") { controller.installReviewedTools() }
+                            .disabled(controller.installBlocker != nil)
+                        if let blocker = controller.installBlocker {
+                            Text(blocker).font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                     Menu("Copy tool setup") {
                         ForEach(["essential", "build", "performance"], id: \.self) { profile in
