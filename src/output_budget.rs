@@ -411,13 +411,24 @@ fn utf16_prefix_end(text: &str, max_units: usize) -> (usize, usize) {
     }
     let mut used = 0usize;
     let mut end = 0usize;
-    for (index, character) in text.char_indices() {
+    // A complete UTF-8 block always costs at most its byte length in
+    // UTF-16 units. Skip such blocks with the existing SIMD accounting,
+    // then resolve the final boundary character by character.
+    const BLOCK: usize = 4096;
+    while max_units - used >= BLOCK && text.len() - end >= BLOCK {
+        let mut next = end + BLOCK;
+        while !text.is_char_boundary(next) { next -= 1; }
+        used += utf16_units(&text[end..next]);
+        end = next;
+    }
+    let base = end;
+    for (index, character) in text[base..].char_indices() {
         let units = character.len_utf16();
         if used.saturating_add(units) > max_units {
             break;
         }
         used += units;
-        end = index + character.len_utf8();
+        end = base + index + character.len_utf8();
     }
     (end, used)
 }
@@ -470,7 +481,14 @@ fn utf16_suffix_start(text: &str, max_units: usize) -> (usize, usize) {
     }
     let mut used = 0usize;
     let mut start = text.len();
-    for (index, character) in text.char_indices().rev() {
+    const BLOCK: usize = 4096;
+    while max_units - used >= BLOCK && start >= BLOCK {
+        let mut next = start - BLOCK;
+        while !text.is_char_boundary(next) { next += 1; }
+        used += utf16_units(&text[next..start]);
+        start = next;
+    }
+    for (index, character) in text[..start].char_indices().rev() {
         let units = character.len_utf16();
         if used.saturating_add(units) > max_units {
             break;
@@ -479,6 +497,35 @@ fn utf16_suffix_start(text: &str, max_units: usize) -> (usize, usize) {
         start = index;
     }
     (start, used)
+}
+
+#[cfg(test)]
+#[test]
+fn block_utf16_boundaries_match_scalar_reference() {
+    let cases = [
+        "a".repeat(16385),
+        "a".repeat(4095) + &"🦀é漢\n".repeat(2500),
+        "🦀".repeat(8193),
+        "é".repeat(8193) + "x",
+        "é\t漢🦀".repeat(4200) + &"x".repeat(4095),
+    ];
+    for text in cases {
+        let total = text.encode_utf16().count();
+        for budget in (0..=32).chain([4093,4094,4095,4096,4097,4098,4099,8191,8192,8193,12288,total.saturating_sub(1),total,total+1,usize::MAX]) {
+            let mut prefix = (0,0);
+            for (i,c) in text.char_indices() {
+                if prefix.1 + c.len_utf16() > budget { break; }
+                prefix = (i+c.len_utf8(),prefix.1+c.len_utf16());
+            }
+            let mut suffix = (text.len(),0);
+            for (i,c) in text.char_indices().rev() {
+                if suffix.1 + c.len_utf16() > budget { break; }
+                suffix = (i,suffix.1+c.len_utf16());
+            }
+            assert_eq!(utf16_prefix_end(&text,budget),prefix,"prefix budget {budget}");
+            assert_eq!(utf16_suffix_start(&text,budget),suffix,"suffix budget {budget}");
+        }
+    }
 }
 
 #[derive(Debug, Default)]
