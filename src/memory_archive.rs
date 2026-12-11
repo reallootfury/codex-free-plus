@@ -312,9 +312,65 @@ pub(crate) fn remember_checked_batch(cfg:&AppConfig,raw:&Value,expected:&Value,n
 /// Bounded metadata-only key inventory for explicit peer comparison.
 /// Each cursor page is a new snapshot; guarded imports remain authoritative.
 pub(crate) fn manifest(cfg:&AppConfig,args:&Value)->R<(String,bool)>{
+    if args.get("known_values").is_some(){
+        let known=parse_known_values(args)?;
+        let conn=open(cfg,false)?;
+        return compare_manifest_page(cfg,conn.as_ref(),known);
+    }
     let (after,keys,limit)=parse_manifest(args)?;
     let conn=open(cfg,false)?;
     manifest_page(cfg,conn.as_ref(),after,keys,limit)
+}
+
+// A comparison is deliberately all-or-error: omitting a difference because
+// of pagination could make a caller incorrectly treat a peer as synchronized.
+fn parse_known_values(args:&Value)->R<std::collections::BTreeMap<&str,&str>>{
+    if args["manifest"]!=true||args.as_object().is_none_or(|o|o.keys().any(|k|!matches!(k.as_str(),"scope"|"manifest"|"known_values"|"output_tokens"))){
+        return Err("known_values requires manifest=true without other page filters".into());
+    }
+    let raw=args["known_values"].as_object().ok_or("known_values must be an object")?;
+    if !(1..=64).contains(&raw.len()){return Err("known_values must contain 1..64 exact keys".into());}
+    let mut known=std::collections::BTreeMap::new();
+    for (key,hash) in raw{
+        if validate_note(key,"")?!=key{return Err("known_values keys must be normalized exact keys".into());}
+        let hash=hash.as_str().ok_or("known_values must contain string hashes")?;
+        if hash!="none"&&(hash.len()!=64||!hash.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))){
+            return Err("known_values must contain none or lowercase SHA-256 digests".into());
+        }
+        known.insert(key.as_str(),hash);
+    }
+    Ok(known)
+}
+
+fn compare_manifest_page(cfg:&AppConfig,conn:Option<&Connection>,mut known:std::collections::BTreeMap<&str,&str>)->R<(String,bool)>{
+    // One indexed SELECT sees all selected existing values in one snapshot.
+    // Consume observed keys; remaining keys are absent. Equal values never
+    // allocate an entry in the response map.
+    let compared=known.len();
+    let mut differences=std::collections::BTreeMap::new();
+    if let Some(conn)=conn{
+        let placeholders=std::iter::repeat_n("?",known.len()).collect::<Vec<_>>().join(",");
+        let sql=format!("SELECT key,value,updated_at FROM archive_notes WHERE key IN ({placeholders})");
+        let mut stmt=conn.prepare_cached(&sql).map_err(err)?;
+        let mut rows=stmt.query(rusqlite::params_from_iter(known.keys().copied())).map_err(err)?;
+        while let Some(row)=rows.next().map_err(err)?{
+            let key=row.get_ref(0).map_err(err)?.as_str().map_err(err)?;
+            let value=row.get_ref(1).map_err(err)?.as_str().map_err(err)?;
+            let time=row.get_ref(2).map_err(err)?.as_str().map_err(err)?;
+            if validate_note(key,value)?!=key||time.len()>128{return Err("Invalid stored archive record".into());}
+            let (key,expected)=known.remove_entry(key).ok_or("Unexpected archive comparison key")?;
+            let hash=crate::util::sha256_hex(value.as_bytes());
+            if hash!=expected{differences.insert(key,hash);}
+        }
+    }
+    for (key,expected) in known{
+        if expected!="none"{differences.insert(key,"none".to_owned());}
+    }
+    let text=serde_json::json!({"scope":"archive","compared":compared,"unchanged":compared-differences.len(),"differences":differences}).to_string();
+    if json_payload_bytes(&text)>page_budget(cfg){
+        return Err("Archive comparison exceeds output budget; retry with fewer known_values or a larger permitted budget".into());
+    }
+    Ok((text,false))
 }
 
 fn parse_manifest(args:&Value)->R<(&str,Option<Vec<&str>>,u64)>{
@@ -832,7 +888,7 @@ fn batch_in(cfg:&AppConfig,args:&Value,scope:&str)->R<(String,bool)>{
             "context"=>!matches!(k.as_str(),"goal"|"terms"|"limit"|"keys_only"|"include_working"|"include_history"|"include_transcripts"|"transcript_ranked"|"transcript_coverage_ranked"|"transcript_current_only"|"transcript_concept_fallback"|"transcript_stem_fallback"),
             "checkpoints"=>!matches!(k.as_str(),"task"|"checkpoint_id"|"summary_only"|"evidence_key"|"value_offset"|"value_sha256"|"terms"|"limit"|"before_score"|"before_id"),
             "transcript"=>!matches!(k.as_str(),"conversation"|"message_id"|"goal"|"terms"|"query"|"before_message"|"after_message_id"|"limit"|"keys_only"|"value_offset"|"value_sha256"|"capture_status"|"ranked"|"coverage_ranked"|"current_only"|"concept_fallback"|"stem_fallback"|"source_order"|"after_sequence"|"after_ordinal"),
-            _=>!matches!(k.as_str(),"query"|"key"|"keys"|"terms"|"offset"|"after_key"|"limit"|"keys_only"|"value_offset"|"value_sha256"|"manifest"),
+            _=>!matches!(k.as_str(),"query"|"key"|"keys"|"terms"|"offset"|"after_key"|"limit"|"keys_only"|"value_offset"|"value_sha256"|"manifest"|"known_values"),
         })){
             return Err(format!("Each {scope} query must contain only its page filters"));
         }
@@ -879,6 +935,7 @@ fn batch_in(cfg:&AppConfig,args:&Value,scope:&str)->R<(String,bool)>{
                 None=>crate::context_checkpoints::recall_chunk_in(&bounded,q,tx.as_deref()),
             },
             "transcript"=>crate::context_transcripts::recall_in(&bounded,q,tx.as_deref()),
+            _ if q.get("known_values").is_some()=>parse_known_values(q).and_then(|known|compare_manifest_page(&bounded,tx.as_deref(),known)),
             _ if q.get("manifest").is_some()=>parse_manifest(q).and_then(|(after,keys,limit)|manifest_page(&bounded,tx.as_deref(),after,keys,limit)),
             _ if q.get("value_offset").is_some()||q.get("value_sha256").is_some()=>recall_value_in(&bounded,q,tx.as_deref()),
             _=>recall_in(&bounded,q,tx.as_deref()),

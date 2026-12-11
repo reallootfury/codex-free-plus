@@ -355,6 +355,21 @@ Follow each page's continuation independently in a subsequent request;
 later requests are new snapshots. This reuses one database connection and
 prepared statement cache without persistent caching or a schema migration.
 
+When a peer already has exact hashes, send
+`{"scope":"archive","manifest":true,"known_values":{"renderer":"none"}}`.
+`known_values` accepts 1..64 normalized exact keys mapped to lowercase
+SHA-256 hashes or "none" for a key absent at the peer. The result contains
+`compared`, `unchanged`, and a `differences` map of only differing local
+hashes ("none" means absent locally). An omitted requested key is equal to
+its supplied baseline, including absence on both peers. No values or
+timestamps are returned. This comparison uses a single read snapshot,
+supports archive query batches, and is all-or-error: if its result exceeds
+the permitted budget, retry with fewer keys, never assume a truncated
+receipt proves equality. It cannot be combined with cursor/page filters.
+Use actual observed local hashes as destination guards when explicitly
+transferring selected values; differences do not authorize overwrites or
+deletions. There is no automatic peer connection or background transfer.
+
 On the destination, use remember with scope=archive, notes, and
 expected_values: an object mapping every normalized note key to the
 observed destination SHA-256 or the string "none" when absent.
