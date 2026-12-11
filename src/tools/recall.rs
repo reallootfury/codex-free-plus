@@ -28,7 +28,14 @@ fn contains_folded(text:&str,query:&str)->bool{
     false
 }
 
-fn working_value(config: &AppConfig, args: &Value) -> Result<(String, bool), String> {
+fn cached_working_memory(config: &AppConfig, cache: &std::sync::Mutex<crate::memory::WorkingReadCache>) -> std::sync::Arc<crate::memory::Memory> {
+    match cache.lock() {
+        Ok(mut cache) => cache.load(config),
+        Err(_) => std::sync::Arc::new(load_memory(config)),
+    }
+}
+
+fn working_value(config: &AppConfig, args: &Value, cache: &std::sync::Mutex<crate::memory::WorkingReadCache>) -> Result<(String, bool), String> {
     if args.as_object().is_none_or(|object| {
         object.keys().any(|key| !matches!(
             key.as_str(), "scope" | "key" | "plan_only" | "handoff_only" | "value_offset" | "value_sha256" | "output_tokens"
@@ -40,7 +47,7 @@ fn working_value(config: &AppConfig, args: &Value) -> Result<(String, bool), Str
         if handoff_only != true || args.get("key").is_some() || args.get("plan_only").is_some() {
             return Err("Use handoff_only=true without key or plan_only".into());
         }
-        let memory = load_memory(config);
+        let memory = cached_working_memory(config, cache);
         let handoff = memory.handoff.as_ref().ok_or("No saved continuation checkpoint for this project")?;
         // Hash the entire recovery envelope, including the CAS revision and
         // linked keys, so changes to metadata cannot splice different versions.
@@ -48,13 +55,13 @@ fn working_value(config: &AppConfig, args: &Value) -> Result<(String, bool), Str
             "archive_keys":handoff.archive_keys,"handoff_revision":crate::memory::handoff_revision(Some(handoff))}).to_string();
         return crate::memory_archive::value_chunk_in(config, "handoff", &value, "", args, None);
     }
-    let memory = load_memory(config);
+    let memory = cached_working_memory(config, cache);
     if let Some(plan_only) = args.get("plan_only") {
         if plan_only != true || args.get("key").is_some() {
             return Err("Use plan_only=true without key".into());
         }
-        let plan = memory.plan.ok_or("No saved plan for this project")?;
-        let value = serde_json::to_string(&plan).map_err(|error| error.to_string())?;
+        let plan = memory.plan.as_ref().ok_or("No saved plan for this project")?;
+        let value = serde_json::to_string(plan).map_err(|error| error.to_string())?;
         return crate::memory_archive::value_chunk_in(config, "plan", &value, "", args, None);
     }
     let key = args["key"].as_str().ok_or("Working value paging requires an exact key")?;
@@ -74,8 +81,12 @@ impl Tool for Recall {
     }
 
     fn input_schema(&self) -> Value {
-        let mut batch_schema=json!({"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"query":{"type":"string"},"key":{"type":"string"},"keys":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"string"}},"terms":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string"}},"goal":{"type":"string"},"include_history":{"type":"boolean"},"include_transcripts":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"after_key":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":64},"keys_only":{"type":"boolean"},"task":{"type":"string"},"checkpoint_id":{"type":"integer","minimum":1,"maximum":9007199254740991u64},"summary_only":{"type":"boolean"},"evidence_key":{"type":"string"},"value_offset":{"type":"integer","minimum":0},"value_sha256":{"type":"string"}},"additionalProperties":false},"description":"Archive, context, transcript or checkpoints scope: 1..16 queries in one read snapshot. Archive accepts page filters or exact key with value_offset and continuation hash. Context accepts goal or terms with optional include_history, include_transcripts, limit and keys_only. Checkpoints batches only exact summary/frozen evidence chunks. Transcript accepts independent searches, exact conversation/message_id chunks or capture_status=true with conversation. Pages follow input order and share the output budget."});
+        let mut batch_schema=json!({"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"query":{"type":"string"},"key":{"type":"string"},"keys":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"string"}},"terms":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string"}},"goal":{"type":"string"},"include_history":{"type":"boolean"},"include_transcripts":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"after_key":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":64},"keys_only":{"type":"boolean"},"task":{"type":"string"},"checkpoint_id":{"type":"integer","minimum":1,"maximum":9007199254740991u64},"summary_only":{"type":"boolean"},"evidence_key":{"type":"string"},"value_offset":{"type":"integer","minimum":0},"value_sha256":{"type":"string"}},"additionalProperties":false},"description":"Archive, context, transcript or checkpoints scope: 1..16 queries in one read snapshot. Archive accepts page filters or exact key with value_offset and continuation hash. Context accepts goal or terms with optional include_history, include_transcripts, limit and keys_only. Checkpoints accepts exact summary/frozen evidence chunks or ranked terms with limit and paired before_score/before_id. Transcript accepts independent searches, exact conversation/message_id chunks or capture_status=true with conversation. Pages follow input order and share the output budget."});
         let properties=batch_schema["items"]["properties"].as_object_mut().expect("static batch properties");
+        properties.insert("manifest".into(),json!({"type":"boolean","description":"Archive queries only: true requests a hash-only manifest page; optional exact keys, after_key and limit."}));
+        properties.insert("known_values".into(),json!({"type":"object","minProperties":1,"maxProperties":64,"additionalProperties":{"type":"string"},"description":"Archive manifest=true only: exact normalized keys mapped to observed SHA-256 or none; returns only differences, all-or-error. No other page filters."}));
+        properties.insert("before_score".into(),json!({"type":"integer","minimum":1,"maximum":40}));
+        properties.insert("before_id".into(),json!({"type":"integer","minimum":1,"maximum":9007199254740991u64}));
         properties.insert("after_message_id".into(), json!({"type":"string"}));
         for key in ["include_working","current_only","concept_fallback","coverage_ranked","stem_fallback","transcript_current_only","transcript_concept_fallback","transcript_coverage_ranked","transcript_stem_fallback"]{
             properties.insert(key.into(),json!({"type":"boolean"}));
@@ -105,7 +116,7 @@ impl Tool for Recall {
                 "before_message":{"type":"integer","minimum":1,"maximum":9007199254740991u64,"description":"Transcript scope only: exclusive record cursor, from next_before_message."},
                 "key":{"type":"string","description":"Exact case-sensitive working or archive note key. Working returns lossless value chunks. Do not combine with query or keys."},
                 "keys":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"string"},"description":"Batch exact archive keys in one read snapshot. Missing keys are omitted, duplicates collapse, results are sorted and paged. Do not combine with key or query."},
-                "after_key":{"type":"string","description":"Archive-only unfiltered indexed cursor. Use empty string for the first page, then next_after_key until null. Do not combine with query, key, keys or offset."},
+                "after_key":{"type":"string","description":"Archive-only indexed cursor. Use empty string for the first page, then next_after_key until null. Do not combine with query, key or offset; keys is allowed only with manifest=true."},
                 "terms":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string"},"description":"Ranked lexical search in archive, checkpoints or context scope; 1..8 literal phrases, each >=3 Unicode characters and <=128 UTF-8 bytes. Checkpoints returns historical match metadata; context returns current heads and archive notes. Cannot combine with query, key, keys or after_key."},
                 "goal":{"type":"string","description":"Context, transcript, semantic or hybrid scope: concise goal, up to 4096 UTF-8 bytes. Quote exact identifiers; cannot combine with terms."},
                 "include_history":{"type":"boolean","description":"Context scope only: also return up to eight historical revision metadata matches under the shared output budget."},
@@ -124,6 +135,8 @@ impl Tool for Recall {
             "additionalProperties": false
         });
         let properties=schema["properties"].as_object_mut().expect("static properties");
+        properties.insert("manifest".into(),json!({"type":"boolean","description":"Archive only: true returns a metadata-only cursor page including value SHA-256. Optional keys selects 1..64 exact note keys; repeat the same keys with next_after_key for subsequent pages."}));
+        properties.insert("known_values".into(),json!({"type":"object","minProperties":1,"maxProperties":64,"additionalProperties":{"type":"string"},"description":"Archive manifest=true only: map 1..64 exact normalized keys to a lowercase SHA-256 or none. Returns compared/unchanged counts and only differing local hashes (none for absent). All-or-error; no other page filters."}));
         properties.insert("after_message_id".into(), json!({"type":"string","description":"Transcript scope with exact conversation. Browse exclusively after this exact message ID in ascending archive capture order. Follow next_after_message_id until null. External chronology and reply relationships are unverified."}));
         properties.insert("include_working".into(), json!({"type":"boolean","description":"Context scope only: include matching working notes under the shared output budget. Default false."}));
         properties.insert("plan_only".into(), json!({"type":"boolean","description":"Working scope: true returns the saved plan as lossless UTF-8 chunks of JSON. Use without key or list filters."}));
@@ -145,7 +158,16 @@ impl Tool for Recall {
         }))
     }
 
-    async fn call(&self, args: Value, config: &AppConfig, _session: &SessionState) -> ToolResult {
+    async fn call(&self, args: Value, config: &AppConfig, session: &SessionState) -> ToolResult {
+        if args.get("manifest").is_some()||args.get("known_values").is_some(){
+            if args["scope"]!="archive"{return ToolResult::error("manifest requires scope=archive");}
+            let config=config.clone();
+            return match tokio::task::spawn_blocking(move || crate::memory_archive::manifest(&config,&args)).await{
+                Ok(Ok((text,more)))=>ToolResult::text(text).with_truncation(more),
+                Ok(Err(e))=>ToolResult::error(e),
+                Err(e)=>ToolResult::error(e.to_string()),
+            };
+        }
         if args.get("handoff_only").is_some() && args.get("scope").is_some_and(|scope| scope != "working") {
             return ToolResult::error("handoff_only requires scope=working");
         }
@@ -225,7 +247,8 @@ impl Tool for Recall {
         }
         if ["key", "plan_only", "handoff_only", "value_offset", "value_sha256"].iter().any(|key| args.get(key).is_some()) {
             let config = config.clone();
-            return match tokio::task::spawn_blocking(move || working_value(&config, &args)).await {
+            let cache = session.working_read_cache.clone();
+            return match tokio::task::spawn_blocking(move || working_value(&config, &args, &cache)).await {
                 Ok(Ok((text, more))) => ToolResult::text(text).with_truncation(more),
                 Ok(Err(error)) => ToolResult::error(error),
                 Err(error) => ToolResult::error(error.to_string()),
@@ -234,15 +257,10 @@ impl Tool for Recall {
         if ["keys","after_key","terms","queries"].iter().any(|k|args.get(k).is_some()){return ToolResult::error("Batch exact keys, cursor browsing, ranked terms and batch queries require scope=archive");}
         let ceiling=crate::memory_archive::page_budget(config);
         let config = config.clone();
-        let mut memory = match tokio::task::spawn_blocking(move || load_memory(&config)).await {
-            Ok(m) => m,
-            Err(e) => return ToolResult::error(e.to_string()),
-        };
         let paging=["query","offset","limit","keys_only","include_plan"].iter().any(|key|args.get(key).is_some());
         if paging{
             // A filtered/key-only request must not disclose the separate
             // continuation summary. Ordinary recall restores it.
-            memory.handoff=None;
             let query=args.get("query").and_then(Value::as_str).unwrap_or("").to_lowercase();
             let offset=args.get("offset").and_then(Value::as_u64).unwrap_or(0);
             let limit=args.get("limit").and_then(Value::as_u64).unwrap_or(32);
@@ -250,11 +268,23 @@ impl Tool for Recall {
             let keys_only=args.get("keys_only").and_then(Value::as_bool)==Some(true);
             let start_requested=usize::try_from(offset).unwrap_or(usize::MAX);
             let include_plan=args.get("include_plan").and_then(Value::as_bool)!=Some(false);
-            return match render_working_page(memory,&query,start_requested,limit as usize,keys_only,include_plan,ceiling){
+            let cache = session.working_read_cache.clone();
+            let memory = match tokio::task::spawn_blocking(move || {
+                cached_working_memory(&config, &cache)
+            }).await {
+                Ok(m) => m,
+                Err(e) => return ToolResult::error(e.to_string()),
+            };
+            return match render_working_page(&memory,&query,start_requested,limit as usize,keys_only,include_plan,ceiling){
                 Ok((text,more))=>ToolResult::text(text).with_truncation(more),
                 Err(error)=>ToolResult::error(error),
             };
         }
+        let cache = session.working_read_cache.clone();
+        let memory = match tokio::task::spawn_blocking(move || cached_working_memory(&config, &cache)).await {
+            Ok(m) => m,
+            Err(e) => return ToolResult::error(e.to_string()),
+        };
         match render_recall_memory(&memory, ceiling) {
             Ok((text, more)) => ToolResult::text(if text.is_empty() { NOTHING_REMEMBERED.into() } else { text }).with_truncation(more),
             Err(error) => ToolResult::error(error),
@@ -266,17 +296,15 @@ impl Tool for Recall {
 /// Never advance past an unrepresented match; oversized values get an exact
 /// key locator instead of a silently clipped body. Offset paging is a live
 /// snapshot per call, not a versioned multi-call snapshot.
-fn render_working_page(mut memory:crate::memory::Memory,query:&str,offset:usize,limit:usize,keys_only:bool,include_plan:bool,ceiling:u64)->Result<(String,bool),String>{
+fn render_working_page(memory:&crate::memory::Memory,query:&str,offset:usize,limit:usize,keys_only:bool,include_plan:bool,ceiling:u64)->Result<(String,bool),String>{
     use crate::output_accounting::json_payload_bytes as cost;
     const PLAN_LOCATOR:&str="[Plan omitted; recover with scope=working and plan_only=true.]";
-    let notes=std::mem::take(&mut memory.notes);
+    let notes=&memory.notes;
     let n=notes.len();
     let reserve=cost(&format!("\n\n(notes {n}..{n} of {n}; next_offset={})",n.max(1000)));
     let budget=ceiling.checked_sub(reserve).ok_or("Output budget too small for working page cursor")?;
-    memory.handoff=None;
-    if !include_plan{memory.plan=None;}
     let plan_budget=if notes.is_empty(){budget}else{budget/2};
-    let (mut text,mut omitted)=match memory.plan.as_ref(){
+    let (mut text,mut omitted)=match memory.plan.as_ref().filter(|_| include_plan){
         None=>(String::new(),false),
         Some(plan)=>match render_plan_within_json_budget(plan,plan_budget){
             Some(rendered)=>(rendered,false),
@@ -288,12 +316,12 @@ fn render_working_page(mut memory:crate::memory::Memory,query:&str,offset:usize,
     let mut emitted=0usize;
     let mut full=false;
     for (key,note) in notes{
-        if !contains_folded(&key,query)&&!contains_folded(&note.value,query){continue;}
+        if !contains_folded(key,query)&&!contains_folded(&note.value,query){continue;}
         let index=total;
         total+=1;
         if index<offset||emitted>=limit||full{continue;}
         let prefix=if emitted>0{"\n"}else if text.is_empty(){"Notes:\n"}else{"\n\nNotes:\n"};
-        let framing=cost(prefix)+4+cost(&key);
+        let framing=cost(prefix)+4+cost(key);
         let metadata;
         let value=if keys_only{metadata=format!("[{} bytes]",note.value.len());metadata.as_str()}else{note.value.as_str()};
         let mut locator=String::new();
@@ -327,7 +355,7 @@ fn render_working_page(mut memory:crate::memory::Memory,query:&str,offset:usize,
         if used.saturating_add(row_cost)>budget{return Err("Output budget too small for working note locator; request a larger permitted budget".into());}
         text.push_str(prefix);
         text.push_str("- ");
-        text.push_str(&key);
+        text.push_str(key);
         text.push_str(": ");
         text.push_str(value);
         used+=row_cost;
@@ -351,14 +379,14 @@ mod tests{
         let memory=Memory{work_dir:"fixture".into(),plan:None,handoff:None,notes:[
             ("a", "small".to_owned()),("b","🎮\"\\\n".repeat(300)),("c","last".into())
         ].into_iter().map(|(key,value)|(key.into(),MemoryNote{value,updated_at:String::new()})).collect()};
-        let (first,more)=render_working_page(memory.clone(),"",0,32,false,false,498).unwrap();
+        let (first,more)=render_working_page(&memory,"",0,32,false,false,498).unwrap();
         assert!(more&&first.contains("- a: small")&&first.contains("next_offset=1")&&!first.contains("- b:"));
-        let (second,more)=render_working_page(memory.clone(),"",1,32,false,false,498).unwrap();
+        let (second,more)=render_working_page(&memory,"",1,32,false,false,498).unwrap();
         assert!(more&&second.contains("- b: [")&&second.contains("value omitted")&&second.contains("- c: last")&&second.contains("next_offset=none"));
         for page in [&first,&second]{assert!(serde_json::to_vec(&serde_json::json!({"content":page})).unwrap().len()<=512);}
-        let (empty,more)=render_working_page(memory.clone(),"missing",0,32,false,false,498).unwrap();
+        let (empty,more)=render_working_page(&memory,"missing",0,32,false,false,498).unwrap();
         assert!(!more&&empty.contains("notes 0..0 of 0; next_offset=none"));
-        let (past,more)=render_working_page(memory,"",usize::MAX,32,true,false,498).unwrap();
+        let (past,more)=render_working_page(&memory,"",usize::MAX,32,true,false,498).unwrap();
         assert!(!more&&past.contains("notes 3..3 of 3; next_offset=none"));
     }
     #[test]
@@ -372,14 +400,14 @@ mod tests{
                 step:"p".repeat(180),status:PlanStepStatus::InProgress}]}),
             notes:[(key.clone(),MemoryNote{value:"v".repeat(4096),updated_at:String::new()})].into_iter().collect()};
         for keys_only in [false,true] {
-            let (page,more)=render_working_page(memory.clone(),"",0,32,keys_only,true,498).unwrap();
+            let (page,more)=render_working_page(&memory,"",0,32,keys_only,true,498).unwrap();
             assert!(more&&page.contains("plan_only=true")&&page.contains(&format!("- {key}:"))&&page.contains("next_offset=none"),"{page}");
             assert!(keys_only||page.contains("value omitted"));
             assert!(serde_json::to_vec(&serde_json::json!({"content":page})).unwrap().len()<=512);
         }
         let mut small=memory;
         small.notes.get_mut(&key).unwrap().value="short".into();
-        let (page,more)=render_working_page(small,"",0,32,false,true,498).unwrap();
+        let (page,more)=render_working_page(&small,"",0,32,false,true,498).unwrap();
         assert!(more&&page.contains(&format!("- {key}: short"))&&page.contains("plan_only=true"),"{page}");
     }
     #[test]

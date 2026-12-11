@@ -1760,8 +1760,12 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.contains("Multiple local checkouts match"), "{error}");
-        assert!(error.contains(first.to_string_lossy().as_ref()), "{error}");
-        assert!(error.contains(second.to_string_lossy().as_ref()), "{error}");
+        // The production matcher reports canonical Git roots (including
+        // Windows extended-length prefixes), not the fixture's input paths.
+        for checkout in [&first, &second] {
+            let canonical = fs::canonicalize(checkout).unwrap();
+            assert!(error.contains(&format!("`{}`", canonical.display())), "{error}");
+        }
     }
 
     #[tokio::test]

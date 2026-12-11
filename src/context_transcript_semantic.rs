@@ -673,6 +673,7 @@ pub(super) fn recall_for_hybrid(cfg:&AppConfig,args:&Value)->R<(String,bool)>{
 // unbounded model/index scan. Larger archives use a disclosed recent
 // window, while explicit recall still covers the complete eligible index.
 const AUTOMATIC_SCAN_CAP:usize=8192;
+const AUTOMATIC_RECENT_KEY_SLACK:usize=4096;
 const AUTOMATIC_OLDER_MESSAGES:usize=32;
 const AUTOMATIC_OLDER_CHUNKS_PER_MESSAGE:usize=32;
 const AUTOMATIC_STRONG_SCORE:f32=0.65;
@@ -680,8 +681,34 @@ const AUTOMATIC_STRONG_SCORE:f32=0.65;
 fn recent_boundary(conn:&Connection,cursor:i64,limit:usize)->R<Option<(i64,i64)>>{
     let mut stmt=conn.prepare_cached("SELECT id,offset FROM transcript_semantic_vectors WHERE id<=?1 ORDER BY id DESC,offset DESC LIMIT 2 OFFSET ?2").map_err(err)?;
     let mut rows=stmt.query(params![cursor,limit-1]).map_err(err)?;
+    boundary_with_lookahead(&mut rows)
+}
+
+fn boundary_with_lookahead(rows:&mut rusqlite::Rows<'_>)->R<Option<(i64,i64)>>{
     let first=rows.next().map_err(err)?.map(|row|Ok::<_,String>((row.get::<_,i64>(0).map_err(err)?,row.get::<_,i64>(1).map_err(err)?))).transpose()?;
     Ok(if rows.next().map_err(err)?.is_some(){first}else{None})
+}
+
+fn automatic_boundary(conn:&Connection,eligible:&str,conversation:Option<&str>,
+    cursor:i64,limit:usize,revisions_present:bool)->R<Option<(i64,i64)>>{
+    let ordinary=recent_boundary(conn,cursor,limit)?;
+    if ordinary.is_none() { return Ok(None); }
+    let may_exclude=conversation.is_some() || revisions_present ||
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM transcript_semantic_dirty)",[],|r|r.get::<_,bool>(0)).map_err(err)?;
+    if !may_exclude { return Ok(ordinary); }
+
+    // Current-revision or dirty records can occupy raw keys without
+    // consuming any scores. Recover those slots within a fixed metadata
+    // horizon. Keep reporting partial coverage when earlier keys exist
+    // beyond the horizon, even if it did not supply a full eligible page.
+    let horizon=recent_boundary(conn,cursor,limit+AUTOMATIC_RECENT_KEY_SLACK)?;
+    let lower=if horizon.is_some(){" AND (e.id,e.offset)>=(?3,?4)"}else{""};
+    let sql=format!("SELECT e.id,e.offset {eligible}{lower}
+        ORDER BY e.id DESC,e.offset DESC LIMIT 2 OFFSET ?5");
+    let mut stmt=conn.prepare_cached(&sql).map_err(err)?;
+    let (id,offset)=horizon.unzip();
+    let mut rows=stmt.query(params![conversation,cursor,id,offset,limit-1]).map_err(err)?;
+    Ok(boundary_with_lookahead(&mut rows)?.or(horizon))
 }
 
 // Reserve a small, query-directed lane for older evidence. FTS supplies
@@ -795,10 +822,14 @@ fn recall_impl_with(cfg:&AppConfig,args:&Value,mode:RecallMode,
     if current.identity!=identity || current.overlapping!=expected.overlapping||current.paragraph!=expected.paragraph||current.compact!=expected.compact{return Err("Semantic index changed during lookup".into());}
     let filtered=if conversation.is_some(){"n.conversation=?1"}else{"?1 IS NULL"};
     let revisions=policy::current_filter(&tx)?;
-    // Seek to the lower composite-key boundary rather than materialize a
-    // vector array or sort the entire index. Probe one extra key to report
-    // incomplete coverage, even if the eligibility filter removes rows.
-    let mut boundary=if automatic{recent_boundary(&tx,current.cursor,AUTOMATIC_SCAN_CAP)?}else{None};
+    let join=if automatic{"CROSS JOIN"}else{"JOIN"};
+    let eligible=format!("FROM transcript_semantic_vectors e {join} transcript_messages n ON n.id=e.id
+        WHERE {filtered}{revisions} AND e.id<=?2
+        AND NOT EXISTS(SELECT 1 FROM transcript_semantic_dirty d WHERE d.id=e.id)");
+    // Seek on the composite index instead of sorting or materializing
+    // vectors. The metadata preflight and scoring share one snapshot.
+    let cutoff=|limit|automatic_boundary(&tx,&eligible,conversation,current.cursor,limit,!revisions.is_empty());
+    let mut boundary=if automatic{cutoff(AUTOMATIC_SCAN_CAP)?}else{None};
     let partial=boundary.is_some();
     // The margin between candidates in a partial window is not global
     // evidence of separation. Require the existing strong floor instead.
@@ -807,13 +838,10 @@ fn recall_impl_with(cfg:&AppConfig,args:&Value,mode:RecallMode,
         rank_older_candidates(&tx,goal,conversation,id,&revisions,&q,threshold,current.compact)?
     }else{(Vec::new(),0)};
     let recent_budget=AUTOMATIC_SCAN_CAP-older_scanned;
-    if older_scanned!=0{boundary=recent_boundary(&tx,current.cursor,recent_budget)?;}
-    let join=if automatic{"CROSS JOIN"}else{"JOIN"};
+    if older_scanned!=0{boundary=cutoff(recent_budget)?;}
     let reserve_assistant=automatic&&!partial&&conversation.is_none()&&limit>1;
     let sources=if diverse{",n.conversation"}else if reserve_assistant{",n.role='assistant',n.conversation,n.message_id"}else{""};
-    let mut sql=format!("SELECT e.id,e.offset,e.len,e.vector{sources} FROM transcript_semantic_vectors e
-        {join} transcript_messages n ON n.id=e.id WHERE {filtered}{revisions} AND e.id<=?2
-        AND NOT EXISTS(SELECT 1 FROM transcript_semantic_dirty d WHERE d.id=e.id)");
+    let mut sql=format!("SELECT e.id,e.offset,e.len,e.vector{sources} {eligible}");
     if partial{sql.push_str(" AND (e.id,e.offset)>=(?3,?4)");}
     if automatic{sql.push_str(&format!(" LIMIT {}",recent_budget+1));}
     let mut stmt=tx.prepare_cached(&sql).map_err(err)?;
@@ -1026,6 +1054,71 @@ mod tests{
         let page:Value=serde_json::from_str(&page).unwrap();
         assert_eq!(page["older_candidate_chunks"],0);
         assert!(!page["messages"].as_array().unwrap().iter().any(|r|r["excerpt"]==text));
+    }
+    #[test]
+    fn automatic_recent_window_recovers_slots_used_by_excluded_vectors() {
+        let _guard=RECALL_FIXTURE_LOCK.lock().unwrap();
+        let (_root,cfg)=super::super::tests::fixture();
+        let old="The pixels were kept intact past the fence.";
+        let latest="Current unrelated schedule.";
+        let raw_cap=AUTOMATIC_SCAN_CAP+AUTOMATIC_RECENT_KEY_SLACK;
+        for (source,id,body) in [
+            ("older","kept",old.to_owned()),
+            ("obsolete","gone","x".repeat(raw_cap+2)),
+            ("dirty","unbuilt","y".to_owned()),
+            ("newer","current",latest.to_owned()),
+        ] {
+            super::super::import(&cfg,source,&[super::super::Message{
+                message_id:id.into(),role:"assistant".into(),text:body,
+            }],"now").unwrap();
+        }
+        policy::declare(&cfg,("obsolete","gone"),Some(("newer","current"))).unwrap();
+        let c=archive::open(&cfg,true).unwrap().unwrap();
+        c.execute_batch(INDEX_SCHEMA).unwrap();
+        let compact=bge_home().unwrap().is_some();
+        let identity=if compact{Identity{revision:BGE_REVISION,dimensions:BGE_DIMENSIONS}}
+            else{Identity{revision:1,dimensions:16}};
+        let layout=if compact{LAYOUT_MASK}else{PARAGRAPH_MASK};
+        c.execute("INSERT INTO transcript_semantic_meta VALUES(1,?1,?2,4)",
+            params![identity.revision|layout,identity.dimensions]).unwrap();
+        let mut query=vec![0f32;identity.dimensions];
+        query[0]=1.;
+        let mut other=vec![0f32;identity.dimensions];
+        other[1]=1.;
+        let encode=|v:&[f32]|if compact{quantize(v).unwrap()}
+            else{v.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>()};
+        c.execute("INSERT INTO transcript_semantic_vectors VALUES(1,0,?1,?2),(3,0,1,?2),(4,0,?3,?4)",
+            params![old.len(),encode(&query),latest.len(),encode(&other)]).unwrap();
+        c.execute("INSERT INTO transcript_semantic_dirty VALUES(3)",[]).unwrap();
+        let stale=|first,stop|c.execute("WITH RECURSIVE offsets(n) AS (
+            SELECT ?1 UNION ALL SELECT n+1 FROM offsets WHERE n+1<?2)
+            INSERT INTO transcript_semantic_vectors SELECT 2,n,1,?3 FROM offsets",
+            params![first,stop,encode(&query)]).unwrap();
+        stale(0,AUTOMATIC_SCAN_CAP);
+
+        let lookup=|scope| {
+            let mut args=json!({"goal":"recover render state","limit":2,"minimum_similarity":0.65});
+            if let Some(source)=scope{args["conversation"]=json!(source);}
+            let (page,more)=recall_impl_with(&cfg,&args,RecallMode::Automatic,
+                |_,_|Ok((identity,vec![query.clone()]))).unwrap();
+            (serde_json::from_str::<Value>(&page).unwrap(),more)
+        };
+        let (page,more)=lookup(None);
+        assert!(!more);
+        assert_eq!(page["scan_scope"],"eligible_index");
+        assert_eq!(page["candidate_scope_incomplete"],false);
+        assert_eq!(page["scanned_chunks"],2);
+        assert_eq!(page["messages"].as_array().unwrap().len(),1);
+        assert_eq!(page["messages"][0]["excerpt"],old);
+        assert_eq!(lookup(Some("older")).0["scanned_chunks"],1);
+
+        stale(AUTOMATIC_SCAN_CAP,raw_cap+1);
+        let (page,more)=lookup(None);
+        assert!(more);
+        assert_eq!(page["scan_scope"],"recent_index_window");
+        assert_eq!(page["candidate_scope_incomplete"],true);
+        assert_eq!(page["scanned_chunks"],1);
+        assert_eq!(page["messages"],json!([]));
     }
     #[test]
     fn unscoped_hybrid_keeps_older_equal_scores_across_conversations() {

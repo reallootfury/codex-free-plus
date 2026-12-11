@@ -27,13 +27,43 @@ async fn main(){
         }
     }
     tx.commit().unwrap();drop(db);
-    for i in 0..32{
+    let indexed=std::env::args().any(|a|a=="--indexed");
+    if indexed{
+        let r=Remember.call(json!({"scope":"checkpoints","build_index":true}),&cfg,&session).await;
+        assert!(!r.is_error,"{}",r.joined_text());
+    }
+    let sparse=std::env::args().any(|a|a=="--sparse");
+    let rounds=if indexed{256}else{32};
+    let query=|i:usize|{
         let n=(i*31+123)%1024;
-        let r=Recall.call(json!({"scope":"checkpoints","terms":["allocator","verified",format!("marker-{n:05}"),"graphics","revision","snapshot","command","memory"],"limit":4}),&cfg,&session).await;
+        if sparse{return json!({"terms":[format!("marker-{n:05}")],"limit":4});}
+        json!({"terms":["allocator","verified",format!("marker-{n:05}"),"graphics","revision","snapshot","command","memory"],"limit":4})
+    };
+    let verify=|i:usize,result:&Value|{
+        let n=(i*31+123)%1024;
+        assert_eq!(result["matches"].as_array().unwrap().len(),if sparse{1}else{4});
+        assert_eq!(result["matches"][0]["task"],format!("task-{n:05}"));
+        assert_eq!(result["matches"][0]["score"],if sparse{1}else{8});
+    };
+    if std::env::args().any(|a|a=="--batch"){
+        for i in (0..rounds).step_by(8){
+            let queries=(i..i+8).map(query).collect::<Vec<_>>();
+            let r=Recall.call(json!({"scope":"checkpoints","queries":queries}),&cfg,&session).await;
+            assert!(!r.is_error,"{}",r.joined_text());
+            let result:Value=serde_json::from_str(&r.joined_text()).unwrap();
+            let pages=result["pages"].as_array().unwrap();
+            assert_eq!(pages.len(),8);
+            for (j,page) in pages.iter().enumerate(){verify(i+j,page);}
+            std::hint::black_box(result);
+        }
+        return;
+    }
+    for i in 0..rounds{
+        let mut q=query(i);q["scope"]=json!("checkpoints");
+        let r=Recall.call(q,&cfg,&session).await;
         assert!(!r.is_error,"{}",r.joined_text());
         let result:Value=serde_json::from_str(&r.joined_text()).unwrap();
-        assert_eq!(result["matches"][0]["task"],format!("task-{n:05}"));
-        assert_eq!(result["matches"][0]["score"],8);
+        verify(i,&result);
         std::hint::black_box(result);
     }
 }

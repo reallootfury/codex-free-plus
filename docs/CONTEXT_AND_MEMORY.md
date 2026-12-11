@@ -85,6 +85,14 @@ skipping it. `next_offset=none` means every matching key was represented, not
 that all values were returned. Offset paging reflects a fresh working-memory
 snapshot per call; changes between calls may reorder results.
 
+All read-only working recall modes (filtered, ordinary, exact note, plan,
+and handoff) share a single session-local parsed snapshot for well-typed
+documents up to 64 KiB of serialized input. Every request still reads the
+current file and checks its exact bytes, path, and project root before reuse.
+Same-size replacements, malformed files, and missing files cannot return a
+stale cached snapshot. Writes retain their independent locked load path;
+output budgets and version-checked continuation semantics are unchanged.
+
 Ordinary working recall also checks the effective mirrored JSON budget.
 When the entire state fits, its historical text format is unchanged.
 Otherwise it retains the complete continuation checkpoint and revision,
@@ -227,6 +235,22 @@ Pass both fields of `next_cursor` as `before_score` and `before_id`
 with unchanged terms until null. Each page is a new read snapshot; new
 revisions preceding the cursor require a fresh search.
 
+For several historical searches, submit up to 16 ranked queries together:
+
+`{"scope":"checkpoints","queries":[{"terms":["renderer","ABI"],"limit":4},{"terms":["allocator","regression"],"limit":4}]}`
+
+Each page retains its own score, limit and paired `next_cursor` fields. The
+batch shares one read snapshot and output ceiling. Without a ready derived
+index, an all-ranked batch scans history once and shares Unicode folding and
+repeated literal matching across queries. With a ready index, batches with
+substantial normalized term overlap and a shared dense posting use one
+deduplicated candidate union, then the same exact per-query ranking.
+Sparse or disjoint indexed batches keep selective lookups. Exact
+summary/frozen-evidence chunks can be mixed with ranked
+queries, using the ordinary per-query path in the same read transaction.
+Use fewer queries or a larger permitted output budget if a match cannot fit.
+This does not enroll new conversations or change archive retention.
+
 For large histories, explicitly enable the optional derived index with
 `remember {"scope":"checkpoints","build_index":true}`.
 It stores deduplicated literal trigrams in ordinary SQLite tables and
@@ -304,6 +328,60 @@ to retrieve multiple known keys in one consistent read transaction. Accepts
 1–64 keys; missing keys are omitted and duplicates collapse. Results remain
 sorted by key and use the same offset/next_offset and output limits. Without
 an explicit limit, batch lookup requests all distinct keys (up to 64).
+
+### Explicit cross-device note reconciliation
+
+On each authorized project endpoint, request
+`{"scope":"archive","manifest":true,"after_key":"","limit":32}` from recall.
+Each note contains its exact key, byte count, local update timestamp and
+SHA-256 of the UTF-8 value, not the value itself. Follow next_after_key
+until null. Each page is a fresh snapshot, not a remote database lock.
+Compare hashes (not timestamps); equal values need no transfer. Fetch
+only selected differing source values with exact-key value paging, and
+verify their hashes before transfer. Resolve divergent values explicitly.
+
+For selective reconciliation, add `"keys":["build-baseline","renderer"]`
+to the manifest request. Up to 64 exact keys are accepted; duplicates
+collapse and absent keys are omitted. Results remain sorted and
+metadata-only. Repeat the same keys with next_after_key for continuation.
+This uses indexed key selection rather than retrieving unrelated records
+or sending entire note bodies to the client.
+
+To compare independent groups under one consistent read snapshot, use
+`{"scope":"archive","queries":[{"manifest":true,"keys":["renderer"]},{"manifest":true,"keys":["build-baseline"]}]}`.
+The existing 16-query limit and shared output budget apply. Each page has
+its own cursor, and full-value chunk requests may share the same batch.
+Follow each page's continuation independently in a subsequent request;
+later requests are new snapshots. This reuses one database connection and
+prepared statement cache without persistent caching or a schema migration.
+
+When a peer already has exact hashes, send
+`{"scope":"archive","manifest":true,"known_values":{"renderer":"none"}}`.
+`known_values` accepts 1..64 normalized exact keys mapped to lowercase
+SHA-256 hashes or "none" for a key absent at the peer. The result contains
+`compared`, `unchanged`, and a `differences` map of only differing local
+hashes ("none" means absent locally). An omitted requested key is equal to
+its supplied baseline, including absence on both peers. No values or
+timestamps are returned. This comparison uses a single read snapshot,
+supports archive query batches, and is all-or-error: if its result exceeds
+the permitted budget, retry with fewer keys, never assume a truncated
+receipt proves equality. It cannot be combined with cursor/page filters.
+Use actual observed local hashes as destination guards when explicitly
+transferring selected values; differences do not authorize overwrites or
+deletions. There is no automatic peer connection or background transfer.
+
+On the destination, use remember with scope=archive, notes, and
+expected_values: an object mapping every normalized note key to the
+observed destination SHA-256 or the string "none" when absent.
+The entire batch is rejected on a conflicting destination value.
+Already-identical values are no-ops even after a lost receipt; their
+timestamps are preserved. Successful receipts contain updated and
+unchanged counts. This is content-based compare-and-set, not revision
+history: changes that revert to the exact same bytes are indistinguishable.
+No deletes, automatic discovery, background synchronization, credentials,
+transcripts, checkpoint history or frozen evidence are transferred by this
+interface. Ordinary unguarded writes retain their existing semantics.
+
 The search is a literal case-insensitive substring over keys and note values
 using Rust Unicode lowercase semantics. `keys_only:true` returns metadata
 without values. Follow `next_offset` until it is null; archive pages contain
@@ -2183,7 +2261,7 @@ tests,native,holdout-v2,holdout-v3}.log.
 
 ## Current capture and recovery guidance
 
-The current browser companion is version 0.10.60. For current installation,
+The current browser companion is version 0.10.63. For current installation,
 permissions, capture controls, supported message sizes, queue limits, recovery,
 and troubleshooting, use the [browser companion guide](../packaging/chatgpt_capture/README.md).
 Earlier version sections above explain the design's evolution; they do not
@@ -2201,6 +2279,11 @@ override the current companion's limits or describe current live archive content
 - Use named task checkpoints, exact archive note keys, and bounded recall to
   preserve engineering decisions across conversations. Retrieve exact
   identifiers before relying on ranked or optional semantic results.
+  Hybrid recall can prefer a returned excerpt containing several query terms
+  together over a message with matches scattered across distant sections.
+  Bounded terminology probes can recover a different conversation when a
+  repetitive source fills the initial candidate pool. Returned excerpts
+  remain evidence candidates, not verified answers or exhaustive results.
   These records are project-scoped, not automatically synchronized between
   independent machines.
 - The Memory page distinguishes archive capacity and transcript access.

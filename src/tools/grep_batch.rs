@@ -30,9 +30,9 @@ impl Tool for GrepBatch {
 }
 
 impl GrepBatch {
-    async fn run(&self, args: Value, config: &AppConfig, cancellation: CancellationToken) -> ToolResult {
+    async fn run(&self, mut args: Value, config: &AppConfig, cancellation: CancellationToken) -> ToolResult {
         let _guard = cancellation.clone().drop_guard();
-        let Some(queries) = args.get("queries").and_then(Value::as_array) else {
+        let Some(Value::Array(queries)) = args.as_object_mut().and_then(|o| o.remove("queries")) else {
             return ToolResult::error("queries must be an array");
         };
         if queries.is_empty() || queries.len() > 16 {
@@ -46,7 +46,8 @@ impl GrepBatch {
         let mut sub_config = config.clone();
         sub_config.output.max_tool_output_tokens = Some(share);
         let sub_config = Arc::new(sub_config);
-        if let Some(results) = Grep::fused_file_queries(queries,&sub_config,cancellation.child_token()).await {
+        let query_refs: Vec<_> = queries.iter().collect();
+        if let Some(results) = Grep::fused_file_queries(&query_refs,&sub_config,cancellation.child_token()).await {
             if cancellation.is_cancelled() { return ToolResult::error("Batch search cancelled"); }
             return render_results(results.into_iter().map(Some).collect(), share);
         }
@@ -54,12 +55,20 @@ impl GrepBatch {
         // search to walk independently. Groups share the ordinary global
         // scan permit and preserve result order by original index.
         let mut groups:Vec<Vec<(usize,Value)>>=Vec::new();
-        let mut keys=std::collections::BTreeMap::new();
-        for (i,q) in queries.iter().enumerate(){
-            let index=if let Some(key)=Grep::compatible_group_key(q){
-                *keys.entry(key).or_insert_with(||{groups.push(Vec::new());groups.len()-1})
-            }else{groups.push(Vec::new());groups.len()-1};
-            groups[index].push((i,q.clone()));
+        let assignments: Vec<_> = {
+            let mut keys = std::collections::BTreeMap::new();
+            let mut next_group = || {
+                let index = groups.len();
+                groups.push(Vec::new());
+                index
+            };
+            queries.iter().map(|query| match Grep::compatible_group_key(query) {
+                Some(key) => *keys.entry(key).or_insert_with(&mut next_group),
+                None => next_group(),
+            }).collect()
+        };
+        for ((i, q), index) in queries.into_iter().enumerate().zip(assignments) {
+            groups[index].push((i,q));
         }
         let mut pending = groups.into_iter();
         let mut tasks = JoinSet::new();
@@ -73,7 +82,7 @@ impl GrepBatch {
                 let token = cancellation.child_token();
                 tasks.spawn(async move {
                     if group.len()>1{
-                        let queries:Vec<_>=group.iter().map(|(_,q)|q.clone()).collect();
+                        let queries: Vec<_> = group.iter().map(|(_,q)| q).collect();
                         if let Some(results)=Grep::fused_file_queries(&queries,&config,token.child_token()).await{
                             return group.into_iter().map(|(i,_)|i).zip(results).collect::<Vec<_>>();
                         }

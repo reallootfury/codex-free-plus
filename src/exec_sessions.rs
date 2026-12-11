@@ -605,6 +605,7 @@ pub struct SessionState {
     exec: Arc<ExecSessionState>,
     connector_authorized: Arc<AtomicBool>,
     pub plan: Arc<StdMutex<Option<PlanState>>>,
+    pub(crate) working_read_cache: Arc<StdMutex<crate::memory::WorkingReadCache>>,
     /// The transport-session project binding. Shared (behind `Arc`) with any
     /// conversation-scoped view derived through `with_exec_state`, and carries
     /// the managed-worktree details when worktree isolation is enabled.
@@ -657,6 +658,7 @@ impl Default for SessionState {
             exec: Arc::new(ExecSessionState::new()),
             connector_authorized: Arc::new(AtomicBool::new(false)),
             plan: Arc::new(StdMutex::new(None)),
+            working_read_cache: Arc::new(StdMutex::new(crate::memory::WorkingReadCache::default())),
             project_binding: Arc::new(StdMutex::new(None)),
             project_selection_lock: Arc::new(TokioMutex::new(())),
             review: TransportReviewState::new(),
@@ -675,6 +677,7 @@ impl SessionState {
             exec,
             connector_authorized: self.connector_authorized.clone(),
             plan: self.plan.clone(),
+            working_read_cache: self.working_read_cache.clone(),
             project_binding: self.project_binding.clone(),
             project_selection_lock: self.project_selection_lock.clone(),
             review: self.review.clone(),

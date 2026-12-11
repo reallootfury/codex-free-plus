@@ -29,8 +29,8 @@ from functools import lru_cache
 from desktop_style import DesktopStyle, set_scrollbar, update_event_text
 
 # Desktop UI release; independent of the selected bridge and preference schema.
-PANEL_VERSION = "1.3.25"
-PANEL_BUILD = "174"
+PANEL_VERSION = "1.3.28"
+PANEL_BUILD = "177"
 PANEL_IDENTITY = f"v{PANEL_VERSION} · build {PANEL_BUILD}"
 
 class InstallOutput:
