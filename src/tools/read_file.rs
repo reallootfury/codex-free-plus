@@ -227,8 +227,7 @@ fn fitting_prefix(bytes: &[u8], units: usize) -> usize {
     // vectorized JSON size accounting instead of decoding each character.
     // Clip valid pages in SIMD-accounted blocks; invalid input retains lossy semantics.
     if let Ok(text)=std::str::from_utf8(bytes) {
-        if escaped_bytes(text)<=units {return bytes.len();}
-        return fitting_valid_prefix(text,units.saturating_sub(2));
+        return fitting_text_prefix(text,units);
     }
     // Walk complete characters rather than binary-searching arbitrary bytes:
     // an incomplete UTF-8 prefix can encode to more JSON bytes than the full
@@ -268,6 +267,11 @@ fn fitting_prefix(bytes: &[u8], units: usize) -> usize {
         }
     }
     consumed
+}
+
+fn fitting_text_prefix(text: &str, units: usize) -> usize {
+    if escaped_bytes(text)<=units {return text.len();}
+    fitting_valid_prefix(text,units.saturating_sub(2))
 }
 
 // Scan complete UTF-8 blocks with existing SIMD accounting, then walk the
@@ -360,8 +364,25 @@ fn read_bytes(
 fn format_byte_window(bytes:&[u8],start:u64,total:u64,limit:usize,units:usize,cancellation:&CancellationToken)->io::Result<(String,bool)> {
     check_cancelled(cancellation)?;
     if limit==0 && start<total {return Err(io::Error::other("The file byte budget is zero"));}
-    let count = prefix_len(bytes, limit);
-    let count = fitting_prefix(&bytes[..count], units);
+    // Keep the validated string through budget fitting and rendering. Only
+    // malformed source or a split scalar at the requested edge needs the
+    // original byte-oriented fallback.
+    let candidate = &bytes[..bytes.len().min(limit)];
+    let (count, text) = match std::str::from_utf8(candidate) {
+        Ok(text) => {
+            let count = fitting_text_prefix(text, units);
+            (count, std::borrow::Cow::Borrowed(&text[..count]))
+        }
+        Err(error) => {
+            let count = if error.error_len().is_none() {
+                error.valid_up_to()
+            } else {
+                candidate.len()
+            };
+            let count = fitting_prefix(&candidate[..count], units);
+            (count, String::from_utf8_lossy(&candidate[..count]))
+        }
+    };
     if count == 0 && !bytes.is_empty() {
         return Err(io::Error::other(
             "The output budget cannot fit the next character; increase byte_limit or the server output budget",
@@ -377,7 +398,7 @@ fn format_byte_window(bytes:&[u8],start:u64,total:u64,limit:usize,units:usize,ca
     Ok((
         format!(
             "{}\n\n(showing bytes {start}-{end} of {total}{next})",
-            String::from_utf8_lossy(&bytes[..count])
+            text
         ),
         more,
     ))
@@ -905,6 +926,36 @@ mod tests {
             assert!(serde_json::to_string(&String::from_utf8_lossy(&invalid[..count])).unwrap().len()<=units);
         }
     }
+    #[test]
+    fn byte_window_preserves_reference_rendering_for_valid_and_invalid_bytes() {
+        let token = tokio_util::sync::CancellationToken::new();
+        for bytes in [
+            b"".as_slice(),
+            b"plain ASCII\t\n\x01".as_slice(),
+            "aé漢🦀\n\t\"".as_bytes(),
+            b"a\xff\xe2\x82z".as_slice(),
+            b"\xf0\x9f\xa6".as_slice(),
+        ] {
+            for limit in 1..=bytes.len()+1 {
+                for units in 0..=64 {
+                    let count = super::prefix_len(bytes, limit);
+                    let count = fitting_prefix(&bytes[..count], units);
+                    let actual = super::format_byte_window(bytes, 7, 7+bytes.len() as u64, limit, units, &token);
+                    if count == 0 && !bytes.is_empty() {
+                        assert!(actual.is_err());
+                        continue;
+                    }
+                    let end = 7+count as u64;
+                    let total = 7+bytes.len() as u64;
+                    let more = end < total;
+                    let next = if more { format!("; next byte_offset={end}") } else { String::new() };
+                    let expected = format!("{}\n\n(showing bytes 7-{end} of {total}{next})", String::from_utf8_lossy(&bytes[..count]));
+                    assert_eq!(actual.unwrap(), (expected, more));
+                }
+            }
+        }
+    }
+
     #[test]
     fn positional_window_handles_short_reads_offsets_and_cancellation() {
         let mut file=tempfile::tempfile().unwrap();

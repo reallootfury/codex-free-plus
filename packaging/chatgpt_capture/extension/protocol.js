@@ -239,14 +239,18 @@
     return `${id.toLowerCase()}-${hash}`;
   }
 
+  function hasVisibilityMask(element) {
+    return !!element.closest?.(hiddenSelector);
+  }
+
   function rendered(element) {
-    return !element.closest(hiddenSelector)
+    return !hasVisibilityMask(element)
       && element.checkVisibility({checkOpacity: true, checkVisibilityCSS: true});
   }
 
   function firstUnmaskedElement(doc, selector) {
     const first = doc.querySelector(selector);
-    if (!first?.closest?.(hiddenSelector)) return first;
+    if (!first || !hasVisibilityMask(first)) return first;
     // A masked stale root can precede the active timeline. Exclude the
     // mask and its descendants without loading all matching roots or
     // requiring a CSS box on the transcript wrapper.
@@ -291,7 +295,7 @@
   // textContent and include hidden or auxiliary text).
   function wrapperVisibility(element) {
     if (rendered(element)) return "rendered";
-    if (element.closest(hiddenSelector) ||
+    if (hasVisibilityMask(element) ||
         typeof getComputedStyle !== "function") return null;
     if (getComputedStyle(element).display !== "contents") return null;
     for (let node = element; node; node = node.parentElement) {
@@ -524,6 +528,6 @@
     conversationId, isCanonicalConversationId, capturePreferences, encodedSize, messageWireSize, emptyRequestWireSize, requestWireSize,
     maxFrameBytes, maxLargeFrameBytes, legacyLargeFrameBytes, legacyTextBytes, maxTextBytes, maxMessages, validText, validMessage, revision,fitMessage,largeMessage,largeRequest,extendedMessage,extendedRequest,
     visibleMessage, hasVisibleMessageAnchor, messageSelector, messageMarker, containingMessage,
-    replacementMessageElements,visibleHistoryInventory,firstUnmaskedElement
+    replacementMessageElements,visibleHistoryInventory,firstUnmaskedElement,hasVisibilityMask
   });
 })();

@@ -578,13 +578,19 @@ blobs and their committed modes in one pass, ignores local replacement refs,
 and excludes untracked or checkout-filtered bytes. The normal source handoff
 command continues to include eligible working-tree changes.
 
-From the repository's Actions tab, run **Assemble Codex Free Plus release
-draft** with an existing Git tag. The workflow tests and builds the tagged
-revision for Windows x64, Linux x64 and ARM64, and macOS Intel and Apple
-Silicon. After the builds succeed, one draft receives the five native
-archives, the Windows x64 setup EXE, two macOS DMGs, two Linux DEBs,
-the verified source ZIP, and their SHA-256 checksums. Review the
-draft and publish it from GitHub when ready.
+From the repository's Actions tab, run **Assemble Codex Free Plus release**
+with an existing Git tag. The default manual action assembles a draft.
+An explicit publish request, or a push to a dedicated release branch
+named `release/vX.Y.Z`, builds and tests the exact selected revision for
+Windows x64, Linux x64 and ARM64, and macOS Intel and Apple Silicon.
+For publication the tag must match the application's declared version.
+The workflow verifies all twelve distribution files (five portable native
+archives, five native installers, the source ZIP and browser capture ZIP)
+and their twelve SHA-256 checksums before creating a draft. The branch
+release creates a new tag without replacing an existing tag; all publish
+requests verify the draft's attachment inventory and the tested tag
+before marking the release public. Do not push to a release branch unless
+you intend to publish it. Ordinary development branches do not publish.
 
 The Windows setup EXE is built from the exact checked portable ZIP by
 Inno Setup 6, using the runner's installed compiler. It is per-user,
@@ -615,7 +621,8 @@ port overrides, ordinary file image viewing, browser companion and memory
 remain supported. Stop any older desktop-only process and remove its
 separate ChatGPT connector before using this release. Do not repurpose
 the old profile for a development tunnel. The runtime intentionally rejects
-retired profiles without modifying them. After stopping the old desktop
+retired profiles without modifying them. Global Codex MCP discovery skips
+obsolete helper registrations. After stopping the old desktop
 process and confirming the development configuration is separate, explicitly
 remove the retired file if present (macOS/Linux/WSL):
 

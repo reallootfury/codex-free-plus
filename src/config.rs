@@ -686,23 +686,18 @@ fn print_discovery_report(header: &str, report: &[String]) {
     }
 }
 
-fn resolve_mcp_servers(
-    file: &mut FileConfig,
-    cli: &Cli,
-) -> Result<HashMap<String, McpServerSpec>, String> {
-    let servers = resolve_mcp_servers_from(file, cli, codex_config_path(), None)?;
-    for (name, spec) in &servers {
-        let retired_command = spec.command.as_deref().is_some_and(|command| {
+fn is_retired_desktop_mcp(name: &str, command: Option<&str>) -> bool {
+    name.eq_ignore_ascii_case("desktop_assist")
+        || command.is_some_and(|command| {
             let base = command.rsplit(['/', '\\']).next().unwrap_or(command);
             ["codex-free-desktop-assist", "codex-free-desktop-assist.exe",
              "codex-free-wgc-preview", "codex-free-wgc-preview.exe"]
                 .iter().any(|retired| base.eq_ignore_ascii_case(retired))
-        });
-        if name.eq_ignore_ascii_case("desktop_assist") || retired_command {
-            return Err("Desktop Assistant was removed; remove the retired desktop MCP entry from the selected configuration.".into());
-        }
-    }
-    Ok(servers)
+        })
+}
+
+fn resolve_mcp_servers(file: &mut FileConfig, cli: &Cli) -> Result<HashMap<String, McpServerSpec>, String> {
+    resolve_mcp_servers_from(file, cli, codex_config_path(), None)
 }
 
 fn resolve_mcp_servers_from(
@@ -714,6 +709,10 @@ fn resolve_mcp_servers_from(
     let settings = file.codex_mcp.take().unwrap_or_default();
     let discovery_enabled = cli.codex_cli || settings.enabled();
     let explicit = file.mcp_servers.take().unwrap_or_default();
+    let retired_error = "Desktop Assistant was removed; remove the retired desktop MCP entry from the selected configuration.";
+    if explicit.iter().any(|(name, spec)| is_retired_desktop_mcp(name, spec.command.as_deref())) {
+        return Err(retired_error.into());
+    }
 
     if !discovery_enabled {
         println!("Codex MCP discovery: disabled by codexMcp.enabled=false");
@@ -782,7 +781,19 @@ fn resolve_mcp_servers_from(
         }
     }
 
+    // A legacy entry in global Codex discovery must not block development
+    // startup. Explicitly selected overlays still undergo the retirement check.
+    let discovered = imported.servers.len();
+    imported.servers.retain(|name, spec| {
+        explicit.contains_key(name) || !is_retired_desktop_mcp(name, spec.command.as_deref())
+    });
+    if imported.servers.len() != discovered {
+        println!("Codex MCP discovery: skipped retired Desktop Assistant entries");
+    }
     let (servers, overlay_report) = merge_mcp_servers(imported.servers, explicit);
+    if servers.iter().any(|(name, spec)| is_retired_desktop_mcp(name, spec.command.as_deref())) {
+        return Err(retired_error.into());
+    }
     print_discovery_report("Codex MCP overrides:", &overlay_report);
     Ok(servers)
 }
@@ -2393,6 +2404,31 @@ mod tests {
                 .and_then(|server| server.command.as_deref()),
             Some("global-server")
         );
+    }
+
+    #[test]
+    fn discovery_skips_retired_desktop_helpers_and_preserves_development() {
+        let root = tempfile::tempdir().unwrap();
+        let global = root.path().join("config.toml");
+        std::fs::write(&global, r#"
+[mcp_servers.DeSkToP_AsSiSt]
+command = "retired-launcher"
+[mcp_servers.legacy_preview]
+command = 'C:\previous\codex-free-wgc-preview.EXE'
+[mcp_servers.development]
+command = "dev-server"
+"#).unwrap();
+        let selected = root.path().join("codex.config.json");
+        let mut file: FileConfig = serde_json::from_str(r#"{"codexMcp":{"useCli":false}}"#).unwrap();
+        let servers = resolve_mcp_servers_from(&mut file, &cli(root.path(), &selected), Ok(global.clone()), None).unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers["development"].command.as_deref(), Some("dev-server"));
+
+        let mut file: FileConfig = serde_json::from_str(r#"{
+            "codexMcp":{"useCli":false}, "mcpServers":{"legacy_preview":{"disabled":false}}
+        }"#).unwrap();
+        let error = resolve_mcp_servers_from(&mut file, &cli(root.path(), &selected), Ok(global), None).unwrap_err();
+        assert!(error.contains("Desktop Assistant was removed"));
     }
 
     #[test]

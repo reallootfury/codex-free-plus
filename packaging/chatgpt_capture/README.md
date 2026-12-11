@@ -16,6 +16,10 @@ to the extension. Even if no scrollable area is found, version 0.10.1
 finishes a fresh bounded capture sweep before reporting that result.
 Use **Check archive** for the count actually committed.
 
+Version 0.10.63 uses the existing bounded focus walk to recover an already
+mounted message when its subtree becomes visible through a change to `hidden`,
+`aria-hidden`, or `inert`. The usual rendered-text and stability checks apply.
+
 Version 0.10.62 reduces rendered-message preflight work for simple text
 containers, avoids intermediate generator iteration, and reuses a rendered
 wrapper visibility check only during the same synchronous observation.
