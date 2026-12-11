@@ -218,8 +218,11 @@ async fn targeted_github_urls_use_isolated_worktrees_without_moving_the_source()
         &["config", "user.email", "codex-free@example.invalid"],
     );
     git(&upstream, &["checkout", "--quiet", "-b", "main"]);
+    // Preserve exact fixture bytes in every clone and linked worktree,
+    // including Windows hosts with core.autocrlf enabled.
+    fs::write(upstream.join(".gitattributes"), "*.txt text eol=lf\n").unwrap();
     fs::write(upstream.join("base.txt"), "base\n").unwrap();
-    git(&upstream, &["add", "base.txt"]);
+    git(&upstream, &["add", ".gitattributes", "base.txt"]);
     git(&upstream, &["commit", "--quiet", "-m", "base"]);
     let base_commit = git(&upstream, &["rev-parse", "HEAD"]);
 
@@ -262,6 +265,8 @@ async fn targeted_github_urls_use_isolated_worktrees_without_moving_the_source()
         ],
     );
     git(&project_root, &["config", "protocol.file.allow", "always"]);
+    // Exercise the runner's problematic setting even on non-Windows hosts.
+    git(&project_root, &["config", "core.autocrlf", "true"]);
 
     let mut auto = config(&root, access_root.clone(), WorktreeMode::Auto);
     auto.project_catalog.codex_config.enabled = false;
