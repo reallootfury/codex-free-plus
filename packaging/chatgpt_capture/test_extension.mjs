@@ -453,6 +453,17 @@ test("packed-text codec keeps the exact legacy wire and uses native operations w
     const frame = {...encoded, text_b64: body};
     assert.equal(native.validMessage(frame), legacy.validMessage(frame), body.slice(0, 64));
   }
+  // Length stays divisible by four, so whitespace rejection must not
+  // depend on the length guard. Exercise every byte outside the alphabet.
+  for (let code = 0; code < 256; code++) {
+    const ch = String.fromCharCode(code);
+    if (/[A-Za-z0-9+/=]/.test(ch)) continue;
+    for (const body of [`Y${ch}Jj`, `YWJj${ch.repeat(4)}`]) {
+      const frame = {...encoded, text_b64: body};
+      assert.equal(native.validMessage(frame), false, `native rejects ${code}`);
+      assert.equal(legacy.validMessage(frame), false, `legacy rejects ${code}`);
+    }
+  }
 });
 
 test("worker rejects wrong origin, nested frame and oversized wire payloads", async () => {

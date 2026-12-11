@@ -156,14 +156,18 @@
   }
 
   function validPackedText(value) {
-    if(typeof value!=="string"||!value.length||value.length>4*Math.ceil(maxTextBytes/3)||value.length%4||/[^A-Za-z0-9+/=]/.test(value))return false;
+    if(typeof value!=="string"||!value.length||value.length>4*Math.ceil(maxTextBytes/3)||value.length%4)return false;
     try{
       let bytes;
       if (typeof Uint8Array.fromBase64 === "function") {
+        // The native decoder validates the alphabet itself, but accepts
+        // ASCII whitespace. Reject it to preserve our canonical wire form.
+        if (/[\t\n\f\r ]/.test(value)) return false;
         // Strict padding and zero overflow bits enforce the same
         // canonical form as the legacy binary-string round trip.
         bytes = Uint8Array.fromBase64(value, {lastChunkHandling: "strict"});
       } else {
+        if (/[^A-Za-z0-9+/=]/.test(value)) return false;
         const binary = atob(value);
         if (binary.length > maxTextBytes || btoa(binary) !== value) return false;
         // atob returns one code unit per byte. Fill the final buffer
