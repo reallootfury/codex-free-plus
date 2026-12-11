@@ -10,6 +10,7 @@
   };
   const maxFocusedRoots = 32;
   const maxMutationRecords = 64;
+  const visibilityAttributes = new Set(["hidden", "aria-hidden", "inert"]);
   const maxSavedRevisions = 4096;
   // A full balanced walk can contain hundreds of short messages. Keep
   // up to one walk of exact fingerprints without raising the text budget.
@@ -511,8 +512,14 @@
             (node.firstElementChild !== null && !!node.querySelector?.(protocol.messageSelector));
           if (marked || subtree) focusOn(state, node, subtree);
         }
-      } else if (!owner && record.type === "attributes" && element && element !== root) {
-        focusOn(state, element, true);
+      } else if (record.type === "attributes" && element && element !== root) {
+        // Revealing a mounted subtree can expose an independent row
+        // outside its enclosing message's prose. Use the existing
+        // bounded walker without a synchronous descendant query.
+        if (!owner || (visibilityAttributes.has(record.attributeName) && element.firstElementChild &&
+          !state.focus.get(element) && !protocol.hasVisibilityMask(element))) {
+          focusOn(state, element, true);
+        }
       } else if (!owner && record.type !== "characterData") {
         state.dirty = true;
       }
@@ -829,7 +836,7 @@
     if (observing) {
       state.observer.observe(document.body, {
         subtree: true, childList: true, characterData: true, attributes: true,
-        attributeFilter: ["id", "role", "class", "style", "hidden", "aria-hidden", "inert",
+        attributeFilter: ["id", "role", "class", "style", ...visibilityAttributes,
           "data-message-id", "data-message-author-role", "data-testid", "data-app-action-timeline-scroll",
           "data-conversation-transcript", "data-user-message-bubble", "data-user-message-copy",
           "data-assistant-markdown", "data-response-body", "data-markdown-text-style",

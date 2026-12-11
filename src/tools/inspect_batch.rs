@@ -62,25 +62,26 @@ impl Tool for InspectBatch {
 }
 
 async fn run(
-    args: Value,
+    mut args: Value,
     config: &AppConfig,
     context: Option<ToolRequestContext>,
     token: CancellationToken,
 ) -> ToolResult {
     let _guard = token.clone().drop_guard();
-    let Some(operations) = args.get("operations").and_then(Value::as_array) else {
+    let Some(Value::Array(operations)) = args.as_object_mut().and_then(|o| o.remove("operations")) else {
         return ToolResult::error("operations must be an array");
     };
     if operations.is_empty() || operations.len() > 16 {
         return ToolResult::error("Supply 1 to 16 operations");
     }
-    let mut jobs = Vec::new();
-    for (i, op) in operations.iter().enumerate() {
+    let mut jobs = Vec::with_capacity(operations.len());
+    for (i, mut op) in operations.into_iter().enumerate() {
         let name = op.get("tool").and_then(Value::as_str).unwrap_or("");
         let Some(tool) = select(name) else {
             return ToolResult::error("Unsupported batch tool");
         };
-        let Some(params) = op.get("args").filter(|v| v.is_object()) else {
+        let name = tool.name();
+        let Some(params @ Value::Object(_)) = op.as_object_mut().and_then(|o| o.remove("args")) else {
             return ToolResult::error("Each operation needs an args object");
         };
         if name=="project_context" && params["sync_delta"]==true {
@@ -105,7 +106,7 @@ async fn run(
                 deps.push(n as usize - 1);
             }
         }
-        jobs.push(Some((tool, params.clone(), deps)));
+        jobs.push(Some((tool, params, deps)));
     }
     let count = jobs.len();
     let total = tool_output_token_budget(config);
@@ -151,14 +152,13 @@ async fn run(
                 )).map(|(_,g)|g).min_by_key(|g| g[0]);
                 if let Some(group) = group {
                     let ops: Vec<_> = group.iter().map(|i| {
-                        let (tool, params, _) = jobs[*i].as_ref().unwrap();
-                        (tool.name(), params.clone())
+                        let (tool, params, _) = jobs[*i].take().unwrap();
+                        (tool.name(), params)
                     }).collect();
                     let names: Vec<_> = ops.iter().map(|(name,_)| *name).collect();
                     let fused = run_shared_group(ops, &sub, token.child_token()).await;
                     if token.is_cancelled() { return ToolResult::error("Batch cancelled"); }
                     for ((i,name),mut result) in group.into_iter().zip(names).zip(fused) {
-                        jobs[i].take();
                         enforce_tool_result_budget(&mut result,share);
                         results[i]=Some((name,result));
                     }
@@ -168,15 +168,15 @@ async fn run(
             // Only fuse ready queries whose prerequisites have succeeded.
             // Incompatible requests continue through the ordinary dispatcher.
             let ready: Vec<_> = jobs.iter().enumerate().filter_map(|(i,job)|{
-                let (tool,params,deps)=job.as_ref()?;
+                let (tool,_,deps)=job.as_ref()?;
                 (tool.name()=="grep" && deps.iter().all(|d|results[*d].as_ref().is_some_and(|(_,r)|!r.is_error)))
-                    .then(||(i,params.clone()))
+                    .then_some(i)
             }).collect();
             if ready.len()>=2 {
-                let queries:Vec<_>=ready.iter().map(|(_,q)|q.clone()).collect();
+                let queries: Vec<_> = ready.iter().map(|&i| &jobs[i].as_ref().unwrap().1).collect();
                 if let Some(fused)=Grep::fused_file_queries(&queries,&sub,token.child_token()).await {
                     if token.is_cancelled(){return ToolResult::error("Batch cancelled");}
-                    for ((i,_),mut result) in ready.into_iter().zip(fused){
+                    for (i,mut result) in ready.into_iter().zip(fused){
                         jobs[i].take();
                         enforce_tool_result_budget(&mut result,share);
                         results[i]=Some(("grep",result));
@@ -187,16 +187,17 @@ async fn run(
                 // fuse, admit compatible zero-context searches among ready jobs.
                 // Dependencies remain a prerequisite, not a grouping hint.
                 let mut groups=std::collections::BTreeMap::<_,Vec<usize>>::new();
-                for (position,(_,query)) in ready.iter().enumerate(){
-                    if let Some(key)=Grep::compatible_group_key(query){groups.entry(key).or_default().push(position);}
+                for (&i, &query) in ready.iter().zip(&queries) {
+                    if let Some(key)=Grep::compatible_group_key(query){groups.entry(key).or_default().push(i);}
                 }
+                let groups: Vec<_> = groups.into_values().filter(|g| g.len() > 1).collect();
                 let mut fused_any=false;
-                for positions in groups.into_values().filter(|g|g.len()>1){
-                    let queries:Vec<_>=positions.iter().map(|p|ready[*p].1.clone()).collect();
+                for indices in groups {
+                    let queries: Vec<_> = indices.iter().map(|&i| &jobs[i].as_ref().unwrap().1).collect();
                     if let Some(fused)=Grep::fused_file_queries(&queries,&sub,token.child_token()).await{
                         if token.is_cancelled(){return ToolResult::error("Batch cancelled");}
-                        for (p,mut result) in positions.into_iter().zip(fused){
-                            let i=ready[p].0;jobs[i].take();
+                        for (i,mut result) in indices.into_iter().zip(fused){
+                            jobs[i].take();
                             enforce_tool_result_budget(&mut result,share);
                             results[i]=Some(("grep",result));
                         }

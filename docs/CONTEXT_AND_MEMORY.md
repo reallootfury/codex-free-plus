@@ -2261,7 +2261,7 @@ tests,native,holdout-v2,holdout-v3}.log.
 
 ## Current capture and recovery guidance
 
-The current browser companion is version 0.10.62. For current installation,
+The current browser companion is version 0.10.63. For current installation,
 permissions, capture controls, supported message sizes, queue limits, recovery,
 and troubleshooting, use the [browser companion guide](../packaging/chatgpt_capture/README.md).
 Earlier version sections above explain the design's evolution; they do not

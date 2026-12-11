@@ -2375,6 +2375,7 @@ test("a mounted or edited virtual row is collected without revisiting its loaded
   const deliveryTimers = [];
   const captures = [];
   const coverageReports=[];
+  const walkedScopes=[];
   const rows = Array.from({length: 257}, (_, i) => ({
     id: `10000000-0000-4000-a000-${String(i).padStart(12, "0")}`,
     role: "user", text: `Rendered row ${i}`, nodeType: 1
@@ -2394,6 +2395,7 @@ test("a mounted or edited virtual row is collected without revisiting its loaded
     setTimeout(fn, delay) { if(delay>=60000){const timer={fn,delay};deliveryTimers.push(timer);return timer;}timers.push({fn, delay}); return 1; },
     document: {body: {}, visibilityState: "visible", querySelector: (selector) => selector === "main" ? root : null,
       createTreeWalker(node) {
+        walkedScopes.push(node);
         let i = 0;
         return {currentNode: node, nextNode() {
           let next = rows[i++];
@@ -2420,7 +2422,7 @@ test("a mounted or edited virtual row is collected without revisiting its loaded
     containingMessage: (node) => node?.wrapper ? node.parentElement : rows.includes(node) ? node : null,
     messageMarker: node => node===nestedOwner||node===outerOwner ? {layout:"timeline",role:node.role,id:node.id}:null,
     visibleMessage: (node) => {
-      if (node.wrapper) return null;
+      if (node.wrapper || node.parentElement?.masked) return null;
       reads++;
       return node===nestedOwner?null:{...node, element: node};
     }};
@@ -2501,6 +2503,33 @@ test("a mounted or edited virtual row is collected without revisiting its loaded
   assert.equal(captures.at(-1).text,lateNested.text);
   assert.equal(reads - lateFrom,3,"opening a nested row should revisit only its owner and itself");
   t.diagnostic(`captured 3 newly rendered rows with ${reads - groupFrom} reads and no prefix rescan`);
+
+  for(const [index,attributeName] of ["hidden","aria-hidden","inert"].entries()){
+    const scope={wrapper:true,masked:true,nodeType:1,parentElement:group};
+    const nested={...nestedMount,id:`10000000-0000-4000-a000-00000000028${index}`,
+      text:`Independently rendered row revealed by ${attributeName}`,parentElement:scope};
+    scope.firstElementChild=nested;
+    scope.closest=selector=>scope.masked&&selector.includes(`[${attributeName}`)?scope:null;
+    scope.querySelector=()=>nested;
+    scope.contains=node=>node===scope||node===nested;
+    rows.push(scope,nested);
+    changed([{type:"childList",target:group,addedNodes:[scope]}]);
+    await drain();
+    assert.ok(!captures.some(message=>message.text===nested.text),"masked nested text is excluded");
+    const mutation={type:"attributes",target:scope,attributeName};
+    const walksBefore=walkedScopes.length;
+    changed([mutation]);
+    await drain();
+    assert.equal(walkedScopes.length,walksBefore,"a still-masked subtree needs no walk");
+    const revealFrom=reads;
+    scope.masked=false;
+    changed([mutation,mutation]);
+    await drain();
+    assert.equal(captures.at(-1).text,nested.text,"an attribute-only reveal must reach the nested message");
+    assert.equal(reads-revealFrom,3,"only the existing owner and the two nested stability observations are needed");
+    assert.deepEqual(walkedScopes.slice(walksBefore),[scope],"coalesce the reveal without walking the transcript root");
+  }
+  t.diagnostic("saved all three attribute-only reveals without revisiting 257 acknowledged rows");
 
   const recycled = {...mounted, id: "10000000-0000-4000-a000-000000000258", text: "Survives a virtual remount"};
   rows.push(recycled);

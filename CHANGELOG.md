@@ -24,6 +24,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Batch inspection and batched grep reuse the parsed request arguments
+  when grouping and dispatching work.
 - Truncate ASCII-heavy tool output at byte boundaries when the retained edge
   is ASCII, preserving the existing Unicode-aware fallback and output budgets.
 
@@ -33,12 +35,23 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Hybrid recall prefers locally coherent excerpts over scattered full-message
   matches in cross-chat multi-term retrieval without changing exact lookups.
 - Deep line seeking narrows dense buffered newline positions with bulk counts.
+- Batch file reads move the original requests into the workers, avoiding
+  a deep JSON clone for each file window.
 - Chat Capture 0.10.61 skips hidden or inert transcript roots so a stale
   view cannot prevent capture of the currently rendered transcript.
 - Cross-chat hybrid recall can recover terminology matches from additional
   conversations when repeated matches fill its first candidate pool.
 - Log triage counts repeated diagnostics in fixed slots and writes the
   same named counts to the report.
+
+### Fixed
+
+- Chat Capture 0.10.63 detects already-mounted messages that become visible
+  when a nested region is unmasked.
+- Automatic semantic recall uses a bounded eligibility-aware fallback when
+  superseded or dirty rows crowd out current evidence.
+- Global Codex MCP discovery skips retired Desktop Assistant helpers so
+  obsolete registrations do not block normal development startup.
 
 ## [1.9.1] - 2026-09-17
 
