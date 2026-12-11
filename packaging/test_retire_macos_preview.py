@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from retire_macos_preview import retire, FILES
+from retire_macos_preview import retire, FILES, install_target
 
 
 class PreviewTests(unittest.TestCase):
@@ -37,6 +37,46 @@ class PreviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unexpected contents"):
             retire(self.root, lambda: False)
         self.assertTrue((self.app / "Contents/Resources/user-data").exists())
+
+    def test_install_target_reuses_existing_system_or_user_bundle(self):
+        system = self.root / "system"
+        user = self.root / "user"
+        system.mkdir()
+        user.mkdir()
+        target = user / self.app.name
+        self.assertEqual(install_target(user, system), target)
+        self.app.rename(system / self.app.name)
+        self.assertEqual(install_target(user, system), system / self.app.name)
+        (system / self.app.name).rename(target)
+        self.assertEqual(install_target(user, system), target)
+
+    def test_install_target_refuses_duplicates_and_unrecognized_bundle(self):
+        system = self.root / "system"
+        user = self.root / "user"
+        system.mkdir()
+        user.mkdir()
+        self.app.rename(system / self.app.name)
+        target = user / self.app.name
+        target.mkdir()
+        with self.assertRaisesRegex(ValueError, "Multiple"):
+            install_target(user, system)
+        (system / self.app.name).rename(self.app)
+        with self.assertRaisesRegex(ValueError, "identity"):
+            install_target(user, system)
+        target.rmdir()
+
+    def test_install_target_refuses_linked_bundle(self):
+        user = self.root / "user"
+        user.mkdir()
+        target = user / self.app.name
+        try:
+            target.symlink_to(self.app, target_is_directory=True)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+            self.skipTest("Windows runner does not grant symlink creation")
+        with self.assertRaisesRegex(ValueError, "linked"):
+            install_target(user, self.root / "system")
 
 
 if __name__ == "__main__":

@@ -24,8 +24,11 @@ example, from `~/codex-free-plus` with the private macOS configuration:
 Use an explicit `--port` only if overriding that configuration's development
 port. A missing configuration is not a reason to disable authentication.
 
-From a source checkout, `bash macos-app/build.sh` installs the launcher in
-`~/Applications`. It uses the release executable from the checkout.
+From a source checkout, `bash macos-app/build.sh` updates the existing
+recognized launcher in `/Applications` or `~/Applications`. A new
+installation defaults to `~/Applications`. If both exist, it refuses to
+create or overwrite another copy; keep one recognized app in Finder first.
+It uses the release executable from the checkout.
 During development use `bash macos-app/build.sh --check` to run the native
 core tests and typecheck the interface without creating or installing another
 application bundle. Use `bash macos-app/build.sh --build-only` for the

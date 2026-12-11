@@ -75,7 +75,7 @@ jobs:
           python-version: "3.13"
       - name: Portable settings panel tests
         working-directory: packaging
-        run: python -B -m unittest -v test_control_panel test_workspace_sync test_development_tools test_desktop_style test_package_windows_installer test_package_unix_installer
+        run: python -B -m unittest -v test_control_panel test_workspace_sync test_development_tools test_desktop_style test_package_windows_installer test_package_unix_installer test_retire_macos_preview
       - name: Browser native messaging integration
         if: runner.os != 'Windows'
         env:
