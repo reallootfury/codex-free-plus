@@ -140,7 +140,7 @@ final class BridgeController: ObservableObject {
             return
         }
         guard let plan = commandPlan else { return }
-        reviewCommands(profile: plan.profile, expected: plan)
+        reviewCommands(profile: plan.profile, tools: plan.selected ?? [], expected: plan)
     }
 
     var installBlocker: String? {
@@ -148,7 +148,7 @@ final class BridgeController: ObservableObject {
                               running: active || externalListener)
     }
 
-    func reviewCommands(profile: String = "performance", expected: BrewProvisionPlan? = nil) {
+    func reviewCommands(profile: String = "performance", tools: [String] = [], expected: BrewProvisionPlan? = nil) {
         guard !commandReviewBusy, !maintenanceBusy else { return }
         let selected = configuration
         guard selected.hasPrefix("/"), !selected.contains("\0"),
@@ -167,16 +167,13 @@ final class BridgeController: ObservableObject {
         commandInventory = []
         commandReview = "Inspecting the selected configuration and launch PATH…"
         let home = paths.home
+        let toolArgs = tools.flatMap { ["--tool", $0] }
+        let reviewArgs = ["python3", "-I", "-B", helper.path, "--config", selected, "--review-profile", profile] + toolArgs
+        let provisionArgs = ["python3", "-I", "-B", helper.path, "--provision", profile] + toolArgs
         Task {
-            let (report, plan) = await Task.detached(priority: .utility) {
-                let report = try? runUtility("/usr/bin/env",
-                    arguments: ["python3", "-I", "-B", helper.path, "--config", selected, "--inventory"],
-                    cwd: home, environment: env)
-                let planned = try? runUtility("/usr/bin/env",
-                    arguments: ["python3", "-I", "-B", helper.path, "--provision", profile],
-                    cwd: home, environment: env)
-                let plan = planned.flatMap { $0.status == 0 ? BrewProvisionPlan.parse($0.text) : nil }
-                return (report, plan)
+            let snapshot = await Task.detached(priority: .utility) {
+                let report = try? runUtility("/usr/bin/env", arguments: reviewArgs, cwd: home, environment: env)
+                return report.flatMap { $0.status == 0 ? CommandReviewSnapshot.parse($0.text) : nil }
             }.value
             defer { commandReviewBusy = false }
             guard self.configuration == selected else {
@@ -184,14 +181,15 @@ final class BridgeController: ObservableObject {
                 return
             }
             // Never surface arbitrary helper stderr or configuration content.
-            if let report, report.status == 0, let rows = CommandInventoryRow.parse(report.text) {
+            if let snapshot {
+                let rows = snapshot.rows
                 commandInventory = rows
                 commandReview = "\(rows.filter { $0.availability == "Found on PATH" }.count) found · \(rows.filter { $0.availability == "Not found" }.count) missing. Inventory reflects the selected file and manager PATH, not a running server."
             } else {
                 commandReview = "Command inventory failed. Check Python 3, the selected configuration and file permissions."
                 return
             }
-            guard let plan else {
+            guard let plan = snapshot?.plan else {
                 commandReview += "\nInstallation plan unavailable. Use Copy tool setup for terminal diagnostics."
                 return
             }
@@ -232,7 +230,7 @@ final class BridgeController: ObservableObject {
             let installed = await Task.detached(priority: .utility) {
                 // Bind the local click to the exact package list and executable.
                 guard let fresh = try? runUtility("/usr/bin/env",
-                    arguments: ["python3", "-I", "-B", helper.path, "--provision", profile],
+                    arguments: provisionArgs,
                     cwd: home, environment: env), fresh.status == 0,
                     BrewProvisionPlan.parse(fresh.text) == plan else {
                     return (false, "Installation plan changed; review again.")
@@ -250,7 +248,7 @@ final class BridgeController: ObservableObject {
                     return (false, "Installation stopped. Some packages may have changed; use the terminal setup fallback for details.")
                 }
                 guard let verified = try? runUtility("/usr/bin/env",
-                    arguments: ["python3", "-I", "-B", helper.path, "--provision", profile],
+                    arguments: provisionArgs,
                     cwd: home, environment: env), verified.status == 0,
                     let after = BrewProvisionPlan.parse(verified.text), after.blocked == nil,
                     after.manager == plan.manager, after.requested_commands == plan.requested_commands,
@@ -263,14 +261,15 @@ final class BridgeController: ObservableObject {
                 commandReview = installed.1 + " Configuration selection changed; review again."
                 return
             }
-            if installed.0, let updated = await Task.detached(priority: .utility, operation: {
+            if let updated = await Task.detached(priority: .utility, operation: {
                 try? runUtility("/usr/bin/env",
-                    arguments: ["python3", "-I", "-B", helper.path, "--config", selected, "--inventory"],
+                    arguments: ["python3", "-I", "-B", helper.path, "--config", selected, "--review-profile", profile],
                     cwd: home, environment: env)
             }).value, updated.status == 0, self.configuration == selected,
-                let rows = CommandInventoryRow.parse(updated.text) {
-                commandInventory = rows
-                commandReview = installed.1 + " Review again to refresh the installation plan."
+                let refreshed = CommandReviewSnapshot.parse(updated.text) {
+                commandInventory = refreshed.rows
+                commandPlan = refreshed.plan
+                commandReview = installed.1 + " Inventory and installation plan refreshed."
             } else {
                 commandReview = installed.1
             }
@@ -1004,6 +1003,15 @@ struct MainView: View {
                             }
                             TableColumn("Configured access") { row in
                                 Text(row.permission).foregroundStyle(inventoryColor(row.status))
+                            }
+                            TableColumn("Next action") { row in
+                                if row.package != nil, let plan = controller.commandPlan {
+                                    Button("Review " + (row.package ?? row.command)) {
+                                        controller.reviewCommands(profile: plan.profile, tools: [row.command])
+                                    }.disabled(controller.commandReviewBusy || controller.maintenanceBusy)
+                                } else {
+                                    Text(row.action ?? "Review again").foregroundStyle(.secondary)
+                                }
                             }
                         }
                         .frame(minHeight: 300, idealHeight: 340)

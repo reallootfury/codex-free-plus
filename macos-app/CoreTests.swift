@@ -111,6 +111,11 @@ struct CoreTests {
             }
         }
         let reviewed = BrewProvisionPlan.parse(brew)
+        let targeted = brew.replacingOccurrences(of: "\"selected\":null", with: "\"selected\":[\"rg\"]")
+        check(BrewProvisionPlan.parse(targeted)?.installStep == ["/opt/homebrew/bin/brew","install","ripgrep"], "targeted package plan accepted")
+        check(BrewProvisionPlan.parse(targeted.replacingOccurrences(of: "\"selected\":[\"rg\"]", with: "\"selected\":[\"git\"]"))?.installStep == nil, "inconsistent targeted plan rejected")
+        check(CommandReviewSnapshot.parse("{\"rows\":" + inventory + ",\"plan\":" + targeted + "}")?.plan.selected == ["rg"], "combined review snapshot")
+        check(CommandReviewSnapshot.parse("{\"rows\":" + inventory.replacingOccurrences(of: "git", with: "rg") + ",\"plan\":" + targeted + "}") == nil, "combined duplicate rows rejected")
         check(commandInstallBlocker(plan: reviewed, busy: false, running: false) == nil, "reviewed install enabled")
         check(commandInstallBlocker(plan: reviewed, busy: false, running: true) != nil, "running bridge prevents install")
         check(commandInstallBlocker(plan: reviewed, busy: true, running: false) != nil, "busy manager prevents install")

@@ -553,8 +553,8 @@ class PreferenceTests(unittest.TestCase):
                         self.assertFalse(ui["review_rows"])
                         table = ui["inventory_table"]
                         rows = [table.item(i, "values") for i in table.get_children()]
-                        self.assertIn(("git", "Found on PATH", "Allowed"), rows)
-                        self.assertIn(("rg", "Not found", "Not granted"), rows)
+                        self.assertIn(("git", "Found on PATH", "Allowed", "Ready"), rows)
+                        self.assertIn(("rg", "Not found", "Not granted", "Review installation"), rows)
                         tags = {table.item(i, "values")[0]: table.item(i, "tags")
                                 for i in table.get_children()}
                         self.assertEqual(tags["git"], ("ready",))

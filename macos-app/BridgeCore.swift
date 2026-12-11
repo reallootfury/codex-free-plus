@@ -484,6 +484,8 @@ struct CommandInventoryRow: Decodable, Identifiable {
     let command: String
     let availability: String
     let permission: String
+    var package: String? = nil
+    var action: String? = nil
     var id: String { command }
     var status: CommandInventoryStatus {
         if availability == "Not found" { return .missing }
@@ -493,11 +495,27 @@ struct CommandInventoryRow: Decodable, Identifiable {
 
     static func parse(_ text: String) -> [Self]? {
         guard let rows = try? JSONDecoder().decode([Self].self, from: Data(text.utf8)),
-              rows.count <= 128, Set(rows.map(\.command)).count == rows.count,
+              valid(rows) else { return nil }
+        return rows
+    }
+
+    static func valid(_ rows: [Self]) -> Bool {
+        rows.count <= 128 && Set(rows.map(\.command)).count == rows.count &&
               rows.allSatisfy({ !$0.command.isEmpty && $0.command.utf8.count <= 128 &&
                   ["Found on PATH", "Not found", "Unverified alias"].contains($0.availability) &&
-                  ["Allowed", "Not granted", "Not verified"].contains($0.permission) }) else { return nil }
-        return rows
+                  ["Allowed", "Not granted", "Not verified"].contains($0.permission) &&
+                  ($0.package?.utf8.count ?? 0) <= 128 && ($0.action?.utf8.count ?? 0) <= 256 })
+    }
+}
+
+struct CommandReviewSnapshot: Decodable {
+    let rows: [CommandInventoryRow]
+    let plan: BrewProvisionPlan
+
+    static func parse(_ text: String) -> Self? {
+        guard let snapshot = try? JSONDecoder().decode(Self.self, from: Data(text.utf8)),
+              CommandInventoryRow.valid(snapshot.rows) else { return nil }
+        return snapshot
     }
 }
 
@@ -517,8 +535,9 @@ struct BrewProvisionPlan: Decodable, Equatable {
     }
 
     var installStep: [String]? {
-        guard platform == "Darwin", ["build", "performance"].contains(profile),
-              manager == "brew", blocked == nil, selected == nil,
+        guard platform == "Darwin", ["essential", "build", "performance"].contains(profile),
+              manager == "brew", blocked == nil,
+              selected.map({ !$0.isEmpty && $0.count <= 64 && $0 == requested_commands }) ?? true,
               !packages.isEmpty, packages.count <= 64, steps.count == 1,
               packages.allSatisfy({ name in
                   !name.isEmpty && !name.hasPrefix("-") && name.utf8.count <= 128 &&
@@ -536,7 +555,10 @@ func commandInstallBlocker(plan: BrewProvisionPlan?, busy: Bool, running: Bool) 
     if running { return "Stop the bridge or resolve the occupied port before installing." }
     guard let plan else { return "Review command access to prepare an installation plan." }
     if let blocked = plan.blocked { return blocked }
-    if plan.packages.isEmpty { return "No mapped packages need installation for this profile." }
+    if plan.packages.isEmpty {
+        return plan.remaining_unmapped.isEmpty ? "No mapped packages need installation for this profile." :
+            "No automatic packages remain. Missing unmapped commands need manual setup or PATH repair."
+    }
     if plan.installStep == nil { return "Installation plan unavailable; use Copy tool setup." }
     return nil
 }

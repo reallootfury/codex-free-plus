@@ -24,13 +24,13 @@ from managed_bridge import ManagedBridge, port_occupied, poll_interval_ms, liste
 from development_tools import (merge_config, desktop_provision_plan, desktop_failure,
                                install_desktop_reviewed, local_lookup, package_choices,
                                select_package_plan, refresh_windows_path, llvm_path_repair,
-                               repair_llvm_path, stream_install_step, inventory_rows)
+                               repair_llvm_path, stream_install_step, reviewed_inventory_rows)
 from functools import lru_cache
 from desktop_style import DesktopStyle, set_scrollbar, update_event_text
 
 # Desktop UI release; independent of the selected bridge and preference schema.
-PANEL_VERSION = "1.3.29"
-PANEL_BUILD = "178"
+PANEL_VERSION = "1.3.30"
+PANEL_BUILD = "179"
 PANEL_IDENTITY = f"v{PANEL_VERSION} · build {PANEL_BUILD}"
 
 class InstallOutput:
@@ -1326,11 +1326,11 @@ def build_panel(root, preferences_path=None):
               wraplength=540, justify="left").pack(anchor="w", pady=(0, 6))
     inventory_body = ttk.Frame(inventory_panel)
     inventory_body.pack(fill="x")
-    inventory_table = ttk.Treeview(inventory_body, columns=("command", "path", "permission"),
+    inventory_table = ttk.Treeview(inventory_body, columns=("command", "path", "permission", "action"),
                                    show="headings", height=14, selectmode="none",
                                    style="CommandInventory.Treeview")
-    for key, heading, width in (("command", "Command", 155), ("path", "Availability", 170),
-                                ("permission", "Configured access", 185)):
+    for key, heading, width in (("command", "Command", 135), ("path", "Availability", 125),
+                                ("permission", "Configured access", 125), ("action", "Next action", 170)):
         inventory_table.heading(key, text=heading)
         inventory_table.column(key, width=width, minwidth=85)
     inventory_scroll = ttk.Scrollbar(inventory_body, orient="vertical", command=inventory_table.yview)
@@ -1352,10 +1352,12 @@ def build_panel(root, preferences_path=None):
 
     traces.append((config, config.trace_add("write", clear_inventory)))
 
-    def show_inventory(result):
+    def show_inventory(result, plan=None):
         clear_inventory()
-        for row in inventory_rows(result):
-            inventory_table.insert("", "end", values=(row["command"], row["availability"], row["permission"]),
+        for row in reviewed_inventory_rows(result, plan):
+            action = ("Repair LLVM PATH" if result.get("llvm_repair") and row["command"] == "clang"
+                      and row["availability"] == "Not found" else row["action"])
+            inventory_table.insert("", "end", values=(row["command"], row["availability"], row["permission"], action),
                                    tags=(inventory_status(row),))
         inventory_summary.set(f"{len(result['installed_candidates'])} found · "
                               f"{len(result['missing_candidates'])} missing · "
@@ -1514,7 +1516,7 @@ def build_panel(root, preferences_path=None):
             elif config.get() != selected:
                 finish("Configuration selection changed. Review again.")
             else:
-                show_inventory(result)
+                show_inventory(result, plan)
                 if read_only or manager.active() or external_listener:
                     finish("Review only — stop the running bridge or resolve the occupied port, then review again to install tools or grant access.")
                     select_page("Settings")
