@@ -1010,6 +1010,59 @@ async fn archive_reconciliation_tools_reject_mixed_scopes_and_stale_guards(){
 }
 
 #[tokio::test]
+async fn archive_known_values_compare_is_complete_compact_and_guarded(){
+    use sha2::{Digest,Sha256};
+    let root=TempDir::new().unwrap();
+    let mut cfg=make_config(&root);
+    std::fs::create_dir_all(&cfg.work_dir).unwrap();
+    cfg.output.max_tool_output_tokens=Some(8192);
+    let session=SessionState::new();
+    let digest=|s:&str|format!("{:x}",Sha256::digest(s.as_bytes()));
+    let known=json!({"equal":digest("ÉTÉ"),"changed":digest("old"),"missing":digest("lost"),"absent":"none","new":"none"});
+    let request=json!({"scope":"archive","manifest":true,"known_values":known});
+    let empty=Recall.call(request.clone(),&cfg,&session).await;
+    assert!(!empty.is_error,"{}",empty.joined_text());
+    let empty:serde_json::Value=serde_json::from_str(&empty.joined_text()).unwrap();
+    assert_eq!(empty,json!({"scope":"archive","compared":5,"unchanged":2,"differences":{"equal":"none","changed":"none","missing":"none"}}));
+    let stored=Remember.call(json!({"scope":"archive","notes":[{"key":"equal","value":"ÉTÉ"},{"key":"changed","value":"current"},{"key":"new","value":"destination only"}]}),&cfg,&session).await;
+    assert!(!stored.is_error,"{}",stored.joined_text());
+    let expected=json!({"scope":"archive","compared":5,"unchanged":2,"differences":{"changed":digest("current"),"missing":"none","new":digest("destination only")}});
+    let actual=Recall.call(request.clone(),&cfg,&session).await;
+    assert!(!actual.is_error,"{}",actual.joined_text());
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&actual.joined_text()).unwrap(),expected);
+    let group=Recall.call(json!({"scope":"archive","queries":[{"manifest":true,"known_values":known},{"manifest":true,"keys":["equal"]}]}),&cfg,&session).await;
+    assert!(!group.is_error,"{}",group.joined_text());
+    let group:serde_json::Value=serde_json::from_str(&group.joined_text()).unwrap();
+    assert_eq!(group["pages"][0],expected);
+    assert_eq!(group["pages"][1]["notes"][0]["value_sha256"],digest("ÉTÉ"));
+    for args in [
+        json!({"scope":"archive","manifest":true,"known_values":{}}),
+        json!({"scope":"archive","manifest":true,"known_values":{" equal":"none"}}),
+        json!({"scope":"archive","manifest":true,"known_values":{"equal":"BAD"}}),
+        json!({"scope":"archive","manifest":true,"known_values":{"equal":null}}),
+        json!({"scope":"archive","manifest":true,"known_values":known,"limit":1}),
+        json!({"scope":"archive","known_values":known}),
+        json!({"scope":"working","manifest":true,"known_values":known}),
+        json!({"scope":"archive","queries":[{"known_values":known}]}),
+        json!({"scope":"context","queries":[{"manifest":true,"known_values":known}]}),
+    ]{assert!(Recall.call(args,&cfg,&session).await.is_error);}
+    // An intervening destination edit cannot be overwritten by a stale
+    // comparison receipt; the existing guarded write remains authoritative.
+    let saved=Remember.call(json!({"scope":"archive","key":"changed","value":"later"}),&cfg,&session).await;
+    assert!(!saved.is_error);
+    let stale=Remember.call(json!({"scope":"archive","notes":[{"key":"changed","value":"old"},{"key":"missing","value":"lost"}],"expected_values":{"changed":expected["differences"]["changed"],"missing":"none"}}),&cfg,&session).await;
+    assert!(stale.is_error);
+    let absent=Recall.call(json!({"scope":"archive","manifest":true,"known_values":{"missing":"none","changed":digest("later")}}),&cfg,&session).await;
+    assert!(!absent.is_error);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&absent.joined_text()).unwrap()["unchanged"],2);
+    cfg.output.max_tool_output_tokens=Some(128);
+    let large=Recall.call(json!({"scope":"archive","manifest":true,"known_values":{("x".repeat(256)):digest("missing"),("y".repeat(256)):digest("missing")}}),&cfg,&session).await;
+    assert!(large.is_error,"Must fail rather than silently omit differences");
+    cfg.memory.archive_mib=Some(0);
+    assert!(Recall.call(request,&cfg,&session).await.is_error);
+}
+
+#[tokio::test]
 async fn update_plan_set_in_one_session_recalled_in_next() {
     let root = TempDir::new().unwrap();
     let config = make_config(&root);

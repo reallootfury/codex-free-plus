@@ -158,6 +158,10 @@ benchmarks:
     exec: ./target/release/examples/bench_archive_batch --grouped-manifest-baseline
   - name: archive-manifest-groups-batched
     exec: ./target/release/examples/bench_archive_batch --grouped-manifest
+  - name: archive-known-values-baseline
+    exec: ./target/release/examples/bench_archive_batch --compare-known-baseline
+  - name: archive-known-values-compact
+    exec: ./target/release/examples/bench_archive_batch --compare-known
   - name: archive-write-individual
     exec: ./target/release/examples/bench_archive_write_batch
   - name: archive-write-batch

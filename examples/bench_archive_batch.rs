@@ -8,6 +8,55 @@ async fn main(){
     let mut cfg=default_config(root.path().to_path_buf());
     cfg.memory.dir=Some(root.path().join("state").to_string_lossy().into_owned());
     let session=SessionState::new();
+    if std::env::args().any(|a|a=="--compare-known"||a=="--compare-known-baseline"){
+        use sha2::{Digest,Sha256};
+        let compact=std::env::args().any(|a|a=="--compare-known");
+        cfg.output.max_tool_output_tokens=Some(8192);
+        let value=|i:usize|format!("verified reconciliation evidence {i} ÉTÉ \\ \n").repeat(100);
+        let hashes=(0..64).map(|i|format!("{:x}",Sha256::digest(value(i).as_bytes()))).collect::<Vec<_>>();
+        let notes=(0..64).map(|i|json!({"key":format!("note-{i:03}"),"value":value(i)})).collect::<Vec<_>>();
+        let r=Remember.call(json!({"scope":"archive","notes":notes}),&cfg,&session).await;
+        assert!(!r.is_error,"{}",r.joined_text());
+        let mut request_bytes=0usize;
+        let mut response_bytes=0usize;
+        for round in 0..128{
+            let start=round%32;
+            let keys=(start..start+32).map(|i|format!("note-{i:03}")).collect::<Vec<_>>();
+            let mut known=serde_json::Map::new();
+            for (i,key) in keys.iter().enumerate(){known.insert(key.clone(),json!(hashes[start+i]));}
+            let mut expected=serde_json::Map::new();
+            if round%2==1{
+                known.insert(keys[0].clone(),json!("none"));
+                expected.insert(keys[0].clone(),json!(hashes[start]));
+            }
+            let args=if compact{json!({"scope":"archive","manifest":true,"known_values":known})}
+                else{json!({"scope":"archive","manifest":true,"keys":keys,"limit":32})};
+            request_bytes+=args.to_string().len();
+            let r=Recall.call(args,&cfg,&session).await;
+            assert!(!r.is_error,"{}",r.joined_text());
+            let text=r.joined_text();
+            response_bytes+=text.len();
+            let page:Value=serde_json::from_str(&text).unwrap();
+            if compact{
+                assert_eq!(page["compared"],32);
+                assert_eq!(page["unchanged"],32-expected.len());
+                assert_eq!(page["differences"],json!(expected));
+            }else{
+                assert!(page["next_after_key"].is_null());
+                let notes=page["notes"].as_array().unwrap();
+                assert_eq!(notes.len(),32);
+                let mut differences=serde_json::Map::new();
+                for note in notes{
+                    let key=note["key"].as_str().unwrap();
+                    if known[key]!=note["value_sha256"]{differences.insert(key.to_owned(),note["value_sha256"].clone());}
+                }
+                assert_eq!(differences,expected);
+            }
+            std::hint::black_box(page);
+        }
+        println!("Comparison payload: {request_bytes} request bytes, {response_bytes} response bytes");
+        return;
+    }
     if std::env::args().any(|a|a=="--grouped-manifest"||a=="--grouped-manifest-baseline"){
         use sha2::{Digest,Sha256};
         let grouped=std::env::args().any(|a|a=="--grouped-manifest");

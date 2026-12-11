@@ -84,6 +84,7 @@ impl Tool for Recall {
         let mut batch_schema=json!({"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"query":{"type":"string"},"key":{"type":"string"},"keys":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"string"}},"terms":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string"}},"goal":{"type":"string"},"include_history":{"type":"boolean"},"include_transcripts":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"after_key":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":64},"keys_only":{"type":"boolean"},"task":{"type":"string"},"checkpoint_id":{"type":"integer","minimum":1,"maximum":9007199254740991u64},"summary_only":{"type":"boolean"},"evidence_key":{"type":"string"},"value_offset":{"type":"integer","minimum":0},"value_sha256":{"type":"string"}},"additionalProperties":false},"description":"Archive, context, transcript or checkpoints scope: 1..16 queries in one read snapshot. Archive accepts page filters or exact key with value_offset and continuation hash. Context accepts goal or terms with optional include_history, include_transcripts, limit and keys_only. Checkpoints accepts exact summary/frozen evidence chunks or ranked terms with limit and paired before_score/before_id. Transcript accepts independent searches, exact conversation/message_id chunks or capture_status=true with conversation. Pages follow input order and share the output budget."});
         let properties=batch_schema["items"]["properties"].as_object_mut().expect("static batch properties");
         properties.insert("manifest".into(),json!({"type":"boolean","description":"Archive queries only: true requests a hash-only manifest page; optional exact keys, after_key and limit."}));
+        properties.insert("known_values".into(),json!({"type":"object","minProperties":1,"maxProperties":64,"additionalProperties":{"type":"string"},"description":"Archive manifest=true only: exact normalized keys mapped to observed SHA-256 or none; returns only differences, all-or-error. No other page filters."}));
         properties.insert("before_score".into(),json!({"type":"integer","minimum":1,"maximum":40}));
         properties.insert("before_id".into(),json!({"type":"integer","minimum":1,"maximum":9007199254740991u64}));
         properties.insert("after_message_id".into(), json!({"type":"string"}));
@@ -135,6 +136,7 @@ impl Tool for Recall {
         });
         let properties=schema["properties"].as_object_mut().expect("static properties");
         properties.insert("manifest".into(),json!({"type":"boolean","description":"Archive only: true returns a metadata-only cursor page including value SHA-256. Optional keys selects 1..64 exact note keys; repeat the same keys with next_after_key for subsequent pages."}));
+        properties.insert("known_values".into(),json!({"type":"object","minProperties":1,"maxProperties":64,"additionalProperties":{"type":"string"},"description":"Archive manifest=true only: map 1..64 exact normalized keys to a lowercase SHA-256 or none. Returns compared/unchanged counts and only differing local hashes (none for absent). All-or-error; no other page filters."}));
         properties.insert("after_message_id".into(), json!({"type":"string","description":"Transcript scope with exact conversation. Browse exclusively after this exact message ID in ascending archive capture order. Follow next_after_message_id until null. External chronology and reply relationships are unverified."}));
         properties.insert("include_working".into(), json!({"type":"boolean","description":"Context scope only: include matching working notes under the shared output budget. Default false."}));
         properties.insert("plan_only".into(), json!({"type":"boolean","description":"Working scope: true returns the saved plan as lossless UTF-8 chunks of JSON. Use without key or list filters."}));
@@ -157,7 +159,7 @@ impl Tool for Recall {
     }
 
     async fn call(&self, args: Value, config: &AppConfig, session: &SessionState) -> ToolResult {
-        if args.get("manifest").is_some(){
+        if args.get("manifest").is_some()||args.get("known_values").is_some(){
             if args["scope"]!="archive"{return ToolResult::error("manifest requires scope=archive");}
             let config=config.clone();
             return match tokio::task::spawn_blocking(move || crate::memory_archive::manifest(&config,&args)).await{
