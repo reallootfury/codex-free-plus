@@ -242,6 +242,8 @@ benchmarks:
     exec: node packaging/bench_capture_wire.mjs short
   - name: capture-validation-packed
     exec: node packaging/bench_capture_validation.mjs packed
+  - name: capture-validation-packed-legacy
+    exec: node packaging/bench_capture_validation.mjs packed --legacy
   - name: capture-validation-ordinary
     exec: node packaging/bench_capture_validation.mjs ordinary
   - name: capture-validation-large
