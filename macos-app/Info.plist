@@ -9,8 +9,8 @@
     <key>CFBundleDisplayName</key><string>Codex Free Plus</string>
     <key>CFBundleIconFile</key><string>AppIcon.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.3.31</string>
-    <key>CFBundleVersion</key><string>180</string>
+    <key>CFBundleShortVersionString</key><string>1.3.32</string>
+    <key>CFBundleVersion</key><string>181</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
 </dict>
