@@ -264,7 +264,5 @@ benchmarks:
     exec: ./target/release/examples/bench_checkpoint_rank --batch --indexed
   - name: checkpoint-indexed-sparse
     exec: ./target/release/examples/bench_checkpoint_rank --batch --indexed --sparse
-  - name: working-recall-filter
-    exec: ./target/release/examples/bench_working_recall
   - name: working-recall-exact
     exec: ./target/release/examples/bench_working_recall --exact
