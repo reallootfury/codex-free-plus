@@ -476,6 +476,22 @@ struct UtilityResult {
 
 // Only the installed, bundled helper produces these read-only plans.
 // Never treat a project-provided string as a package-manager command.
+struct CommandInventoryRow: Decodable, Identifiable {
+    let command: String
+    let availability: String
+    let permission: String
+    var id: String { command }
+
+    static func parse(_ text: String) -> [Self]? {
+        guard let rows = try? JSONDecoder().decode([Self].self, from: Data(text.utf8)),
+              rows.count <= 128, Set(rows.map(\.command)).count == rows.count,
+              rows.allSatisfy({ !$0.command.isEmpty && $0.command.utf8.count <= 128 &&
+                  ["Found on PATH", "Not found", "Unverified alias"].contains($0.availability) &&
+                  ["Allowed", "Not granted", "Not verified"].contains($0.permission) }) else { return nil }
+        return rows
+    }
+}
+
 struct BrewProvisionPlan: Decodable, Equatable {
     let platform: String
     let profile: String

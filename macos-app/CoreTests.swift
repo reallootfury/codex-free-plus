@@ -100,6 +100,10 @@ struct CoreTests {
         let brew = """
         {"platform":"Darwin","profile":"build","manager":"brew","packages":["ripgrep"],"steps":[["/opt/homebrew/bin/brew","install","ripgrep"]],"blocked":null,"selected":null,"requested_commands":["rg"],"remaining_unmapped":[]}
         """
+        let inventory = #"[{"command":"rg","availability":"Not found","permission":"Not verified"},{"command":"git","availability":"Found on PATH","permission":"Allowed"}]"#
+        check(CommandInventoryRow.parse(inventory)?.map(\.command) == ["rg", "git"], "structured command inventory")
+        check(CommandInventoryRow.parse(inventory.replacingOccurrences(of: "git", with: "rg")) == nil, "duplicate inventory rows rejected")
+        check(CommandInventoryRow.parse(inventory.replacingOccurrences(of: "Not found", with: "Unknown")) == nil, "unknown inventory status rejected")
         check(BrewProvisionPlan.parse(brew)?.installStep == ["/opt/homebrew/bin/brew","install","ripgrep"], "fixed brew install plan")
         check(BrewProvisionPlan.parse(brew.replacingOccurrences(of: "\"install\"", with: "\"upgrade\""))?.installStep == nil, "reject unexpected operation")
         check(BrewProvisionPlan.parse(brew.replacingOccurrences(of: "ripgrep", with: "--force"))?.installStep == nil, "reject package options")
