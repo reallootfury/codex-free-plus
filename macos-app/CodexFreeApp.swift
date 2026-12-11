@@ -135,11 +135,17 @@ final class BridgeController: ObservableObject {
     }
 
     func installReviewedTools() {
-        guard !active, !externalListener, let plan = commandPlan, plan.installStep != nil else {
-            commandReview = "Stop the bridge and review an available Homebrew installation plan first."
+        if let blocker = installBlocker {
+            commandReview = blocker
             return
         }
+        guard let plan = commandPlan else { return }
         reviewCommands(profile: plan.profile, expected: plan)
+    }
+
+    var installBlocker: String? {
+        commandInstallBlocker(plan: commandPlan, busy: commandReviewBusy || maintenanceBusy,
+                              running: active || externalListener)
     }
 
     func reviewCommands(profile: String = "performance", expected: BrewProvisionPlan? = nil) {
@@ -941,9 +947,17 @@ struct MainView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Review executable availability and configured permissions separately. The running bridge may use a different PATH or configuration.")
                         .font(.callout).foregroundStyle(.secondary)
-                    Button(controller.commandReviewBusy ? "Reviewing…" : "Review command access") {
-                        controller.reviewCommands()
-                    }.disabled(controller.commandReviewBusy || controller.maintenanceBusy)
+                    HStack {
+                        Button(controller.commandReviewBusy ? "Reviewing…" : "Review command access") {
+                            controller.reviewCommands()
+                        }.disabled(controller.commandReviewBusy || controller.maintenanceBusy)
+                        Button("Install missing tools") { controller.installReviewedTools() }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(controller.installBlocker != nil)
+                    }
+                    if let blocker = controller.installBlocker {
+                        Text(blocker).font(.caption).foregroundStyle(.secondary)
+                    }
                     Menu("Copy tool setup") {
                         ForEach(["essential", "build", "performance"], id: \.self) { profile in
                             Button(profile.capitalized) {
@@ -966,14 +980,6 @@ struct MainView: View {
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    if !controller.commandInventory.isEmpty {
-                        Table(controller.commandInventory) {
-                            TableColumn("Command", value: \.command)
-                            TableColumn("Availability", value: \.availability)
-                            TableColumn("Configured access", value: \.permission)
-                        }
-                        .frame(minHeight: 240, idealHeight: 280)
-                    }
                     if let plan = controller.commandPlan {
                         Text("Installation profile: \(plan.profile.capitalized)").font(.headline)
                         Text(plan.packages.isEmpty ? "No mapped packages missing." : "Missing packages: " + plan.packages.joined(separator: ", "))
@@ -982,9 +988,25 @@ struct MainView: View {
                             Text("Manual setup may be needed: " + plan.remaining_unmapped.joined(separator: ", "))
                                 .font(.caption).foregroundStyle(.secondary)
                         }
-                        Button("Install missing tools") { controller.installReviewedTools() }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(plan.installStep == nil || controller.active || controller.externalListener || controller.commandReviewBusy || controller.maintenanceBusy)
+                    }
+                    if !controller.commandInventory.isEmpty {
+                        HStack(spacing: 14) {
+                            Text("Ready").foregroundStyle(inventoryColor(.ready))
+                            Text("Missing").foregroundStyle(inventoryColor(.missing))
+                            Text("Needs attention").foregroundStyle(inventoryColor(.attention))
+                        }.font(.caption)
+                        Table(controller.commandInventory) {
+                            TableColumn("Command") { row in
+                                Text(row.command).foregroundStyle(inventoryColor(row.status))
+                            }
+                            TableColumn("Availability") { row in
+                                Text(row.availability).foregroundStyle(inventoryColor(row.status))
+                            }
+                            TableColumn("Configured access") { row in
+                                Text(row.permission).foregroundStyle(inventoryColor(row.status))
+                            }
+                        }
+                        .frame(minHeight: 300, idealHeight: 340)
                     }
                     Text("Review is read-only and works while a bridge is running. Stop the bridge before installing. Permission updates remain a separate local terminal review via Copy tool setup.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -1008,6 +1030,19 @@ struct MainView: View {
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
             }
         }
+    }
+
+    private func inventoryColor(_ status: CommandInventoryStatus) -> Color {
+        let rgb: (Double, Double, Double)
+        switch (status, scheme == .dark) {
+        case (.ready, false): rgb = (23, 101, 45)
+        case (.missing, false): rgb = (161, 37, 37)
+        case (.attention, false): rgb = (128, 85, 0)
+        case (.ready, true): rgb = (132, 219, 153)
+        case (.missing, true): rgb = (255, 146, 146)
+        case (.attention, true): rgb = (244, 203, 112)
+        }
+        return Color(red: rgb.0 / 255, green: rgb.1 / 255, blue: rgb.2 / 255)
     }
 
     var performance: some View {
