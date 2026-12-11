@@ -13,6 +13,30 @@ from unittest.mock import MagicMock
 
 
 class DevelopmentToolsTests(unittest.TestCase):
+    def test_gui_inventory_is_catalog_only_and_read_only(self):
+        from development_tools import inventory_rows
+        result = report("Windows", ["git", "node", "private-custom-name"],
+                        lambda name: {"git": "git.exe", "rg": "rg.exe",
+                                      "python": r"C:\Users\fixture\WindowsApps\python.exe"}.get(name))
+        rows = {row["command"]: row for row in inventory_rows(result)}
+        self.assertNotIn("private-custom-name", rows)
+        self.assertEqual(rows["git"]["permission"], "Allowed")
+        self.assertEqual(rows["rg"]["permission"], "Not granted")
+        self.assertEqual(rows["node"]["availability"], "Not found")
+        self.assertEqual(rows["node"]["permission"], "Allowed")
+        self.assertEqual(rows["python"]["availability"], "Unverified alias")
+        self.assertEqual(rows["python"]["permission"], "Not granted")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / "config.json"
+            path.write_text('{"allowedCommands":["private-custom-name"],"other":"private-value"}')
+            original = path.read_bytes()
+            with patch("sys.argv", ["development_tools.py", "--config", str(path), "--inventory"]), \
+                 patch("sys.stdout", new_callable=io.StringIO) as output:
+                main()
+                self.assertNotIn("private-", output.getvalue())
+                self.assertTrue(json.loads(output.getvalue()))
+            self.assertEqual(path.read_bytes(), original)
+
     def test_streamed_installer_combines_output_and_reports_exit(self):
         from development_tools import stream_install_step
         chunks = []

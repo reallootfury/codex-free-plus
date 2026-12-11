@@ -24,7 +24,7 @@ from managed_bridge import ManagedBridge, port_occupied, poll_interval_ms, liste
 from development_tools import (merge_config, desktop_provision_plan, desktop_failure,
                                install_desktop_reviewed, local_lookup, package_choices,
                                select_package_plan, refresh_windows_path, llvm_path_repair,
-                               repair_llvm_path, stream_install_step)
+                               repair_llvm_path, stream_install_step, inventory_rows)
 from functools import lru_cache
 from desktop_style import DesktopStyle, set_scrollbar, update_event_text
 
@@ -1199,7 +1199,7 @@ def build_panel(root, preferences_path=None):
             for button, disabled in ((start_button, active or external_listener or operation_busy or closing),
                                      (stop_button, not active or stopping),
                                      (restart_button, not active or stopping or operation_busy or closing),
-                                     (command_button, active or external_listener or operation_busy or closing)):
+                                     (command_button, operation_busy or closing)):
                 if button.instate(["disabled"]) != disabled:
                     button.state(["disabled" if disabled else "!disabled"])
             development_port_entry.state(["disabled" if active or operation_busy or closing else "!disabled"])
@@ -1293,6 +1293,39 @@ def build_panel(root, preferences_path=None):
     review_panel = ttk.Frame(launch)
     review_rows = {}
     review_actions = {}
+    inventory_panel = ttk.Frame(launch)
+    inventory_summary = tk.StringVar(value="")
+    ttk.Label(inventory_panel, textvariable=inventory_summary, style="Muted.TLabel",
+              wraplength=540, justify="left").pack(anchor="w", pady=(0, 6))
+    inventory_body = ttk.Frame(inventory_panel)
+    inventory_body.pack(fill="x")
+    inventory_table = ttk.Treeview(inventory_body, columns=("command", "path", "permission"),
+                                   show="headings", height=8, selectmode="none")
+    for key, heading, width in (("command", "Command", 130), ("path", "Availability", 140),
+                                ("permission", "Configured access", 160)):
+        inventory_table.heading(key, text=heading)
+        inventory_table.column(key, width=width, minwidth=85)
+    inventory_scroll = ttk.Scrollbar(inventory_body, orient="vertical", command=inventory_table.yview)
+    inventory_table.configure(yscrollcommand=inventory_scroll.set)
+    inventory_scroll.pack(side="right", fill="y")
+    inventory_table.pack(side="left", fill="both", expand=True)
+
+    def clear_inventory(*_):
+        inventory_panel.grid_remove()
+        inventory_table.delete(*inventory_table.get_children())
+        inventory_summary.set("")
+
+    traces.append((config, config.trace_add("write", clear_inventory)))
+
+    def show_inventory(result):
+        clear_inventory()
+        for row in inventory_rows(result):
+            inventory_table.insert("", "end", values=(row["command"], row["availability"], row["permission"]))
+        inventory_summary.set(f"{len(result['installed_candidates'])} found · "
+                              f"{len(result['missing_candidates'])} missing · "
+                              f"{len(result['unverified_candidates'])} unverified. Selected file and local PATH only.")
+        inventory_panel.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        schedule_fit()
 
     def clear_review():
         for child in review_panel.winfo_children():
@@ -1365,13 +1398,15 @@ def build_panel(root, preferences_path=None):
     def review_commands(profile="performance"):
         """Local operator action only, with exact reviewed additions and backup."""
         nonlocal operation_busy, last_install_command
-        if operation_busy or manager.active() or external_listener or closing:
+        if operation_busy or closing:
             return
+        read_only = manager.active() or external_listener
         selected = config.get()
         if not selected or not Path(selected).is_file():
             messagebox.showerror("Command access", "Choose an existing configuration first.", parent=root)
             return
         operation_busy = True
+        clear_inventory()
         refresh_server_controls()
         for button in operations:
             button.state(["disabled"])
@@ -1405,7 +1440,7 @@ def build_panel(root, preferences_path=None):
                 result = merge_config(selected, system, apply=apply, which=lookup,
                                       review=not apply, expected=expected if apply else None,
                                       candidates=candidates)
-                plan = desktop_provision_plan(system, profile, lookup, elevated) if stage == "review" else None
+                plan = desktop_provision_plan(system, profile, lookup, elevated) if stage == "review" and not read_only else None
                 if plan is not None:
                     result["llvm_repair"] = llvm_path_repair()
                 results.put((result, plan, None))
@@ -1436,11 +1471,18 @@ def build_panel(root, preferences_path=None):
                 if stage == "install":
                     reveal_console()
             elif stage == "apply":
+                if config.get() == selected:
+                    show_inventory(result)
                 finish("Command access updated; backup retained. Restart the selected bridge to activate the additions."
                        if result["policy_changed"] else "No command changes needed.")
             elif config.get() != selected:
                 finish("Configuration selection changed. Review again.")
             else:
+                show_inventory(result)
+                if read_only or manager.active() or external_listener:
+                    finish("Review only — stop the running bridge or resolve the occupied port, then review again to install tools or grant access.")
+                    select_page("Settings")
+                    return
                 if stage == "install":
                     install_output.append("[Fresh PATH verification complete. Review command permissions separately.]\n")
                     flush_install_output()
@@ -1470,8 +1512,8 @@ def build_panel(root, preferences_path=None):
                             status.set(str(exc))
 
                     def install_selection(keys):
-                        if config.get() != selected:
-                            finish("Configuration selection changed. Review again.")
+                        if config.get() != selected or manager.active() or external_listener:
+                            finish("Configuration or bridge state changed. Review again.")
                             return
                         if not keys:
                             permission_review(result)
@@ -1746,6 +1788,7 @@ def build_panel(root, preferences_path=None):
             "design": design, "nav": nav, "brand": brand, "sidebar": sidebar,
             "page_scroll": page_scroll, "review_rows": review_rows,
             "review_actions": review_actions, "console_text": console_text, "console": console,
+            "inventory_table": inventory_table,
             "setup_card": launch,
             "copy_install_button": copy_install_button, "copy_console": copy_console}
 

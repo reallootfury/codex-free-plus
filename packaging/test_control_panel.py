@@ -518,6 +518,17 @@ class PreferenceTests(unittest.TestCase):
                     until(lambda: ui["process_metric"].get() == "External listener")
                     self.assertTrue(ui["start_button"].instate(["disabled"]))
                     self.assertTrue(ui["stop_button"].instate(["disabled"]))
+                    self.assertFalse(ui["command_button"].instate(["disabled"]))
+                    with patch("control_panel.desktop_provision_plan", return_value=None), \
+                         patch("control_panel.local_lookup", return_value=lambda name: name == "git"):
+                        original = config_file.read_bytes()
+                        ui["command_button"].invoke()
+                        until(lambda: "Review only" in ui["status"].get())
+                        self.assertEqual(config_file.read_bytes(), original)
+                        self.assertFalse(ui["review_rows"])
+                        rows = [ui["inventory_table"].item(i, "values") for i in ui["inventory_table"].get_children()]
+                        self.assertIn(("git", "Found on PATH", "Allowed"), rows)
+                        self.assertIn(("rg", "Not found", "Not granted"), rows)
                     ui["start_button"].invoke()
                     self.assertFalse(manager.active())
                 ui["variables"]["development_port"].set("")
@@ -531,6 +542,14 @@ class PreferenceTests(unittest.TestCase):
                 until(lambda: ui["managed_status"].get() == "Tunnel ready (reported)")
                 self.assertEqual(ui["tools_metric"].get(), "42")
                 self.assertEqual(ui["process_metric"].get(), "Active")
+                self.assertFalse(ui["command_button"].instate(["disabled"]))
+                with patch("control_panel.desktop_provision_plan", return_value=None), \
+                     patch("control_panel.local_lookup", return_value=lambda name: name == "git"):
+                    original = config_file.read_bytes()
+                    ui["command_button"].invoke()
+                    until(lambda: "Review only" in ui["status"].get())
+                    self.assertEqual(config_file.read_bytes(), original)
+                    self.assertFalse(ui["review_rows"])
                 self.assertTrue(ui["start_button"].instate(["disabled"]))
                 first = manager.process
                 ui["restart_button"].invoke()

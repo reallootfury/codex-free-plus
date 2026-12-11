@@ -7,7 +7,7 @@ final class BridgeController: ObservableObject {
     static let shared = BridgeController()
     let paths = BridgePaths.installed
     @Published var project: String { didSet { if project != oldValue { settingsMessage = "Workspace preferences changed."; transcriptAccess = .configured; invalidateMemory() } } }
-    @Published var configuration: String { didSet { if configuration != oldValue { settingsMessage = "Workspace preferences changed."; transcriptAccess = .configured; invalidateMemory(); commandReview = "" } } }
+    @Published var configuration: String { didSet { if configuration != oldValue { settingsMessage = "Workspace preferences changed."; transcriptAccess = .configured; invalidateMemory(); commandReview = ""; commandInventory = []; commandPlan = nil } } }
     @Published var executable: String { didSet { if executable != oldValue { settingsMessage = "Workspace preferences changed."; transcriptAccess = .configured; invalidateMemory() } } }
     @Published var captureConfiguration: String { didSet { if captureConfiguration != oldValue { invalidateMemory() } } }
     @Published var tuning: BridgeTuning {
@@ -22,6 +22,8 @@ final class BridgeController: ObservableObject {
     @Published private(set) var settingsMessage = "Save selected paths without starting the bridge."
     @Published private(set) var commandReview = ""
     @Published private(set) var commandReviewBusy = false
+    @Published private(set) var commandInventory = [CommandInventoryRow]()
+    @Published private(set) var commandPlan: BrewProvisionPlan?
     @Published private(set) var active = false
     @Published private(set) var externalListener = false
     @Published var developmentPort = UserDefaults.standard.string(forKey: "plusDevelopmentPort") ?? "" {
@@ -120,7 +122,7 @@ final class BridgeController: ObservableObject {
         var command = "python3 -I -B " + quote(helper.path) + " --provision " + quote(profile) + " --install"
         for tool in tools { command += " --tool " + quote(tool) }
         if reviewAccess {
-            guard !active, configuration.hasPrefix("/"), !configuration.contains("\0"),
+            guard !active, !externalListener, configuration.hasPrefix("/"), !configuration.contains("\0"),
                   FileManager.default.isReadableFile(atPath: configuration) else {
                 commandReview = "Stop the relevant bridge and choose an existing configuration first."
                 return
@@ -129,9 +131,18 @@ final class BridgeController: ObservableObject {
         }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(command, forType: .string)
+        commandReview = "Setup command copied. Paste into Terminal to run the reviewed setup."
     }
 
-    func reviewCommands(profile: String = "build") {
+    func installReviewedTools() {
+        guard !active, !externalListener, let plan = commandPlan, plan.installStep != nil else {
+            commandReview = "Stop the bridge and review an available Homebrew installation plan first."
+            return
+        }
+        reviewCommands(profile: plan.profile, expected: plan)
+    }
+
+    func reviewCommands(profile: String = "performance", expected: BrewProvisionPlan? = nil) {
         guard !commandReviewBusy, !maintenanceBusy else { return }
         let selected = configuration
         guard selected.hasPrefix("/"), !selected.contains("\0"),
@@ -146,12 +157,14 @@ final class BridgeController: ObservableObject {
         }
         let env = paths.environment(base: ProcessInfo.processInfo.environment)
         commandReviewBusy = true
+        commandPlan = nil
+        commandInventory = []
         commandReview = "Inspecting the selected configuration and launch PATH…"
         let home = paths.home
         Task {
             let (report, plan) = await Task.detached(priority: .utility) {
                 let report = try? runUtility("/usr/bin/env",
-                    arguments: ["python3", "-I", "-B", helper.path, "--config", selected, "--summary"],
+                    arguments: ["python3", "-I", "-B", helper.path, "--config", selected, "--inventory"],
                     cwd: home, environment: env)
                 let planned = try? runUtility("/usr/bin/env",
                     arguments: ["python3", "-I", "-B", helper.path, "--provision", profile],
@@ -165,18 +178,38 @@ final class BridgeController: ObservableObject {
                 return
             }
             // Never surface arbitrary helper stderr or configuration content.
-            if let report, report.status == 0, !report.text.isEmpty {
-                commandReview = report.text
+            if let report, report.status == 0, let rows = CommandInventoryRow.parse(report.text) {
+                commandInventory = rows
+                commandReview = "\(rows.filter { $0.availability == "Found on PATH" }.count) found · \(rows.filter { $0.availability == "Not found" }.count) missing. Inventory reflects the selected file and manager PATH, not a running server."
             } else {
                 commandReview = "Command inventory failed. Check Python 3, the selected configuration and file permissions."
                 return
             }
-            guard !active, !maintenanceBusy, let plan else { return }
+            guard let plan else {
+                commandReview += "\nInstallation plan unavailable. Use Copy tool setup for terminal diagnostics."
+                return
+            }
+            commandPlan = plan
             if let blocked = plan.blocked {
                 commandReview += "\n\n" + blocked
                 return
             }
-            guard let step = plan.installStep else { return }
+            guard let step = plan.installStep else {
+                commandReview += plan.packages.isEmpty ? "\nNo mapped packages need installation for the \(profile) profile." : "\nInstallation plan cannot be run safely in the manager. Use Copy tool setup."
+                return
+            }
+            guard !active, !externalListener, !maintenanceBusy else {
+                commandReview += "\nStop the running bridge or resolve the occupied port before installing."
+                return
+            }
+            guard let expected else {
+                commandReview += "\nReview the packages below and click Install missing tools."
+                return
+            }
+            guard expected == plan else {
+                commandReview += "\nInstallation plan changed; review the updated list before installing."
+                return
+            }
             let alert = NSAlert()
             alert.messageText = "Install missing developer tools?"
             alert.informativeText = plan.packages.joined(separator: ", ") + "\n\n" +
@@ -184,11 +217,12 @@ final class BridgeController: ObservableObject {
                 "\n\nHomebrew may install or update dependencies. This does not grant command permissions."
             alert.addButton(withTitle: "Install")
             alert.addButton(withTitle: "Not now")
-            guard alert.runModal() == .alertFirstButtonReturn, !active,
+            guard alert.runModal() == .alertFirstButtonReturn, !active, !externalListener,
                   !maintenanceBusy, configuration == selected else { return }
             maintenanceBusy = true
             defer { maintenanceBusy = false }
             commandReview = "Installing reviewed developer tools…"
+            commandPlan = nil
             let installed = await Task.detached(priority: .utility) {
                 // Bind the local click to the exact package list and executable.
                 guard let fresh = try? runUtility("/usr/bin/env",
@@ -225,10 +259,12 @@ final class BridgeController: ObservableObject {
             }
             if installed.0, let updated = await Task.detached(priority: .utility, operation: {
                 try? runUtility("/usr/bin/env",
-                    arguments: ["python3", "-I", "-B", helper.path, "--config", selected, "--summary"],
+                    arguments: ["python3", "-I", "-B", helper.path, "--config", selected, "--inventory"],
                     cwd: home, environment: env)
-            }).value, updated.status == 0, self.configuration == selected {
-                commandReview = installed.1 + "\n\n" + updated.text
+            }).value, updated.status == 0, self.configuration == selected,
+                let rows = CommandInventoryRow.parse(updated.text) {
+                commandInventory = rows
+                commandReview = installed.1 + " Review again to refresh the installation plan."
             } else {
                 commandReview = installed.1
             }
@@ -920,9 +956,9 @@ struct MainView: View {
                         Button("CMake and Ninja only") { controller.copyToolSetup(profile: "build", tools: ["cmake", "ninja"]) }
                         Divider()
                         Button("Performance + review selected configuration") { controller.copyToolSetup(profile: "performance", reviewAccess: true) }
-                            .disabled(controller.active)
-                        Button("Install performance tools and review access") { controller.reviewCommands(profile: "performance") }
-                            .disabled(controller.active || controller.commandReviewBusy || controller.maintenanceBusy)
+                            .disabled(controller.active || controller.externalListener)
+                        Button("Review build tools") { controller.reviewCommands(profile: "build") }
+                            .disabled(controller.commandReviewBusy || controller.maintenanceBusy)
                     }.disabled(Bundle.main.url(forResource: "development_tools", withExtension: "py") == nil)
                     if !controller.commandReview.isEmpty {
                         Text(controller.commandReview)
@@ -930,7 +966,27 @@ struct MainView: View {
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    Text("Review command access offers to install missing build tools while the bridge is stopped. Permission updates remain a separate local terminal review.")
+                    if !controller.commandInventory.isEmpty {
+                        Table(controller.commandInventory) {
+                            TableColumn("Command", value: \.command)
+                            TableColumn("Availability", value: \.availability)
+                            TableColumn("Configured access", value: \.permission)
+                        }
+                        .frame(minHeight: 240, idealHeight: 280)
+                    }
+                    if let plan = controller.commandPlan {
+                        Text("Installation profile: \(plan.profile.capitalized)").font(.headline)
+                        Text(plan.packages.isEmpty ? "No mapped packages missing." : "Missing packages: " + plan.packages.joined(separator: ", "))
+                            .font(.callout).textSelection(.enabled)
+                        if !plan.remaining_unmapped.isEmpty {
+                            Text("Manual setup may be needed: " + plan.remaining_unmapped.joined(separator: ", "))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Button("Install missing tools") { controller.installReviewedTools() }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(plan.installStep == nil || controller.active || controller.externalListener || controller.commandReviewBusy || controller.maintenanceBusy)
+                    }
+                    Text("Review is read-only and works while a bridge is running. Stop the bridge before installing. Permission updates remain a separate local terminal review via Copy tool setup.")
                         .font(.caption).foregroundStyle(.secondary)
                 }.padding(6)
             }

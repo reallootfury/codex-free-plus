@@ -472,6 +472,21 @@ def report(system, allowed, which=None, *, candidates=None):
     }
 
 
+def inventory_rows(result):
+    """Bounded catalog-only view; never return arbitrary configured names."""
+    allowed = set(result["merged_allowed_commands"])
+    if not result["policy_changed"]:
+        allowed.difference_update(result["suggested_additions"])
+    return [
+        {"command": name, "availability": availability,
+         "permission": "Allowed" if name in allowed else "Not granted"}
+        for names, availability in ((result["missing_candidates"], "Not found"),
+                                    (result["unverified_candidates"], "Unverified alias"),
+                                    (result["installed_candidates"], "Found on PATH"))
+        for name in sorted(names)
+    ]
+
+
 def review_summary(result):
     """Readable inventory, independent of whether there are merge candidates."""
     def group(title, names):
@@ -601,10 +616,13 @@ def main():
     source.add_argument("--config", help="Explicit existing configuration path")
     parser.add_argument("--apply", action="store_true", help="Apply installed command additions to --config as the local operator")
     parser.add_argument("--summary", action="store_true", help="Print the human-readable readiness inventory (read-only)")
+    parser.add_argument("--inventory", action="store_true", help="Print catalog-only GUI rows (read-only, requires --config)")
     parser.add_argument("--provision", choices=PROFILES, help="Preview missing packages for an optional development profile")
     parser.add_argument("--tool", action="append", help="Limit provisioning to a mapped command; repeat for multiple tools")
     parser.add_argument("--install", action="store_true", help="Install the reviewed provisioning plan from a local interactive terminal")
     args = parser.parse_args()
+    if args.inventory and (not args.config or args.apply or args.summary or args.provision or args.install):
+        parser.error("--inventory requires --config and is read-only")
     if args.apply and not args.config:
         parser.error("--apply requires --config")
     if args.apply and args.summary:
@@ -651,7 +669,8 @@ def main():
             return
         if args.config:
             result = merge_config(args.config, platform.system(), args.apply)
-            print(review_summary(result) if args.summary else json.dumps(result, indent=2))
+            print(json.dumps(inventory_rows(result), separators=(",", ":")) if args.inventory else
+                  review_summary(result) if args.summary else json.dumps(result, indent=2))
             return
         if args.allowed_stdin:
             raw = sys.stdin.buffer.read(128 * 1024 + 1)

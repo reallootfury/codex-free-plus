@@ -221,8 +221,10 @@ a local readiness inventory. With `--allowed-stdin`, pass only the existing
 local operator, use `--config PATH` for a dry run against the exact existing
 configuration selected in the manager or your startup command. Review the
 additions and rerun with `--apply` to add only installed, reviewed command names.
-In the portable desktop panel, Settings → **Review command access** performs
-the same review and merge locally while its managed server is stopped.
+In the portable desktop panel, Settings → **Review command access** displays
+a persistent command inventory table even while a managed bridge or external
+listener is active. Installation and permission changes require stopping
+the relevant bridge and reviewing again.
 It also offers to install missing Build-profile tools using a displayed,
 fixed package list. Click Yes to start installation in a worker; declining
 still permits review of existing tools. The Copy tool setup menu additionally
@@ -231,9 +233,11 @@ WinGet console; native Linux uses system pkexec authorization or cached sudo
 authorization (noninteractive), with an approved yes to package dependencies.
 If authorization, installation or fresh PATH discovery fails, no permissions
 are changed; use the existing local terminal setup fallback.
-The native macOS manager's **Review command access** runs its bundled
-Python 3 inventory with the manager's launch PATH and offers Homebrew
-installation from a native confirmation when its managed bridge is stopped.
+The native macOS manager's **Review command access** displays the same
+structured command inventory, missing packages and installation availability
+using its bundled Python 3 helper and launch PATH. Choose **Install missing
+tools** to refresh the exact plan and explicitly confirm Homebrew installation
+after stopping the relevant bridge.
 It does not change permissions; use the local CLI for a reviewed merge. Pass
 --summary for the human-readable inventory instead of JSON.
 Both views distinguish found-and-allowed names, found names proposed for
