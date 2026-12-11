@@ -155,12 +155,29 @@ class ControlPanelTests(unittest.TestCase):
         self.assertEqual(PANEL_BUILD, info["CFBundleVersion"])
         self.assertIn(PANEL_VERSION, PANEL_IDENTITY)
 
+    def test_inventory_status(self):
+        from control_panel import inventory_status
+        for availability, permission, expected in (
+            ("Found on PATH", "Allowed", "ready"),
+            ("Found on PATH", "Not granted", "attention"),
+            ("Not found", "Allowed", "missing"),
+            ("Not found", "Not granted", "missing"),
+            ("Unverified alias", "Allowed", "attention"),
+            ("Unverified alias", "Not granted", "attention"),
+        ):
+            self.assertEqual(inventory_status(dict(availability=availability, permission=permission)), expected)
+
     def test_palette_contrast(self):
         def luminance(hex_color):
             channels = [int(hex_color[n:n+2], 16)/255 for n in (1,3,5)]
             linear = [c/12.92 if c <= 0.04045 else ((c+0.055)/1.055)**2.4 for c in channels]
             return sum(c*w for c,w in zip(linear,(0.2126,0.7152,0.0722)))
         for theme, colors in PANEL_PALETTES.items():
+            from control_panel import INVENTORY_COLORS
+            for role, color in INVENTORY_COLORS[theme].items():
+                with self.subTest(theme=theme, inventory=role):
+                    low, high = sorted((luminance(color), luminance(colors["inset"])))
+                    self.assertGreaterEqual((high+0.05)/(low+0.05), 4.5)
             for role, color in colors.items():
                 with self.subTest(theme=theme, role=role):
                     self.assertEqual(color[1:3], color[3:5])
@@ -534,9 +551,21 @@ class PreferenceTests(unittest.TestCase):
                         until(lambda: "Review only" in ui["status"].get())
                         self.assertEqual(config_file.read_bytes(), original)
                         self.assertFalse(ui["review_rows"])
-                        rows = [ui["inventory_table"].item(i, "values") for i in ui["inventory_table"].get_children()]
+                        table = ui["inventory_table"]
+                        rows = [table.item(i, "values") for i in table.get_children()]
                         self.assertIn(("git", "Found on PATH", "Allowed"), rows)
                         self.assertIn(("rg", "Not found", "Not granted"), rows)
+                        tags = {table.item(i, "values")[0]: table.item(i, "tags")
+                                for i in table.get_children()}
+                        self.assertEqual(tags["git"], ("ready",))
+                        self.assertEqual(tags["rg"], ("missing",))
+                        item_ids = table.get_children()
+                        for theme, expected in (("Light", ("#17652D", "#A12525", "#805500")),
+                                                ("Dark", ("#84DB99", "#FF9292", "#F4CB70"))):
+                            ui["variables"]["appearance"].set(theme)
+                            self.assertEqual(tuple(str(table.tag_configure(tag, "foreground"))
+                                                   for tag in ("ready", "missing", "attention")), expected)
+                            self.assertEqual(table.get_children(), item_ids)
                     ui["start_button"].invoke()
                     self.assertFalse(manager.active())
                 ui["variables"]["development_port"].set("")
