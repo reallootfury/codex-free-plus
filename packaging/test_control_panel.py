@@ -379,6 +379,14 @@ class PreferenceTests(unittest.TestCase):
                 self.assertEqual(style.lookup("TCheckbutton", "indicatorforeground", ("selected",)), colors["on_accent"])
                 self.assertEqual(style.lookup("TCombobox", "fieldbackground", ("readonly", "focus")), colors["inset"])
                 self.assertEqual(style.lookup("Selected.Nav.TButton", "foreground"), colors["accent"])
+                table = ui["inventory_table"]
+                name = table.cget("style") or "Treeview"
+                self.assertEqual(style.lookup(name, "fieldbackground"), colors["inset"])
+                self.assertEqual(style.lookup(name, "background"), colors["inset"])
+                self.assertEqual(style.lookup(name, "foreground"), colors["fg"])
+                self.assertEqual(style.lookup(name + ".Heading", "background"), colors["surface"])
+                self.assertEqual(style.lookup(name + ".Heading", "foreground"), colors["fg"])
+                self.assertGreaterEqual(int(table.cget("height")), 14)
             ui["select_page"]("Workspace")
             with patch.object(ui["pages"]["Workspace"], "grid", side_effect=AssertionError("Same page must not relayout")):
                 ui["select_page"]("Workspace")

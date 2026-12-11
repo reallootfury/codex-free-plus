@@ -655,8 +655,10 @@ async fn run_command_respects_timeout() {
         .call(
             json!({
                 "command": "powershell.exe",
-                "args": ["-NoProfile", "-Command", "[Console]::Out.Write('ready'); Start-Sleep -Seconds 60"],
-                "timeout": 100
+                "args": ["-NoProfile", "-Command", "[Console]::Out.Write('ready'); [Console]::Out.Flush(); Start-Sleep -Seconds 60"],
+                // Include PowerShell startup on cold or loaded Windows runners.
+                // This test checks captured partial output as well as timeout.
+                "timeout": 5000
             }),
             &config,
             &session,
