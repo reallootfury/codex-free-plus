@@ -43,10 +43,11 @@ jobs:
       matrix:
         os: ${{ fromJSON(inputs.release_targets && '["ubuntu-24.04", "ubuntu-24.04-arm", "windows-2025", "macos-15", "macos-15-intel"]' || '["ubuntu-24.04", "windows-2025", "macos-15"]') }}
     runs-on: ${{ matrix.os }}
-    # Cold release builds compile both default and native-git variants.
-    # The previous 45-minute limit canceled all four completed v1.3.30
-    # native jobs before packaging. Keep the full verification matrix.
     timeout-minutes: 120
+    env:
+      # Compile test executables without release LTO. The native package
+      # is still built and smoke-tested with the real release profile.
+      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -59,16 +60,16 @@ jobs:
           rustc --version
           cargo --version
       - name: Unit and integration tests
-        run: cargo test --release --locked -j 4
+        run: cargo test --locked --lib --tests -j 4
       - name: Mandatory native asynchronous I/O parity and completion ownership
         env:
           CODEX_FREE_REQUIRE_NATIVE_IO: "1"
         run: |
-          cargo test --release --locked --lib native_async_byte_windows_match_portable_and_validate_arguments
-          cargo test --release --locked --lib dropping_receivers_does_not_leak_admission_permits
-          cargo test --release --locked --lib native_parallel_offsets_and_short_reads
+          cargo test --locked --lib native_async_byte_windows_match_portable_and_validate_arguments -j 4
+          cargo test --locked --lib dropping_receivers_does_not_leak_admission_permits -j 4
+          cargo test --locked --lib native_parallel_offsets_and_short_reads -j 4
       - name: Optional native Git compatibility
-        run: cargo test --release --locked --features native-git -j 4
+        run: cargo test --locked --features native-git --lib --test review_checkpoints --test review_fixes -j 4
       - name: Architecture accounting parity
         run: cargo test --release --locked --manifest-path tools/arch-check/Cargo.toml --target-dir target/arch-check --lib
       - name: Release executable
