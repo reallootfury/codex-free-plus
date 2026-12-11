@@ -1157,6 +1157,9 @@ struct MainView: View {
                         Button { NSWorkspace.shared.open(URL(fileURLWithPath: controller.project)) } label: {
                             Label("Open Project", systemImage: "folder")
                         }
+                        Button { page = .integrations } label: {
+                            Label("Roblox & MCP integrations", systemImage: "puzzlepiece.extension")
+                        }
                     }
                 }
             }
@@ -1213,15 +1216,15 @@ struct MainView: View {
                     HStack {
                         Menu(controller.selectedProfile ?? "Workspace") {
                             if controller.selectedProfile != nil {
-                                Button("Workspace") { controller.loadWorkspace() }
+                                Button("Workspace") { controller.loadWorkspace(); controller.inspectIntegrations() }
                             }
                             ForEach(controller.savedProfiles) { profile in
-                                Button(profile.name) { controller.loadProfile(profile) }
+                                Button(profile.name) { controller.loadProfile(profile); controller.inspectIntegrations() }
                             }
-                        }.disabled(controller.profileBusy || controller.savedProfiles.isEmpty)
+                        }.disabled(controller.profileBusy || controller.mcpInspection != nil || controller.savedProfiles.isEmpty)
                         Button("Manage profiles") { page = .settings }
                     }
-                    Text("Select your saved Roblox profile, then inspect its configuration. Selecting a profile does not start or stop a server.")
+                    Text("Select your saved Roblox profile to inspect its configuration automatically. Selecting a profile does not start or stop a server.")
                         .font(.caption).foregroundStyle(.secondary)
                 }.padding(6)
             }

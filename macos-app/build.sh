@@ -6,11 +6,13 @@ OUT="$ROOT/target/macos-manager"
 APP="$HOME/Applications/Codex Free Plus.app"
 BUNDLE=0
 CHECK=0
+BENCH=0
 BUILD_ONLY=0
 STAGE_SOURCE=
 case "${1:-}" in
   "") ;;
   --check) CHECK=1 ;;
+  --bench-manager) CHECK=1; BENCH=1 ;;
   --build-only|--app-only) BUILD_ONLY=1 ;;
   --retire-preview) exec python3 packaging/retire_macos_preview.py ;;
   --bundle-server) BUNDLE=1; APP="$ROOT/target/plus-dist/Codex Free Plus.app" ;;
@@ -18,7 +20,7 @@ case "${1:-}" in
     test "$#" -eq 2 || { printf 'Pass the absolute path to one tested release executable.\n' >&2; exit 2; }
     STAGE_SOURCE="${2:?Pass the absolute path to a tested release executable}"
     ;;
-  *) printf 'Usage: %s [--check | --build-only | --retire-preview | --bundle-server | --stage-release ABSOLUTE_PATH]\n' "$0" >&2; exit 2 ;;
+  *) printf 'Usage: %s [--check | --bench-manager | --build-only | --retire-preview | --bundle-server | --stage-release ABSOLUTE_PATH]\n' "$0" >&2; exit 2 ;;
 esac
 ARCH="$(uname -m)"
 case "$ARCH" in arm64|x86_64) ;; *) printf 'Unsupported macOS architecture\n' >&2; exit 2;; esac
@@ -63,6 +65,10 @@ fi
 mkdir -p "$OUT"
 swiftc -O -swift-version 5 -target "$TARGET" macos-app/BridgeCore.swift macos-app/CoreTests.swift -o "$OUT/core-tests"
 "$OUT/core-tests"
+if [ "$BENCH" = 1 ]; then
+    "$OUT/core-tests" --bench-events
+    "$OUT/core-tests" --bench-listener
+fi
 if [ "$CHECK" = 1 ]; then
     swiftc -swift-version 5 -target "$TARGET" -typecheck macos-app/BridgeCore.swift macos-app/CodexFreeApp.swift -framework AppKit -framework SwiftUI
     printf '%s\n' 'Core tests and application typecheck passed. No application bundle created or installed.'

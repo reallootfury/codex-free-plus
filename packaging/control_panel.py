@@ -775,7 +775,7 @@ def build_panel(root, preferences_path=None):
     overview = group(workspace, 3, "Selected workspace")
     ttk.Label(overview, textvariable=project, wraplength=510, justify="left").grid(row=2, column=0, columnspan=3, sticky="w")
     ttk.Button(overview, text="Workspace settings", command=lambda: select_page("Settings")).grid(row=3, column=0, sticky="w", pady=(12, 0))
-    ttk.Button(overview, text="MCP integrations", command=lambda: select_page("Integrations")).grid(row=3, column=1, columnspan=2, sticky="w", pady=(12, 0))
+    ttk.Button(overview, text="Roblox & MCP integrations", command=lambda: select_page("Integrations")).grid(row=3, column=1, columnspan=2, sticky="w", pady=(12, 0))
     running_profiles = tk.StringVar()
     running_profiles_label = ttk.Label(overview, textvariable=running_profiles, wraplength=510, justify="left")
     running_profiles_label.grid(row=4, column=0, columnspan=3, sticky="w", pady=(12, 0))
@@ -787,10 +787,14 @@ def build_panel(root, preferences_path=None):
     integration_profile_combo = ttk.Combobox(integration_selection, textvariable=server_profile_name,
                                             values=tuple(sorted(server_profiles)), state="readonly")
     integration_profile_combo.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(6, 0))
-    integration_load_button = ttk.Button(integration_selection, text="Load profile",
-                                         command=lambda: change_server_profile("load"))
+    def load_integration_profile():
+        if not integration_busy and change_server_profile("load"):
+            inspect_integrations()
+
+    integration_load_button = ttk.Button(integration_selection, text="Load & inspect",
+                                         command=load_integration_profile)
     integration_load_button.grid(row=4, column=2, sticky="w", padx=(8, 0), pady=(6, 0))
-    ttk.Label(integration_selection, text="Load a saved Roblox profile, then inspect its configuration. "
+    ttk.Label(integration_selection, text="Load a saved Roblox profile to inspect its configuration automatically. "
               "Selecting a profile does not start or stop any server.", style="Muted.TLabel",
               wraplength=510, justify="left").grid(row=5, column=0, columnspan=3, sticky="w", pady=(8, 0))
     ttk.Button(integration_selection, text="Manage profiles", command=lambda: select_page("Settings")).grid(
@@ -825,6 +829,7 @@ def build_panel(root, preferences_path=None):
         selected, generation = config.get(), integration_generation
         integration_busy = True
         integration_button.state(["disabled"])
+        refresh_server_controls()
         integration_status.set("Inspecting local configuration...")
         results = queue.Queue(maxsize=1)
         def worker():
@@ -843,6 +848,7 @@ def build_panel(root, preferences_path=None):
                 return
             integration_busy = False
             integration_button.state(["!disabled"])
+            refresh_server_controls()
             if generation != integration_generation:
                 return
             integration_rows.delete(*integration_rows.get_children())
@@ -1263,7 +1269,7 @@ def build_panel(root, preferences_path=None):
             memory_summary.set("Profile changed; inspect the selected configuration.")
             status.set("Running profile selected." if manager.active() else "Profile loaded. Validate before starting.")
             refresh_server_controls()
-            return
+            return True
         next_profiles = dict(server_profiles)
         existing = next_profiles.get(name)
         if existing and managed.active_for(existing["config"]):
@@ -1480,7 +1486,7 @@ def build_panel(root, preferences_path=None):
         can_stop_all = (pending_start or can_cancel or restarting is not None or
                         any(item.bridge.stop_deadline is None for item in running))
         controls = (active, stopping, operation_busy, closing, external_listener, restarting is not None,
-                    bool(server_profiles), can_cancel, can_stop_all)
+                    bool(server_profiles), can_cancel, can_stop_all, integration_busy)
         if last_control_state != controls:
             last_control_state = controls
             for button, disabled in ((start_button, active or external_listener or operation_busy or closing),
@@ -1496,7 +1502,7 @@ def build_panel(root, preferences_path=None):
             development_port_entry.state(["disabled" if active or operation_busy or closing else "!disabled"])
             for index, button in enumerate(profile_buttons):
                 button.state(["disabled" if closing or (index != 2 and operation_busy) else "!disabled"])
-            integration_load_button.state(["disabled" if closing or operation_busy or not server_profiles else "!disabled"])
+            integration_load_button.state(["disabled" if closing or operation_busy or integration_busy or not server_profiles else "!disabled"])
         if shown_page == "Workspace":
             refresh_events()
 

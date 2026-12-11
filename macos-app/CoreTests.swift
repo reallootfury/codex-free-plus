@@ -73,8 +73,50 @@ struct CoreTests {
         check(!portOccupied(port2) && !portOccupied(restartedPort), "stop all retires both owned listeners")
     }
 
+    private static func benchManager(_ events: Bool) async throws {
+        let samples = 7
+        if events {
+            let ordinary = "2026-12-11T00:00:00Z DEBUG codex_free::server: ordinary request trace " + String(repeating: "x", count: 140) + "\n"
+            let chunk = Data((String(repeating: ordinary, count: 2000) + "Tools loaded (12): ready\n").utf8)
+            var times = [Double]()
+            for iteration in 0...samples {
+                let reader = EventReader()
+                let start = DispatchTime.now().uptimeNanoseconds
+                for _ in 0..<50 { check(reader.feed(chunk) == [.toolCount(12)], "benchmark event parity") }
+                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                if iteration > 0 { times.append(elapsed) }
+            }
+            print("Event stream 100000 ordinary lines + 50 lifecycle messages: median \(times.sorted()[samples / 2]) ms; samples \(times)")
+        } else {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("cf-listener-" + UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let path = root.appendingPathComponent("fixture.json")
+            try JSONSerialization.data(withJSONObject: ["port": 8766, "fixture": String(repeating: "x", count: 512 * 1024)]).write(to: path)
+            var direct = [Double](), cached = [Double]()
+            for iteration in 0...samples {
+                let snapshot = BridgeListenerSnapshot()
+                for useCache in (iteration.isMultiple(of: 2) ? [false, true] : [true, false]) {
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    for _ in 0..<200 {
+                        let port = useCache ? await snapshot.port(path.path) : configuredPort(path.path)
+                        check(port == 8766, "benchmark listener parity")
+                    }
+                    let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                    if iteration > 0 {
+                        if useCache { cached.append(elapsed) } else { direct.append(elapsed) }
+                    }
+                }
+            }
+            print("Listener 200 inspections: uncached median \(direct.sorted()[samples / 2]) ms; cached median \(cached.sorted()[samples / 2]) ms")
+            print("Uncached samples \(direct); cached samples \(cached)")
+        }
+    }
+
     static func main() async throws {
         if CommandLine.arguments.dropFirst().first == "--listener-fixture" { listenFixture() }
+        if CommandLine.arguments.dropFirst().first == "--bench-listener" { try await benchManager(false); return }
+        if CommandLine.arguments.dropFirst().first == "--bench-events" { try await benchManager(true); return }
         try processOwnership()
         check(portArguments("") == [], "blank port uses profile")
         check(portArguments("3002") == ["--port", "3002"], "explicit port")
@@ -101,6 +143,7 @@ struct CoreTests {
         let reader = EventReader()
         check(reader.feed(Data("OpenAI Secure MCP".utf8)).isEmpty, "partial line")
         check(reader.feed(Data(" Tunnel: ready\nsecret\n".utf8)) == [.ready], "split line")
+        check(reader.feed(Data("\rTools loaded (3): ready\n\u{2028}OpenAI Secure MCP Tunnel: ready\n\r\nordinary\n".utf8)) == [.toolCount(3), .ready], "leading ASCII and Unicode newlines retained")
         check(reader.feed(Data((String(repeating: "x", count: 10000) + "\nTools loaded (2): ready\n").utf8)) == [.toolCount(2)], "bounded oversized line")
         let prefix = "Tools loaded (7): "
         let exact = prefix + String(repeating: "x", count: 4096 - prefix.utf8.count)

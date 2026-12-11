@@ -817,7 +817,7 @@ class PreferenceTests(unittest.TestCase):
             ui["integration_load_button"].invoke()
             self.assertEqual(ui["variables"]["config"].get(), str(selected))
             self.assertEqual(ui["variables"]["development_port"].get(), "8766")
-            ui["integration_button"].invoke()
+            self.assertTrue(ui["integration_button"].instate(["disabled"]), "loading a profile starts inspection")
             deadline = time.monotonic() + 5
             while ui["integration_button"].instate(["disabled"]) and time.monotonic() < deadline:
                 root.update()
