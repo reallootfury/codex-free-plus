@@ -16,6 +16,19 @@ to the extension. Even if no scrollable area is found, version 0.10.1
 finishes a fresh bounded capture sweep before reporting that result.
 Use **Check archive** for the count actually committed.
 
+Version 0.10.63 uses the existing bounded focus walk to recover an already
+mounted message when its subtree becomes visible through a change to `hidden`,
+`aria-hidden`, or `inert`. The usual rendered-text and stability checks apply.
+
+Version 0.10.62 reduces rendered-message preflight work for simple text
+containers, avoids intermediate generator iteration, and reuses a rendered
+wrapper visibility check only during the same synchronous observation.
+Separate prose nodes and boxless wrappers still require their own visibility
+checks. Exact rendered text, source limits, message ownership and capture
+permissions are unchanged. The synthetic `capture-visible-prose` and
+`capture-visible-scoped-prose` CodSpeed workloads measure extraction logic,
+not browser layout performance.
+
 Version 0.10.61 recovers when a previously mounted transcript root is
 hidden or inert and masks the active view. The collector selects an eligible
 root on the same approved page and applies the usual rendered-text checks.

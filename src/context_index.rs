@@ -108,11 +108,11 @@ pub(crate) fn drop_index(cfg:&AppConfig,args:&Value)->R<String>{
 /// Select a necessary trigram using bounded posting probes. Common
 /// suffixes must not force a full candidate scan for selective phrases.
 /// No statistics are persisted; probes and ranking share one snapshot.
-pub(crate) fn candidates<'a>(conn:&Connection,terms:&'a[String])->R<Vec<&'a str>>{
+pub(crate) fn candidates<'a>(conn:&Connection,terms:&'a[impl AsRef<str>])->R<Vec<&'a str>>{
     let mut stmt=conn.prepare_cached("SELECT count(*) FROM (SELECT 1 FROM checkpoint_index_grams WHERE gram=?1 LIMIT 17)").map_err(err)?;
     let mut out=Vec::with_capacity(terms.len());
     for term in terms{
-        let grams=grams(term).collect::<Vec<_>>();
+        let grams=grams(term.as_ref()).collect::<Vec<_>>();
         let Some(&last)=grams.last() else{continue;};
         let mut best=last;
         let mut count:u64=stmt.query_row([last],|r|r.get(0)).map_err(err)?;

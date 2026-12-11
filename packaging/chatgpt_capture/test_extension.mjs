@@ -447,11 +447,35 @@ test("packed-text codec keeps the exact legacy wire and uses native operations w
   assert.equal(Buffer.from(encoded.text_b64, "base64").toString("utf8"), text);
   assert.equal(native.validMessage(encoded), true);
   t.diagnostic(`packed round trip used atob / btoa ${atobCalls} / ${btoaCalls} times`);
-  assert.deepEqual([atobCalls, btoaCalls], [Number(!nativeDecode), Number(!nativeEncode)+Number(!nativeDecode)]);
+  assert.deepEqual([atobCalls, btoaCalls], [Number(!nativeDecode), Number(!nativeEncode)]);
   for (const body of [encoded.text_b64, "YQ==", "YWI=", "YWJj", "8J+OrQ==", "YR==", "YWJ=", "YQ=", "YQ=== ", "/w==",
     "AA==", "IA==", "YQ==\n", "YQ==YWJj", "====", "YW-J", ""]) {
     const frame = {...encoded, text_b64: body};
     assert.equal(native.validMessage(frame), legacy.validMessage(frame), body.slice(0, 64));
+  }
+  // Length stays divisible by four, so whitespace rejection must not
+  // depend on the length guard. Exercise every byte outside the alphabet.
+  for (let code = 0; code < 256; code++) {
+    const ch = String.fromCharCode(code);
+    if (/[A-Za-z0-9+/=]/.test(ch)) continue;
+    for (const body of [`Y${ch}Jj`, `YWJj${ch.repeat(4)}`]) {
+      const frame = {...encoded, text_b64: body};
+      assert.equal(native.validMessage(frame), false, `native rejects ${code}`);
+      assert.equal(legacy.validMessage(frame), false, `legacy rejects ${code}`);
+    }
+  }
+  // Independently derive canonical endings using the platform encoder.
+  // These fixtures decode to printable ASCII even with nonzero pad bits.
+  for (const ch of "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/") {
+    for (const body of [`Y${ch}==`, `YW${ch}=`]) {
+      const expected = Buffer.from(body, "base64").toString("base64") === body;
+      const frame = {...encoded, text_b64: body};
+      assert.equal(legacy.validMessage(frame), expected, body);
+      assert.equal(native.validMessage(frame), expected, body);
+    }
+  }
+  for (const body of ["=WJj", "Y=Jj", "YW=j", "Y===", "====", "YQ==YWJj", "YWJj====", "YWJjY==="]) {
+    assert.equal(legacy.validMessage({...encoded, text_b64: body}), false, body);
   }
 });
 
@@ -639,6 +663,77 @@ test("individual extraction skips streaming assistants and rejects oversized sou
   Object.defineProperty(big,"innerText",{value:large});
   assert.equal(protocol.visibleMessage(big).text,large);
   assert.ok(protocol.validText(large));
+});
+
+test("simple rendered prose preflights without text walkers and preserves exact extraction", (t) => {
+  const protocol = runtime({NodeFilter:{SHOW_TEXT:4}}).codexFreeCaptureProtocol;
+  let walkers = 0, renderedReads = 0;
+  const leaf = length => ({nodeType:3,length,nextSibling:null,
+    get data(){assert.fail("raw text must never replace rendered extraction");}});
+  const wrapper = child => ({nodeType:1,firstChild:child,nextSibling:null});
+  const row = (text,sourceLength,depth=0,mixed=false) => {
+    const firstLeaf = leaf(sourceLength);
+    const leaves = [firstLeaf];
+    if (mixed) {
+      const secondLeaf = leaf(1);
+      leaves.push(secondLeaf);
+      firstLeaf.nextSibling = secondLeaf;
+    }
+    let firstChild = firstLeaf;
+    for(let i=0;i<depth;i++)firstChild = wrapper(firstChild);
+    return {firstChild,matches:()=>true,closest:()=>null,checkVisibility:()=>true,
+      dataset:{messageAuthorRole:"user",messageId:id},querySelectorAll:()=>[],querySelector:()=>null,
+      ownerDocument:{createTreeWalker(_scope,filter){
+        assert.equal(filter,4);walkers++;
+        let index=0;return {nextNode:()=>leaves[index++]??null};
+      }},
+      get innerText(){renderedReads++;return text;}
+    };
+  };
+  const text="Rendered\nmessage 🎮";
+  const cases=[row(text,text.length),row(text,text.length,2),row(text,text.length,0,true),row(text,text.length,4)];
+  for(let rowId=0;rowId<128;rowId++){
+    for(const element of cases)assert.equal(protocol.visibleMessage(element).text,text);
+  }
+  t.diagnostic(`512 rendered reads, ${walkers} text-walker allocations`);
+  assert.equal(walkers,256,"only branched or deeper prose needs a walker");
+  assert.equal(renderedReads,512);
+  const tooLarge=row(text,2*1024*1024+1,2);
+  assert.equal(protocol.visibleMessage(tooLarge).limited,true);
+  assert.equal(renderedReads,512,"oversized source must fail before innerText");
+  assert.equal(walkers,256);
+});
+
+test("visible wrapper fallback checks visibility once per synchronous extraction or anchor", () => {
+  const protocol=runtime({NodeFilter:{SHOW_TEXT:4}}).codexFreeCaptureProtocol;
+  let checks=0,reads=0;
+  const wrapper={matches:()=>true,closest:()=>null,checkVisibility(){checks++;return true;},
+    dataset:{messageAuthorRole:"user",messageId:id},querySelectorAll:()=>[],querySelector:()=>null,
+    firstChild:{nodeType:3,length:7,nextSibling:null},get innerText(){reads++;return "visible";}};
+  assert.equal(protocol.hasVisibleMessageAnchor(wrapper),true);
+  assert.equal(checks,1);
+  assert.equal(reads,0);
+  assert.equal(protocol.visibleMessage(wrapper).text,"visible");
+  assert.equal(checks,2);
+  assert.equal(reads,1);
+  wrapper.closest=()=>({});
+  assert.equal(protocol.hasVisibleMessageAnchor(wrapper),false);
+  assert.equal(protocol.visibleMessage(wrapper),null);
+  assert.equal(checks,2);
+  assert.equal(reads,1);
+});
+
+test("anchor checks skip hidden prose and stop before reading later sections", () => {
+  const protocol=runtime({NodeFilter:{SHOW_TEXT:4}}).codexFreeCaptureProtocol;
+  const checked=[];
+  const wrapper={matches:()=>true,closest:()=>null,checkVisibility:()=>true,
+    dataset:{messageAuthorRole:"user",messageId:id},querySelector:()=>null};
+  const section=(name,visible)=>({closest:s=>s===protocol.messageSelector?wrapper:null,
+    checkVisibility(){checked.push(name);return visible;},
+    get innerText(){assert.fail("anchor inspection must never read prose");}});
+  wrapper.querySelectorAll=()=>[section("hidden",false),section("first",true),section("later",true)];
+  assert.equal(protocol.hasVisibleMessageAnchor(wrapper),true);
+  assert.deepEqual(checked,["hidden","first"]);
 });
 
 test("boxless message wrappers expose only visibly rendered prose", () => {
@@ -2280,6 +2375,7 @@ test("a mounted or edited virtual row is collected without revisiting its loaded
   const deliveryTimers = [];
   const captures = [];
   const coverageReports=[];
+  const walkedScopes=[];
   const rows = Array.from({length: 257}, (_, i) => ({
     id: `10000000-0000-4000-a000-${String(i).padStart(12, "0")}`,
     role: "user", text: `Rendered row ${i}`, nodeType: 1
@@ -2299,6 +2395,7 @@ test("a mounted or edited virtual row is collected without revisiting its loaded
     setTimeout(fn, delay) { if(delay>=60000){const timer={fn,delay};deliveryTimers.push(timer);return timer;}timers.push({fn, delay}); return 1; },
     document: {body: {}, visibilityState: "visible", querySelector: (selector) => selector === "main" ? root : null,
       createTreeWalker(node) {
+        walkedScopes.push(node);
         let i = 0;
         return {currentNode: node, nextNode() {
           let next = rows[i++];
@@ -2325,7 +2422,7 @@ test("a mounted or edited virtual row is collected without revisiting its loaded
     containingMessage: (node) => node?.wrapper ? node.parentElement : rows.includes(node) ? node : null,
     messageMarker: node => node===nestedOwner||node===outerOwner ? {layout:"timeline",role:node.role,id:node.id}:null,
     visibleMessage: (node) => {
-      if (node.wrapper) return null;
+      if (node.wrapper || node.parentElement?.masked) return null;
       reads++;
       return node===nestedOwner?null:{...node, element: node};
     }};
@@ -2406,6 +2503,33 @@ test("a mounted or edited virtual row is collected without revisiting its loaded
   assert.equal(captures.at(-1).text,lateNested.text);
   assert.equal(reads - lateFrom,3,"opening a nested row should revisit only its owner and itself");
   t.diagnostic(`captured 3 newly rendered rows with ${reads - groupFrom} reads and no prefix rescan`);
+
+  for(const [index,attributeName] of ["hidden","aria-hidden","inert"].entries()){
+    const scope={wrapper:true,masked:true,nodeType:1,parentElement:group};
+    const nested={...nestedMount,id:`10000000-0000-4000-a000-00000000028${index}`,
+      text:`Independently rendered row revealed by ${attributeName}`,parentElement:scope};
+    scope.firstElementChild=nested;
+    scope.closest=selector=>scope.masked&&selector.includes(`[${attributeName}`)?scope:null;
+    scope.querySelector=()=>nested;
+    scope.contains=node=>node===scope||node===nested;
+    rows.push(scope,nested);
+    changed([{type:"childList",target:group,addedNodes:[scope]}]);
+    await drain();
+    assert.ok(!captures.some(message=>message.text===nested.text),"masked nested text is excluded");
+    const mutation={type:"attributes",target:scope,attributeName};
+    const walksBefore=walkedScopes.length;
+    changed([mutation]);
+    await drain();
+    assert.equal(walkedScopes.length,walksBefore,"a still-masked subtree needs no walk");
+    const revealFrom=reads;
+    scope.masked=false;
+    changed([mutation,mutation]);
+    await drain();
+    assert.equal(captures.at(-1).text,nested.text,"an attribute-only reveal must reach the nested message");
+    assert.equal(reads-revealFrom,3,"only the existing owner and the two nested stability observations are needed");
+    assert.deepEqual(walkedScopes.slice(walksBefore),[scope],"coalesce the reveal without walking the transcript root");
+  }
+  t.diagnostic("saved all three attribute-only reveals without revisiting 257 acknowledged rows");
 
   const recycled = {...mounted, id: "10000000-0000-4000-a000-000000000258", text: "Survives a virtual remount"};
   rows.push(recycled);

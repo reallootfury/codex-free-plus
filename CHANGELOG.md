@@ -6,14 +6,52 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Archive note reconciliation exposes bounded hash-only manifests and
+  atomic content-guarded imports with idempotent replay. No automatic
+  remote connections or history/transcript replication.
+  Exact-key manifests additionally support selective reconciliation without
+  transferring full values or unrelated notes.
+  Manifest subqueries now share one bounded archive read snapshot, avoiding
+  repeated connection setup and tool dispatch for independent key groups.
+
+- Historical checkpoint recall accepts up to 16 ranked queries in one
+  read snapshot, with independent ranking, cursors and bounded output.
+  Unindexed all-ranked batches share one history scan and repeated term
+  matching; overlapping dense indexed batches share a deduplicated candidate
+  union, while sparse/disjoint and mixed exact/ranked requests retain selective lookup.
+
 ### Changed
 
+- Batch inspection and batched grep reuse the parsed request arguments
+  when grouping and dispatching work.
+- Truncate ASCII-heavy tool output at byte boundaries when the retained edge
+  is ASCII, preserving the existing Unicode-aware fallback and output budgets.
+
+- Chat Capture 0.10.62 avoids intermediate prose generators, unnecessary
+  text walkers for simple containers, and duplicate checks of the same
+  rendered wrapper. Separate prose and boxless wrappers retain their checks.
+- Hybrid recall prefers locally coherent excerpts over scattered full-message
+  matches in cross-chat multi-term retrieval without changing exact lookups.
+- Deep line seeking narrows dense buffered newline positions with bulk counts.
+- Batch file reads move the original requests into the workers, avoiding
+  a deep JSON clone for each file window.
 - Chat Capture 0.10.61 skips hidden or inert transcript roots so a stale
   view cannot prevent capture of the currently rendered transcript.
 - Cross-chat hybrid recall can recover terminology matches from additional
   conversations when repeated matches fill its first candidate pool.
 - Log triage counts repeated diagnostics in fixed slots and writes the
   same named counts to the report.
+
+### Fixed
+
+- Chat Capture 0.10.63 detects already-mounted messages that become visible
+  when a nested region is unmasked.
+- Automatic semantic recall uses a bounded eligibility-aware fallback when
+  superseded or dirty rows crowd out current evidence.
+- Global Codex MCP discovery skips retired Desktop Assistant helpers so
+  obsolete registrations do not block normal development startup.
 
 ## [1.9.1] - 2026-09-17
 

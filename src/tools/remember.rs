@@ -31,6 +31,7 @@ impl Tool for Remember {
                     "description": "The note itself, in a sentence or two. Empty removes the key."
                 },
                 "scope":{"type":"string","enum":["working","archive","checkpoints"],"description":"Default working. Archive stores explicit long-term notes; checkpoints stores independent named task revisions in the same private archive."},
+                "expected_values":{"type":"object","additionalProperties":{"type":"string"},"description":"Archive notes batch only: map every normalized key to its observed destination SHA-256 or none for missing. Conflicts reject the entire batch; already-identical values are unchanged."},
                 "notes":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{"key":{"type":"string"},"value":{"type":"string","minLength":1}},"required":["key","value"],"additionalProperties":false},"description":"Atomic upsert batch with explicit working or archive scope, or evidence written atomically with a named checkpoint in checkpoints scope. No empty values or duplicate keys; do not combine with key/value."},
                 "handoff":{"type":"string","description":"Save a project continuation summary (up to 4096 UTF-8 bytes) restored in the next project's brief and ordinary recall. Empty clears it. Optionally supply archive_keys and expected_revision, without scope/key/value/notes."},
                 "archive_keys":{"type":"array","minItems":0,"maxItems":8,"items":{"type":"string"},"description":"Exact archive keys (up to 8) linked to the global or named handoff. Global links are selectively restored at startup; named links are returned with that revision."},
@@ -57,6 +58,20 @@ impl Tool for Remember {
     }
 
     async fn call(&self, args: Value, config: &AppConfig, _session: &SessionState) -> ToolResult {
+        if let Some(expected)=args.get("expected_values"){
+            if args["scope"]!="archive"||args.get("notes").is_none()||args.as_object().is_none_or(|o|o.keys().any(|k|!matches!(k.as_str(),"scope"|"notes"|"expected_values"))){
+                return ToolResult::error("expected_values requires only scope=archive and notes");
+            }
+            let config=config.clone();
+            let notes=args["notes"].clone();
+            let expected=expected.clone();
+            let now=chrono::Utc::now().to_rfc3339();
+            return match tokio::task::spawn_blocking(move || crate::memory_archive::remember_checked_batch(&config,&notes,&expected,&now)).await{
+                Ok(Ok(message))=>ToolResult::text(message),
+                Ok(Err(e))=>ToolResult::error(e),
+                Err(e)=>ToolResult::error(e.to_string()),
+            };
+        }
         if args["scope"]=="checkpoints"{
             let config=config.clone();
             let now=chrono::Utc::now().to_rfc3339();
