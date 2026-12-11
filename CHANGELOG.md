@@ -24,6 +24,9 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Truncate ASCII-heavy tool output at byte boundaries when the retained edge
+  is ASCII, preserving the existing Unicode-aware fallback and output budgets.
+
 - Chat Capture 0.10.62 avoids intermediate prose generators, unnecessary
   text walkers for simple containers, and duplicate checks of the same
   rendered wrapper. Separate prose and boxless wrappers retain their checks.

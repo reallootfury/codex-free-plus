@@ -32,6 +32,10 @@ benchmarks:
     exec: ./target/release/examples/bench_index_dependencies
   - name: output-pipeline
     exec: ./target/release/examples/bench_pipeline
+  - name: log-truncate-ascii
+    exec: ./target/release/examples/bench_pipeline --truncate-ascii
+  - name: log-truncate-unicode
+    exec: ./target/release/examples/bench_pipeline --truncate-unicode
   - name: context-file-comparison
     exec: ./target/release/examples/bench_compare_context
   - name: indexed-query-connection
