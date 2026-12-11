@@ -53,6 +53,13 @@ if [ -n "$STAGE_SOURCE" ]; then
     printf 'Staged %s\n' "$candidate/codex-free"
     exit 0
 fi
+if [ "$BUNDLE" = 0 ] && [ "$CHECK" = 0 ] && [ "$BUILD_ONLY" = 0 ]; then
+    APP="$(python3 packaging/retire_macos_preview.py --install-target)"
+    if [ -d "$APP" ] && [ ! -w "$APP" ]; then
+        printf 'Existing installation is not writable: %s\nUse Finder to replace this app; no second copy was created.\n' "$APP" >&2
+        exit 1
+    fi
+fi
 mkdir -p "$OUT"
 swiftc -O -swift-version 5 -target "$TARGET" macos-app/BridgeCore.swift macos-app/CoreTests.swift -o "$OUT/core-tests"
 "$OUT/core-tests"
@@ -71,6 +78,13 @@ fi
 if [ "$BUNDLE" = 0 ] && pgrep -x CodexFree >/dev/null; then
     printf '%s\n' 'Quit the desktop manager before replacing its installed bundle. Existing bridge processes are not stopped by this script.' >&2
     exit 1
+fi
+if [ "$BUNDLE" = 0 ]; then
+    selected="$(python3 packaging/retire_macos_preview.py --install-target)"
+    if [ "$selected" != "$APP" ]; then
+        printf 'Installation location changed during the build; rerun the installer.\n' >&2
+        exit 1
+    fi
 fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 install -m 755 "$OUT/CodexFree" "$APP/Contents/MacOS/CodexFree"
