@@ -17,6 +17,19 @@ fn bench(name: &str, mut task: impl FnMut()) {
     println!("{name}: median {:.4} ms/call",times[3]);
 }
 fn main() {
+    if std::env::args().any(|a|a=="--truncate-ascii"||a=="--truncate-unicode") {
+        let unicode=std::env::args().any(|a|a=="--truncate-unicode");
+        let line=if unicode {"compiler: é中🦀\t warning: value\n"} else {"compiler: src/module.rs:42: warning: value\n"};
+        let payload=line.repeat(24000);
+        let reference=codex_free::output_budget::truncate_text(&payload,16000);
+        assert!(reference.truncated);
+        for _ in 0..256 {
+            let result=codex_free::output_budget::truncate_text(black_box(&payload),16000);
+            assert_eq!(result,reference);
+            black_box(result);
+        }
+        return;
+    }
     let root = TempDir::new().unwrap();
     let mut cfg = default_config(root.path().to_path_buf());
     cfg.ignore.use_gitignore = Some(false);

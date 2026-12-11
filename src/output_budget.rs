@@ -403,6 +403,12 @@ impl Write for ByteCounter {
 }
 
 fn utf16_prefix_end(text: &str, max_units: usize) -> (usize, usize) {
+    // For ASCII the byte index is the UTF-16 index. Inspect only the
+    // requested edge, not the potentially enormous discarded middle.
+    let edge = text.len().min(max_units);
+    if text.as_bytes()[..edge].is_ascii() {
+        return (edge, edge);
+    }
     let mut used = 0usize;
     let mut end = 0usize;
     for (index, character) in text.char_indices() {
@@ -457,6 +463,11 @@ fn text_segments_suffix(texts: &[&str], max_units: usize) -> String {
 }
 
 fn utf16_suffix_start(text: &str, max_units: usize) -> (usize, usize) {
+    let edge = text.len().min(max_units);
+    let start = text.len() - edge;
+    if text.as_bytes()[start..].is_ascii() {
+        return (start, edge);
+    }
     let mut used = 0usize;
     let mut start = text.len();
     for (index, character) in text.char_indices().rev() {
@@ -773,6 +784,39 @@ mod tests {
         let (items, dropped) = limit_list(vec![1, 2, 3, 4, 5], 3);
         assert_eq!(items, vec![1, 2, 3]);
         assert_eq!(dropped, 2);
+    }
+
+    #[test]
+    fn ascii_edges_and_unicode_boundaries_match_utf16_reference() {
+        let samples = [
+            String::new(),
+            "plain ASCII\t\r\n\0".repeat(17),
+            "a".repeat(63) + "🦀é中" + &"z".repeat(65),
+            "🦀é中\0abc".repeat(32),
+            "é".repeat(32) + &"x".repeat(64),
+            "x".repeat(64) + &"🦀".repeat(32),
+        ];
+        for text in samples {
+            for limit in 0..=text.len()+2 {
+                let mut head=String::new();
+                let mut tail=Vec::new();
+                let mut units=0;
+                for c in text.chars() {
+                    if units+c.len_utf16()>limit {break;}
+                    units+=c.len_utf16();
+                    head.push(c);
+                }
+                assert_eq!(utf16_prefix_end(&text,limit),(head.len(),units));
+                units=0;
+                for c in text.chars().rev() {
+                    if units+c.len_utf16()>limit {break;}
+                    units+=c.len_utf16();
+                    tail.push(c);
+                }
+                let tail:String=tail.into_iter().rev().collect();
+                assert_eq!(utf16_suffix_start(&text,limit),(text.len()-tail.len(),units));
+            }
+        }
     }
 
     #[test]
