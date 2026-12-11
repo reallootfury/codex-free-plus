@@ -447,7 +447,7 @@ test("packed-text codec keeps the exact legacy wire and uses native operations w
   assert.equal(Buffer.from(encoded.text_b64, "base64").toString("utf8"), text);
   assert.equal(native.validMessage(encoded), true);
   t.diagnostic(`packed round trip used atob / btoa ${atobCalls} / ${btoaCalls} times`);
-  assert.deepEqual([atobCalls, btoaCalls], [Number(!nativeDecode), Number(!nativeEncode)+Number(!nativeDecode)]);
+  assert.deepEqual([atobCalls, btoaCalls], [Number(!nativeDecode), Number(!nativeEncode)]);
   for (const body of [encoded.text_b64, "YQ==", "YWI=", "YWJj", "8J+OrQ==", "YR==", "YWJ=", "YQ=", "YQ=== ", "/w==",
     "AA==", "IA==", "YQ==\n", "YQ==YWJj", "====", "YW-J", ""]) {
     const frame = {...encoded, text_b64: body};
@@ -463,6 +463,19 @@ test("packed-text codec keeps the exact legacy wire and uses native operations w
       assert.equal(native.validMessage(frame), false, `native rejects ${code}`);
       assert.equal(legacy.validMessage(frame), false, `legacy rejects ${code}`);
     }
+  }
+  // Independently derive canonical endings using the platform encoder.
+  // These fixtures decode to printable ASCII even with nonzero pad bits.
+  for (const ch of "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/") {
+    for (const body of [`Y${ch}==`, `YW${ch}=`]) {
+      const expected = Buffer.from(body, "base64").toString("base64") === body;
+      const frame = {...encoded, text_b64: body};
+      assert.equal(legacy.validMessage(frame), expected, body);
+      assert.equal(native.validMessage(frame), expected, body);
+    }
+  }
+  for (const body of ["=WJj", "Y=Jj", "YW=j", "Y===", "====", "YQ==YWJj", "YWJj====", "YWJjY==="]) {
+    assert.equal(legacy.validMessage({...encoded, text_b64: body}), false, body);
   }
 });
 

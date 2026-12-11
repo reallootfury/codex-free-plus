@@ -168,8 +168,14 @@
         bytes = Uint8Array.fromBase64(value, {lastChunkHandling: "strict"});
       } else {
         if (/[^A-Za-z0-9+/=]/.test(value)) return false;
+        // With a complete four-character final group, only the unused
+        // bits of its last data sextet need an explicit canonical check.
+        // atob still rejects misplaced or excessive padding.
+        if (value.endsWith("=") && (value.endsWith("==")
+          ? !"AQgw".includes(value[value.length-3])
+          : !"AEIMQUYcgkosw048".includes(value[value.length-2]))) return false;
         const binary = atob(value);
-        if (binary.length > maxTextBytes || btoa(binary) !== value) return false;
+        if (binary.length > maxTextBytes) return false;
         // atob returns one code unit per byte. Fill the final buffer
         // directly instead of invoking a mapping callback per byte.
         bytes = new Uint8Array(binary.length);
