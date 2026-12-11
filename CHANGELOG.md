@@ -6,6 +6,14 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Release engineering
+
+- Run both full Rust test variants in the optimized test profile instead of
+  compiling each test executable with release LTO. Keep native I/O gates,
+  architecture checks, production release compilation, and installer smoke tests.
+- Include the managed bridge lifecycle tests in native CI and preserve LF in
+  the Git worktree fixture even with `core.autocrlf=true`.
+
 ### Added
 
 - Archive note reconciliation exposes bounded hash-only manifests and

@@ -47,6 +47,10 @@ jobs:
     # The previous 45-minute limit canceled all four completed v1.3.30
     # native jobs before packaging. Keep the full verification matrix.
     timeout-minutes: 120
+    env:
+      # Keep the entire test matrix but avoid release LTO for every test binary.
+      # Production packages still use the unchanged release profile and smoke tests.
+      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -59,16 +63,16 @@ jobs:
           rustc --version
           cargo --version
       - name: Unit and integration tests
-        run: cargo test --release --locked -j 4
+        run: cargo test --locked -j 4
       - name: Mandatory native asynchronous I/O parity and completion ownership
         env:
           CODEX_FREE_REQUIRE_NATIVE_IO: "1"
         run: |
-          cargo test --release --locked --lib native_async_byte_windows_match_portable_and_validate_arguments
-          cargo test --release --locked --lib dropping_receivers_does_not_leak_admission_permits
-          cargo test --release --locked --lib native_parallel_offsets_and_short_reads
+          cargo test --locked --lib native_async_byte_windows_match_portable_and_validate_arguments -j 4
+          cargo test --locked --lib dropping_receivers_does_not_leak_admission_permits -j 4
+          cargo test --locked --lib native_parallel_offsets_and_short_reads -j 4
       - name: Optional native Git compatibility
-        run: cargo test --release --locked --features native-git -j 4
+        run: cargo test --locked --features native-git -j 4
       - name: Architecture accounting parity
         run: cargo test --release --locked --manifest-path tools/arch-check/Cargo.toml --target-dir target/arch-check --lib
       - name: Release executable
@@ -78,7 +82,7 @@ jobs:
           python-version: "3.13"
       - name: Portable settings panel tests
         working-directory: packaging
-        run: python -B -m unittest -v test_control_panel test_workspace_sync test_development_tools test_desktop_style test_package_windows_installer test_package_unix_installer test_retire_macos_preview
+        run: python -B -m unittest -v test_control_panel test_managed_bridge test_workspace_sync test_development_tools test_desktop_style test_package_windows_installer test_package_unix_installer test_retire_macos_preview
       - name: Browser native messaging integration
         if: runner.os != 'Windows'
         env:
