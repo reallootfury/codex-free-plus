@@ -69,6 +69,7 @@ REQUIRED = ROOT_FILES - {"codspeed.yml"} | {
     "src/review_prism.js", "src/review_prism.LICENSE",
     "macos-app/build.sh", "macos-app/CodexFreeApp.swift",
     "packaging/INSTALL.md", "packaging/package_release.py", "packaging/package_source.py",
+    "packaging/retire_macos_preview.py",
     "packaging/control_panel.py", "packaging/desktop_style.py", "packaging/managed_bridge.py", "packaging/development_tools.py",
     "packaging/launch_control_panel.pyw",
     "packaging/windows_installer.iss", "packaging/package_windows_installer.py",
@@ -84,6 +85,8 @@ REQUIRED = ROOT_FILES - {"codspeed.yml"} | {
 PUBLIC_DOCS = {"docs/ARCHITECTURE.md", "docs/CONTEXT_AND_MEMORY.md", "docs/LARGE_PROJECTS.md"}
 WINDOWS_RESERVED = re.compile(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]", re.I)
 WINDOWS_FORBIDDEN = re.compile(r'[<>:"\\|?*\x00-\x1f]')
+RETIRED_DESKTOP_NAMES = {"desktop-assist", "desktop-assistant", "codex-free-desktop-assist",
+                         "codex-free-wgc-preview", "wgc-preview"}
 # Reject likely live credentials even inside an otherwise admissible source file.
 # Test literals use non-secret placeholders. Never include matched text in errors.
 PRIVATE_BYTES = re.compile(
@@ -102,6 +105,9 @@ def is_source(name):
     path = PurePosixPath(name)
     parts = path.parts
     if len(parts) < 2 or any(part.startswith(".") for part in parts[1:]):
+        return False
+    if any(PurePosixPath(part).stem.casefold().replace("_", "-") in RETIRED_DESKTOP_NAMES
+           for part in parts[1:]):
         return False
     root, suffix = parts[0], path.suffix
     if root == "src":

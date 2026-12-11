@@ -403,15 +403,32 @@ impl Write for ByteCounter {
 }
 
 fn utf16_prefix_end(text: &str, max_units: usize) -> (usize, usize) {
+    // For ASCII the byte index is the UTF-16 index. Inspect only the
+    // requested edge, not the potentially enormous discarded middle.
+    let edge = text.len().min(max_units);
+    if text.as_bytes()[..edge].is_ascii() {
+        return (edge, edge);
+    }
     let mut used = 0usize;
     let mut end = 0usize;
-    for (index, character) in text.char_indices() {
+    // A complete UTF-8 block always costs at most its byte length in
+    // UTF-16 units. Skip such blocks with the existing SIMD accounting,
+    // then resolve the final boundary character by character.
+    const BLOCK: usize = 4096;
+    while max_units - used >= BLOCK && text.len() - end >= BLOCK {
+        let mut next = end + BLOCK;
+        while !text.is_char_boundary(next) { next -= 1; }
+        used += utf16_units(&text[end..next]);
+        end = next;
+    }
+    let base = end;
+    for (index, character) in text[base..].char_indices() {
         let units = character.len_utf16();
         if used.saturating_add(units) > max_units {
             break;
         }
         used += units;
-        end = index + character.len_utf8();
+        end = base + index + character.len_utf8();
     }
     (end, used)
 }
@@ -457,9 +474,21 @@ fn text_segments_suffix(texts: &[&str], max_units: usize) -> String {
 }
 
 fn utf16_suffix_start(text: &str, max_units: usize) -> (usize, usize) {
+    let edge = text.len().min(max_units);
+    let start = text.len() - edge;
+    if text.as_bytes()[start..].is_ascii() {
+        return (start, edge);
+    }
     let mut used = 0usize;
     let mut start = text.len();
-    for (index, character) in text.char_indices().rev() {
+    const BLOCK: usize = 4096;
+    while max_units - used >= BLOCK && start >= BLOCK {
+        let mut next = start - BLOCK;
+        while !text.is_char_boundary(next) { next += 1; }
+        used += utf16_units(&text[next..start]);
+        start = next;
+    }
+    for (index, character) in text[..start].char_indices().rev() {
         let units = character.len_utf16();
         if used.saturating_add(units) > max_units {
             break;
@@ -468,6 +497,35 @@ fn utf16_suffix_start(text: &str, max_units: usize) -> (usize, usize) {
         start = index;
     }
     (start, used)
+}
+
+#[cfg(test)]
+#[test]
+fn block_utf16_boundaries_match_scalar_reference() {
+    let cases = [
+        "a".repeat(16385),
+        "a".repeat(4095) + &"🦀é漢\n".repeat(2500),
+        "🦀".repeat(8193),
+        "é".repeat(8193) + "x",
+        "é\t漢🦀".repeat(4200) + &"x".repeat(4095),
+    ];
+    for text in cases {
+        let total = text.encode_utf16().count();
+        for budget in (0..=32).chain([4093,4094,4095,4096,4097,4098,4099,8191,8192,8193,12288,total.saturating_sub(1),total,total+1,usize::MAX]) {
+            let mut prefix = (0,0);
+            for (i,c) in text.char_indices() {
+                if prefix.1 + c.len_utf16() > budget { break; }
+                prefix = (i+c.len_utf8(),prefix.1+c.len_utf16());
+            }
+            let mut suffix = (text.len(),0);
+            for (i,c) in text.char_indices().rev() {
+                if suffix.1 + c.len_utf16() > budget { break; }
+                suffix = (i,suffix.1+c.len_utf16());
+            }
+            assert_eq!(utf16_prefix_end(&text,budget),prefix,"prefix budget {budget}");
+            assert_eq!(utf16_suffix_start(&text,budget),suffix,"suffix budget {budget}");
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -773,6 +831,39 @@ mod tests {
         let (items, dropped) = limit_list(vec![1, 2, 3, 4, 5], 3);
         assert_eq!(items, vec![1, 2, 3]);
         assert_eq!(dropped, 2);
+    }
+
+    #[test]
+    fn ascii_edges_and_unicode_boundaries_match_utf16_reference() {
+        let samples = [
+            String::new(),
+            "plain ASCII\t\r\n\0".repeat(17),
+            "a".repeat(63) + "🦀é中" + &"z".repeat(65),
+            "🦀é中\0abc".repeat(32),
+            "é".repeat(32) + &"x".repeat(64),
+            "x".repeat(64) + &"🦀".repeat(32),
+        ];
+        for text in samples {
+            for limit in 0..=text.len()+2 {
+                let mut head=String::new();
+                let mut tail=Vec::new();
+                let mut units=0;
+                for c in text.chars() {
+                    if units+c.len_utf16()>limit {break;}
+                    units+=c.len_utf16();
+                    head.push(c);
+                }
+                assert_eq!(utf16_prefix_end(&text,limit),(head.len(),units));
+                units=0;
+                for c in text.chars().rev() {
+                    if units+c.len_utf16()>limit {break;}
+                    units+=c.len_utf16();
+                    tail.push(c);
+                }
+                let tail:String=tail.into_iter().rev().collect();
+                assert_eq!(utf16_suffix_start(&text,limit),(text.len()-tail.len(),units));
+            }
+        }
     }
 
     #[test]

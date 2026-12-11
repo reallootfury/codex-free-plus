@@ -77,9 +77,10 @@ install -m 755 "$OUT/CodexFree" "$APP/Contents/MacOS/CodexFree"
 install -m 644 macos-app/Info.plist "$APP/Contents/Info.plist"
 install -m 644 "$OUT/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 install -m 644 packaging/development_tools.py "$APP/Contents/Resources/development_tools.py"
-# Remove the exact retired helper from an existing bundle on rebuild.
-# Do not touch unrelated files or an active application.
-rm -f "$APP/Contents/Resources/codex-free-desktop-assist" "$OUT/codex-free-desktop-assist"
+# Remove obsolete helper files left by previous builds.
+for helper in codex-free-desktop-assist codex-free-desktop-assist.exe codex-free-wgc-preview codex-free-wgc-preview.exe; do
+    rm -f "$APP/Contents/Resources/$helper" "$OUT/$helper"
+done
 if [ "$BUNDLE" = 1 ]; then
     test -x "$ROOT/target/release/codex-free"
     install -m 755 "$ROOT/target/release/codex-free" "$APP/Contents/Resources/codex-free"

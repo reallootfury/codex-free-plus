@@ -818,7 +818,7 @@ impl Grep {
     /// complex context windows and explicit per-file indexing retain the
     /// independent implementation.
     pub(super) async fn fused_file_queries(
-        queries: &[Value], config: &AppConfig, token: CancellationToken,
+        queries: &[&Value], config: &AppConfig, token: CancellationToken,
     ) -> Option<Vec<ToolResult>> {
         if !(2..=16).contains(&queries.len()) { return None; }
         let indexed = arg_bool(&queries[0], "cache_inventory");
@@ -1382,7 +1382,8 @@ mod cancellation_tests {
         let mut boundary=vec![b'x';65533];boundary.extend_from_slice(b"MARKER\xff\nOTHER\n");
         for (name,bytes) in [("a",boundary),("b",b"MARKER OTHER\n".to_vec()),("c",b"\0MARKER\n".to_vec()),("d",b"ordinary\n".to_vec())]{std::fs::write(dir.path().join(name),bytes).unwrap();}
         let queries=vec![json!({"pattern":"MARKER","filesOnly":true,"maxResults":1}),json!({"pattern":"MARK|OTHER","filesOnly":true}),json!({"pattern":"MARKER","filesOnly":true}),json!({"pattern":"MISSING","filesOnly":true}),json!({"pattern":"OTHER","filesOnly":true})];
-        let actual=Grep::fused_file_queries(&queries,&cfg,CancellationToken::new()).await.unwrap();
+        let query_refs: Vec<_> = queries.iter().collect();
+        let actual=Grep::fused_file_queries(&query_refs,&cfg,CancellationToken::new()).await.unwrap();
         for (query,result) in queries.into_iter().zip(actual){let expected=Grep.call(query,&cfg,&session).await;assert_eq!(result.joined_text(),expected.joined_text());assert_eq!(result.audit.truncated,expected.audit.truncated);}
     }
     #[tokio::test]

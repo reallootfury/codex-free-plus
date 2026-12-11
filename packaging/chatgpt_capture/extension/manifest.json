@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Codex Free Plus Chat Capture",
   "description": "Save rendered messages from a ChatGPT tab you enable to your local project archive.",
-  "version": "0.10.61",
+  "version": "0.10.63",
   "permissions": ["activeTab", "scripting", "nativeMessaging", "storage", "contextMenus", "alarms"],
   "optional_host_permissions": ["https://chatgpt.com/*"],
   "background": {"service_worker": "service-worker.js"},

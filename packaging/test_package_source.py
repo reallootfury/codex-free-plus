@@ -42,6 +42,8 @@ class SourcePackageTests(unittest.TestCase):
         self.write("packaging/native-manager/local-settings.json", "private preview settings")
         self.write("packaging/native-manager/Cargo.toml", "retired GUI manifest")
         self.write("packaging/native-manager/src/main.rs", "retired GUI source")
+        self.write("packaging/desktop_assistant.py", "retired desktop source")
+        self.write("src/bin/codex-free-wgc-preview.rs", "retired preview source")
         self.write("docs/private-notes.md", "private prose")
         self.write("docs/LOCAL_DEVELOPMENT_HISTORY.md", "private historical development receipt")
         archive, digest, count = package_source(self.root, self.out)

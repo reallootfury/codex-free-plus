@@ -272,6 +272,160 @@ pub(crate) fn remember_batch(cfg:&AppConfig,raw:&Value,now:&str)->R<String>{
     tx.commit().map_err(err)?;
     Ok(format!("Archived {} notes atomically. Retrieve via recall with scope=archive; not included in the startup prompt.",notes.len()))
 }
+
+/// Explicit reconciliation: all destination preconditions are checked in
+/// the write transaction. Equal content is an idempotent no-op, including
+/// a replay after a lost success receipt. Never deletes or follows a peer.
+pub(crate) fn remember_checked_batch(cfg:&AppConfig,raw:&Value,expected:&Value,now:&str)->R<String>{
+    let notes=validate_batch(raw)?;
+    let expected=expected.as_object().ok_or("expected_values must be an object")?;
+    if expected.len()!=notes.len(){return Err("expected_values must cover every normalized note key exactly".into());}
+    for &key in notes.keys(){
+        let hash=expected.get(key).and_then(Value::as_str).ok_or("Missing or invalid expected value hash")?;
+        if hash!="none"&&(hash.len()!=64||!hash.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))){
+            return Err("Expected value must be none or a lowercase SHA-256 digest".into());
+        }
+    }
+    let mut conn=open(cfg,true)?.ok_or("Archive unavailable")?;
+    let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+    let mut changed=Vec::with_capacity(notes.len());
+    {
+        let mut stmt=tx.prepare_cached("SELECT value FROM archive_notes WHERE key=?1").map_err(err)?;
+        for (&key,&value) in &notes{
+            let mut rows=stmt.query([key]).map_err(err)?;
+            let old=rows.next().map_err(err)?.map(|r|r.get_ref(0).map_err(err)?.as_str().map_err(err)).transpose()?;
+            if old==Some(value){continue;}
+            if old.is_some_and(|v|v.len()>MAX_VALUE){return Err("Archive contains an oversized record".into());}
+            let matches=match old{
+                None=>expected[key]=="none",
+                Some(v)=>expected[key]==crate::util::sha256_hex(v.as_bytes()),
+            };
+            if !matches{return Err(format!("Archive value conflict for {key:?}; recover destination hash before retrying; no notes changed."));}
+            changed.push((key,value));
+        }
+    }
+    for &(key,value) in &changed{mutate_note(&tx,key,value,now)?;}
+    tx.commit().map_err(err)?;
+    Ok(serde_json::json!({"scope":"archive","updated":changed.len(),"unchanged":notes.len()-changed.len()}).to_string())
+}
+
+/// Bounded metadata-only key inventory for explicit peer comparison.
+/// Each cursor page is a new snapshot; guarded imports remain authoritative.
+pub(crate) fn manifest(cfg:&AppConfig,args:&Value)->R<(String,bool)>{
+    if args.get("known_values").is_some(){
+        let known=parse_known_values(args)?;
+        let conn=open(cfg,false)?;
+        return compare_manifest_page(cfg,conn.as_ref(),known);
+    }
+    let (after,keys,limit)=parse_manifest(args)?;
+    let conn=open(cfg,false)?;
+    manifest_page(cfg,conn.as_ref(),after,keys,limit)
+}
+
+// A comparison is deliberately all-or-error: omitting a difference because
+// of pagination could make a caller incorrectly treat a peer as synchronized.
+fn parse_known_values(args:&Value)->R<std::collections::BTreeMap<&str,&str>>{
+    if args["manifest"]!=true||args.as_object().is_none_or(|o|o.keys().any(|k|!matches!(k.as_str(),"scope"|"manifest"|"known_values"|"output_tokens"))){
+        return Err("known_values requires manifest=true without other page filters".into());
+    }
+    let raw=args["known_values"].as_object().ok_or("known_values must be an object")?;
+    if !(1..=64).contains(&raw.len()){return Err("known_values must contain 1..64 exact keys".into());}
+    let mut known=std::collections::BTreeMap::new();
+    for (key,hash) in raw{
+        if validate_note(key,"")?!=key{return Err("known_values keys must be normalized exact keys".into());}
+        let hash=hash.as_str().ok_or("known_values must contain string hashes")?;
+        if hash!="none"&&(hash.len()!=64||!hash.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))){
+            return Err("known_values must contain none or lowercase SHA-256 digests".into());
+        }
+        known.insert(key.as_str(),hash);
+    }
+    Ok(known)
+}
+
+fn compare_manifest_page(cfg:&AppConfig,conn:Option<&Connection>,mut known:std::collections::BTreeMap<&str,&str>)->R<(String,bool)>{
+    // One indexed SELECT sees all selected existing values in one snapshot.
+    // Consume observed keys; remaining keys are absent. Equal values never
+    // allocate an entry in the response map.
+    let compared=known.len();
+    let mut differences=std::collections::BTreeMap::new();
+    if let Some(conn)=conn{
+        let placeholders=std::iter::repeat_n("?",known.len()).collect::<Vec<_>>().join(",");
+        let sql=format!("SELECT key,value,updated_at FROM archive_notes WHERE key IN ({placeholders})");
+        let mut stmt=conn.prepare_cached(&sql).map_err(err)?;
+        let mut rows=stmt.query(rusqlite::params_from_iter(known.keys().copied())).map_err(err)?;
+        while let Some(row)=rows.next().map_err(err)?{
+            let key=row.get_ref(0).map_err(err)?.as_str().map_err(err)?;
+            let value=row.get_ref(1).map_err(err)?.as_str().map_err(err)?;
+            let time=row.get_ref(2).map_err(err)?.as_str().map_err(err)?;
+            if validate_note(key,value)?!=key||time.len()>128{return Err("Invalid stored archive record".into());}
+            let (key,expected)=known.remove_entry(key).ok_or("Unexpected archive comparison key")?;
+            let hash=crate::util::sha256_hex(value.as_bytes());
+            if hash!=expected{differences.insert(key,hash);}
+        }
+    }
+    for (key,expected) in known{
+        if expected!="none"{differences.insert(key,"none".to_owned());}
+    }
+    let text=serde_json::json!({"scope":"archive","compared":compared,"unchanged":compared-differences.len(),"differences":differences}).to_string();
+    if json_payload_bytes(&text)>page_budget(cfg){
+        return Err("Archive comparison exceeds output budget; retry with fewer known_values or a larger permitted budget".into());
+    }
+    Ok((text,false))
+}
+
+fn parse_manifest(args:&Value)->R<(&str,Option<Vec<&str>>,u64)>{
+    if args.as_object().is_none_or(|o|o.keys().any(|k|!matches!(k.as_str(),"scope"|"manifest"|"keys"|"after_key"|"limit"|"output_tokens"))){
+        return Err("Archive manifest accepts keys, after_key and limit only".into());
+    }
+    if args["manifest"]!=true{return Err("manifest must be true".into());}
+    let after=match args.get("after_key"){None=>"",Some(v)=>v.as_str().ok_or("Invalid archive continuation key")?};
+    if after.len()>MAX_KEY||after.contains('\0'){return Err("Invalid archive continuation key".into());}
+    let keys=args.get("keys").map(parse_exact_keys).transpose()?;
+    let limit=match args.get("limit"){None=>keys.as_ref().map_or(32,|k|k.len() as u64),Some(v)=>v.as_u64().filter(|n|(1..=64).contains(n)).ok_or("Archive limit must be 1..64")?};
+    Ok((after,keys,limit))
+}
+
+fn manifest_page(cfg:&AppConfig,conn:Option<&Connection>,after:&str,keys:Option<Vec<&str>>,limit:u64)->R<(String,bool)>{
+    let budget=page_budget(cfg);
+    let mut notes=Vec::new();
+    let mut used=0u64;
+    if let Some(conn)=conn{
+        let mut values:Vec<rusqlite::types::Value>=vec![after.to_owned().into(),(limit as i64+1).into()];
+        let sql=if let Some(keys)=keys{
+            let placeholders=(3..keys.len()+3).map(|i|format!("?{i}")).collect::<Vec<_>>().join(",");
+            values.extend(keys.iter().map(|k|rusqlite::types::Value::Text((*k).to_owned())));
+            format!("SELECT key,value,updated_at FROM archive_notes WHERE key>?1 AND key IN ({placeholders}) ORDER BY key LIMIT ?2")
+        }else{
+            "SELECT key,value,updated_at FROM archive_notes WHERE key>?1 ORDER BY key LIMIT ?2".into()
+        };
+        let mut stmt=conn.prepare_cached(&sql).map_err(err)?;
+        let mut rows=stmt.query(rusqlite::params_from_iter(values)).map_err(err)?;
+        while let Some(row)=rows.next().map_err(err)?{
+            let key=row.get_ref(0).map_err(err)?.as_str().map_err(err)?;
+            let value=row.get_ref(1).map_err(err)?.as_str().map_err(err)?;
+            let time=row.get_ref(2).map_err(err)?.as_str().map_err(err)?;
+            if validate_note(key,value)?!=key||time.len()>128{return Err("Invalid stored archive record".into());}
+            let text=serde_json::json!({"key":key,"bytes":value.len(),"updated_at":time,"value_sha256":crate::util::sha256_hex(value.as_bytes())}).to_string();
+            used=used.saturating_add(json_payload_bytes(&text));
+            notes.push(ArchiveRow{key:key.into(),text});
+            if used>budget{break;}
+        }
+    }
+    render_cursor_page(cfg,&notes,limit)
+}
+
+fn parse_exact_keys(raw:&Value)->R<Vec<&str>>{
+    let list=raw.as_array().ok_or("keys must be an array")?;
+    if !(1..=64).contains(&list.len()){return Err("Archive keys must contain 1..64 items".into());}
+    let mut keys=Vec::with_capacity(list.len());
+    for item in list{
+        let key=item.as_str().ok_or("Archive keys must be strings")?;
+        if key.is_empty()||key.len()>MAX_KEY||key.contains('\0'){return Err("Invalid exact archive key".into());}
+        keys.push(key);
+    }
+    keys.sort_unstable();keys.dedup();
+    Ok(keys)
+}
 struct ArchiveRow {
     key: String,
     text: String,
@@ -651,16 +805,7 @@ fn recall_in(cfg:&AppConfig,args:&Value,conn:Option<&Connection>)->R<(String,boo
     }
     let keys=if let Some(raw)=args.get("keys"){
         if args.get("key").is_some()||args.get("query").is_some(){return Err("Use keys without key or query".into());}
-        let list=raw.as_array().ok_or("keys must be an array")?;
-        if !(1..=64).contains(&list.len()){return Err("Archive keys must contain 1..64 items".into());}
-        let mut keys=Vec::with_capacity(list.len());
-        for item in list{
-            let key=item.as_str().ok_or("Archive keys must be strings")?;
-            if key.is_empty()||key.len()>MAX_KEY||key.contains('\0'){return Err("Invalid exact archive key".into());}
-            keys.push(key);
-        }
-        keys.sort_unstable();keys.dedup();
-        Some(keys)
+        Some(parse_exact_keys(raw)?)
     }else{None};
     let offset=args["offset"].as_u64().unwrap_or(0);
     if offset>i64::MAX as u64{return Err("Invalid archive offset".into());}
@@ -726,7 +871,7 @@ fn recall_in(cfg:&AppConfig,args:&Value,conn:Option<&Connection>)->R<(String,boo
 pub(crate) fn recall_batch(cfg:&AppConfig,args:&Value)->R<(String,bool)>{
     batch_in(cfg,args,"archive")
 }
-pub(crate) fn recall_checkpoint_chunks(cfg:&AppConfig,args:&Value)->R<(String,bool)>{
+pub(crate) fn recall_checkpoint_batch(cfg:&AppConfig,args:&Value)->R<(String,bool)>{
     batch_in(cfg,args,"checkpoints")
 }
 pub(crate) fn recall_transcript_batch(cfg:&AppConfig,args:&Value)->R<(String,bool)>{
@@ -741,9 +886,9 @@ fn batch_in(cfg:&AppConfig,args:&Value,scope:&str)->R<(String,bool)>{
     for q in queries{
         if q.as_object().is_none_or(|o|o.keys().any(|k|match scope{
             "context"=>!matches!(k.as_str(),"goal"|"terms"|"limit"|"keys_only"|"include_working"|"include_history"|"include_transcripts"|"transcript_ranked"|"transcript_coverage_ranked"|"transcript_current_only"|"transcript_concept_fallback"|"transcript_stem_fallback"),
-            "checkpoints"=>!matches!(k.as_str(),"task"|"checkpoint_id"|"summary_only"|"evidence_key"|"value_offset"|"value_sha256"),
+            "checkpoints"=>!matches!(k.as_str(),"task"|"checkpoint_id"|"summary_only"|"evidence_key"|"value_offset"|"value_sha256"|"terms"|"limit"|"before_score"|"before_id"),
             "transcript"=>!matches!(k.as_str(),"conversation"|"message_id"|"goal"|"terms"|"query"|"before_message"|"after_message_id"|"limit"|"keys_only"|"value_offset"|"value_sha256"|"capture_status"|"ranked"|"coverage_ranked"|"current_only"|"concept_fallback"|"stem_fallback"|"source_order"|"after_sequence"|"after_ordinal"),
-            _=>!matches!(k.as_str(),"query"|"key"|"keys"|"terms"|"offset"|"after_key"|"limit"|"keys_only"|"value_offset"|"value_sha256"),
+            _=>!matches!(k.as_str(),"query"|"key"|"keys"|"terms"|"offset"|"after_key"|"limit"|"keys_only"|"value_offset"|"value_sha256"|"manifest"|"known_values"),
         })){
             return Err(format!("Each {scope} query must contain only its page filters"));
         }
@@ -768,6 +913,9 @@ fn batch_in(cfg:&AppConfig,args:&Value,scope:&str)->R<(String,bool)>{
         }).collect::<Option<Vec<_>>>();
         parsed.and_then(|q|crate::context_checkpoints::batch_rank(tx.as_deref(),&q,8).ok().flatten()).map(Vec::into_iter)
     }else{None};
+    let mut historical_ranks=if scope=="checkpoints"&&queries.iter().all(|q|q.get("terms").is_some()){
+        crate::context_checkpoints::batch_historical_rank(tx.as_deref(),queries).ok().flatten().map(Vec::into_iter)
+    }else{None};
     let ceiling=page_budget(cfg);
     let mut text=format!("{{\"scope\":\"{scope}\",\"pages\":[");
     let mut units=json_payload_bytes(&text);
@@ -782,8 +930,13 @@ fn batch_in(cfg:&AppConfig,args:&Value,scope:&str)->R<(String,bool)>{
         bounded.output.max_tool_output_tokens=Some(share);
         let (page,clipped)=match scope{
             "context"=>context_in(&bounded,q,tx.as_deref(),working.as_ref(),checkpoint_ranks.as_mut().and_then(|r|r.next())),
-            "checkpoints"=>crate::context_checkpoints::recall_chunk_in(&bounded,q,tx.as_deref()),
+            "checkpoints"=>match historical_ranks.as_mut().and_then(|r|r.next()){
+                Some(selection)=>crate::context_checkpoints::render_historical_batch_page(&bounded,tx.as_deref(),selection),
+                None=>crate::context_checkpoints::recall_chunk_in(&bounded,q,tx.as_deref()),
+            },
             "transcript"=>crate::context_transcripts::recall_in(&bounded,q,tx.as_deref()),
+            _ if q.get("known_values").is_some()=>parse_known_values(q).and_then(|known|compare_manifest_page(&bounded,tx.as_deref(),known)),
+            _ if q.get("manifest").is_some()=>parse_manifest(q).and_then(|(after,keys,limit)|manifest_page(&bounded,tx.as_deref(),after,keys,limit)),
             _ if q.get("value_offset").is_some()||q.get("value_sha256").is_some()=>recall_value_in(&bounded,q,tx.as_deref()),
             _=>recall_in(&bounded,q,tx.as_deref()),
         }
@@ -1750,6 +1903,93 @@ mod tests{
         assert_eq!(page["next_offset"],1);
         assert!(recall(&cfg,&json!({"keys":["a","huge"],"offset":1})).is_err());
         assert_eq!(keys(&cfg,json!({"keys":["a","huge"],"offset":1,"keys_only":true})),vec!["huge"]);
+    }
+    #[test]
+    fn selected_manifest_is_sorted_deduplicated_and_resumable(){
+        let (_root,cfg)=fixture();
+        for key in ["a","b","c","d"]{remember(&cfg,key,key,"now").unwrap();}
+        let selected=json!(["d","a","d","missing","c"]);
+        let args=json!({"manifest":true,"keys":selected,"limit":2});
+        let first:Value=serde_json::from_str(&manifest(&cfg,&args).unwrap().0).unwrap();
+        assert_eq!(first["notes"].as_array().unwrap().iter().map(|n|n["key"].as_str().unwrap()).collect::<Vec<_>>(),vec!["a","c"]);
+        assert_eq!(first["next_after_key"],"c");
+        assert!(first["notes"][0].get("value").is_none());
+        assert_eq!(first["notes"][0]["value_sha256"],crate::util::sha256_hex(b"a"));
+        let last:Value=serde_json::from_str(&manifest(&cfg,&json!({"manifest":true,"keys":selected,"after_key":"c","limit":2})).unwrap().0).unwrap();
+        assert_eq!(last["notes"].as_array().unwrap().len(),1);
+        assert_eq!(last["notes"][0]["key"],"d");
+        assert!(last["next_after_key"].is_null());
+        for bad in [json!([]),json!([null]),json!([""]),json!(["x\0"]),json!(["a".repeat(257)]),json!(vec!["a";65])]{
+            assert!(manifest(&cfg,&json!({"manifest":true,"keys":bad})).is_err());
+        }
+        let missing:Value=serde_json::from_str(&manifest(&cfg,&json!({"manifest":true,"keys":["missing"]})).unwrap().0).unwrap();
+        assert_eq!(missing["notes"],json!([]));
+        assert!(missing["next_after_key"].is_null());
+    }
+    #[test]
+    fn manifest_batch_preserves_independent_pages_and_scope_validation(){
+        let (_root,cfg)=fixture();
+        let queries=json!([{"manifest":true,"keys":["c","a","missing","a"],"limit":1},{"manifest":true,"after_key":"a","limit":2},{"manifest":true,"keys":["missing"]}]);
+        let empty:Value=serde_json::from_str(&recall_batch(&cfg,&json!({"queries":queries})).unwrap().0).unwrap();
+        assert_eq!(empty["pages"].as_array().unwrap().len(),3);
+        assert!(empty["pages"].as_array().unwrap().iter().all(|p|p["notes"]==json!([])));
+        for (key,value) in [("a","ÉTÉ"),("b","second"),("c","third")]{remember(&cfg,key,value,"now").unwrap();}
+        let (text,more)=recall_batch(&cfg,&json!({"queries":queries})).unwrap();
+        let batch:Value=serde_json::from_str(&text).unwrap();
+        assert!(more);
+        for (i,q) in queries.as_array().unwrap().iter().enumerate(){
+            let single:Value=serde_json::from_str(&manifest(&cfg,q).unwrap().0).unwrap();
+            assert_eq!(batch["pages"][i],single);
+        }
+        let mixed:Value=serde_json::from_str(&recall_batch(&cfg,&json!({"queries":[{"manifest":true,"keys":["a"]},{"key":"b","value_offset":0}]})).unwrap().0).unwrap();
+        assert_eq!(mixed["pages"][0]["notes"][0]["value_sha256"],crate::util::sha256_hex("ÉTÉ".as_bytes()));
+        assert_eq!(mixed["pages"][1]["value"],"second");
+        for bad in [json!({"manifest":false}),json!({"manifest":true,"query":"a"}),json!({"manifest":true,"keys":[]}),json!({"manifest":true,"value_offset":0})]{
+            assert!(recall_batch(&cfg,&json!({"queries":[{"manifest":true},bad]})).is_err());
+        }
+        for scope in ["context","checkpoints","transcript"]{
+            assert!(batch_in(&cfg,&json!({"queries":[{"manifest":true}]}),scope).is_err());
+        }
+    }
+    #[test]
+    fn archive_manifest_and_checked_transfer_preserve_conflicts_and_replays(){
+        let (_root,mut src)=fixture();
+        let (_peer,dst)=fixture();
+        let value="ÉTÉ\\\"\n".repeat(1000);
+        remember(&src,"a",&value,"source").unwrap();
+        remember(&src,"b","second","source").unwrap();
+        remember(&dst,"b","local edit","destination").unwrap();
+        let parse=|cfg:&AppConfig,args:Value|->Value{serde_json::from_str(&manifest(cfg,&args).unwrap().0).unwrap()};
+        src.output.max_tool_output_tokens=Some(128);
+        let first=parse(&src,json!({"manifest":true,"limit":1}));
+        assert_eq!(first["notes"][0]["key"],"a");
+        assert_eq!(first["notes"][0]["bytes"],value.len());
+        assert_eq!(first["notes"][0]["value_sha256"],crate::util::sha256_hex(value.as_bytes()));
+        assert!(first["notes"][0].get("value").is_none());
+        let second=parse(&src,json!({"manifest":true,"after_key":first["next_after_key"]}));
+        assert_eq!(second["notes"][0]["key"],"b");
+        assert!(second["next_after_key"].is_null());
+        let notes=json!([{"key":"a","value":value},{"key":"b","value":"second"}]);
+        assert!(remember_checked_batch(&dst,&notes,&json!({"a":"none","b":"none"}),"new").is_err());
+        assert_eq!(keys(&dst,json!({})),vec!["b"]);
+        let local=parse(&dst,json!({"manifest":true}));
+        let guards=json!({"a":"none","b":local["notes"][0]["value_sha256"]});
+        let receipt:Value=serde_json::from_str(&remember_checked_batch(&dst,&notes,&guards,"new").unwrap()).unwrap();
+        assert_eq!(receipt["updated"],2);
+        let replay:Value=serde_json::from_str(&remember_checked_batch(&dst,&notes,&guards,"replay").unwrap()).unwrap();
+        assert_eq!(replay["unchanged"],2);
+        let peer=parse(&dst,json!({"manifest":true}));
+        assert_eq!(peer["notes"][0]["updated_at"],"new");
+        assert_eq!(peer["notes"][0]["value_sha256"],first["notes"][0]["value_sha256"]);
+        assert_eq!(peer["notes"][1]["value_sha256"],second["notes"][0]["value_sha256"]);
+        remember(&dst,"b","newer destination","later").unwrap();
+        assert!(remember_checked_batch(&dst,&notes,&guards,"retry").is_err());
+        assert_eq!(result(&dst,json!({"key":"b"}))["notes"][0]["value"],"newer destination");
+        for bad in [json!({}),json!({"a":"none","b":"bad"}),json!({"a":"none","x":"none"})]{
+            assert!(remember_checked_batch(&dst,&notes,&bad,"bad").is_err());
+        }
+        let conn=open(&dst,true).unwrap().unwrap();
+        conn.execute("INSERT INTO archive_fts(archive_fts,rank) VALUES('integrity-check',1)",[]).unwrap();
     }
     #[test]
     fn batch_upserts_are_validated_atomic_and_searchable(){
