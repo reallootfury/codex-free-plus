@@ -399,7 +399,7 @@
     // Reuse current owners/markers for this bounded batch only, never across an
     // asynchronous observation or a later callback.
     let lastElement, lastOwner, lastMarker, haveOwner = false;
-    let owners;
+    let owners, cssChecked;
     for (const record of records) {
       const {target} = record;
       const element = target.nodeType === 1 ? target : target.parentElement;
@@ -514,11 +514,23 @@
         }
       } else if (record.type === "attributes" && element && element !== root) {
         // Revealing a mounted subtree can expose an independent row
-        // outside its enclosing message's prose. Use the existing
-        // bounded walker without a synchronous descendant query.
-        if (!owner || (visibilityAttributes.has(record.attributeName) && element.firstElementChild &&
-          !state.focus.get(element) && !protocol.hasVisibilityMask(element))) {
+        // outside its enclosing message's prose. Explicit unmasking
+        // needs no descendant query. For frequent CSS changes, check
+        // for a nested message anchor before queuing a bounded walk.
+        const explicit = visibilityAttributes.has(record.attributeName);
+        const css = record.attributeName === "class" || record.attributeName === "style";
+        if (!owner) {
           focusOn(state, element, true);
+        } else if ((explicit || css) && element.firstElementChild && !state.focus.get(element) &&
+          !protocol.hasVisibilityMask(element)) {
+          if (explicit) {
+            focusOn(state, element, true);
+          } else if (!cssChecked?.has(element)) {
+            // The callback observes the current DOM, not intermediate
+            // attribute values. Coalesce negative anchor checks too.
+            if (records.length > 1) (cssChecked ??= new Set()).add(element);
+            if (element.querySelector?.(protocol.messageSelector)) focusOn(state, element, true);
+          }
         }
       } else if (!owner && record.type !== "characterData") {
         state.dirty = true;
