@@ -772,6 +772,13 @@ test("legacy multipart prompts preserve visible owned sections without foreign o
   wrapper.querySelector=()=>hidden;
   wrapper.querySelectorAll=()=>[hidden,first,nested,foreign,second];
   assert.equal(protocol.visibleMessage(wrapper).text,"first section\n\nsecond section");
+  for (const [copy, expected] of [[first,"first section"],[hidden,null],[nested,null],[foreign,null]]) {
+    wrapper.querySelectorAll=()=>[copy];
+    const captured=protocol.visibleMessage(wrapper);
+    assert.equal(captured?.text??null,expected);
+    assert.equal(protocol.hasVisibleMessageAnchor(wrapper),expected!==null);
+    if(expected===null)assert.equal(captured.limited,true);
+  }
   wrapper.querySelectorAll=()=>[];
   wrapper.querySelector=s=>s===protocol.messageSelector?foreign:null;
   assert.equal(protocol.visibleMessage(wrapper).limited,true,"whole-wrapper fallback must not include another message");
@@ -2530,6 +2537,50 @@ test("a mounted or edited virtual row is collected without revisiting its loaded
     assert.deepEqual(walkedScopes.slice(walksBefore),[scope],"coalesce the reveal without walking the transcript root");
   }
   t.diagnostic("saved all three attribute-only reveals without revisiting 257 acknowledged rows");
+
+  for (const [index, attributeName] of ["class", "style"].entries()) {
+    const scope={wrapper:true,masked:true,nodeType:1,parentElement:group};
+    const nested={...nestedMount,id:`10000000-0000-4000-a000-00000000029${index}`,
+      text:`CSS-only reveal via ${attributeName}`,parentElement:scope};
+    scope.firstElementChild=nested;
+    scope.closest=()=>null; // CSS visibility is independent of explicit masks.
+    let anchorQueries=0;
+    scope.querySelector=selector=>{
+      assert.equal(selector,context.codexFreeCaptureProtocol.messageSelector);
+      anchorQueries++;
+      return nested;
+    };
+    scope.contains=node=>node===scope||node===nested;
+    rows.push(scope,nested);
+    changed([{type:"childList",target:group,addedNodes:[scope]}]);
+    await drain();
+    assert.ok(!captures.some(message=>message.text===nested.text));
+    const mutation={type:"attributes",target:scope,attributeName};
+    changed([mutation]);
+    await drain();
+    assert.ok(!captures.some(message=>message.text===nested.text),"CSS-hidden prose remains excluded after a style mutation");
+    const walksBefore=walkedScopes.length;
+    const readsBefore=reads;
+    anchorQueries=0;
+    scope.masked=false;
+    changed([mutation,mutation]);
+    await drain();
+    assert.equal(captures.at(-1).text,nested.text,"CSS-only reveal must recover the independent message");
+    assert.equal(reads-readsBefore,3,"only the owner and nested stability reads are needed");
+    assert.equal(anchorQueries,1,"duplicate CSS changes reuse the queued subtree");
+    assert.deepEqual(walkedScopes.slice(walksBefore),[scope]);
+  }
+  let decorativeQueries=0;
+  const decoration={wrapper:true,nodeType:1,parentElement:group,firstElementChild:{},
+    querySelector:()=>{decorativeQueries++;return null;}};
+  rows.push(decoration);
+  const decorationWalks=walkedScopes.length;
+  changed([{type:"attributes",target:decoration,attributeName:"class"},
+    {type:"attributes",target:decoration,attributeName:"style"}]);
+  await drain();
+  assert.equal(walkedScopes.length,decorationWalks,"ordinary decorative changes need no subtree walk");
+  assert.equal(decorativeQueries,1,"coalesce repeated negative CSS anchor checks");
+  t.diagnostic("recovered CSS-only reveals without walking the acknowledged prefix");
 
   const recycled = {...mounted, id: "10000000-0000-4000-a000-000000000258", text: "Survives a virtual remount"};
   rows.push(recycled);

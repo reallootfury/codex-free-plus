@@ -16,6 +16,14 @@ to the extension. Even if no scrollable area is found, version 0.10.1
 finishes a fresh bounded capture sweep before reporting that result.
 Use **Check archive** for the count actually committed.
 
+Unreleased development also detects class and style changes that may reveal
+an independently identified nested message. It coalesces anchor checks
+within a mutation batch and queues a bounded subtree walk only when a
+nested message anchor exists. Ordinary decorative changes within a message
+do not trigger subtree walks. The single-container legacy prompt path
+avoids temporary arrays; ownership, visibility and stability checks remain
+unchanged.
+
 Version 0.10.63 uses the existing bounded focus walk to recover an already
 mounted message when its subtree becomes visible through a change to `hidden`,
 `aria-hidden`, or `inert`. The usual rendered-text and stability checks apply.

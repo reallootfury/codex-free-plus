@@ -439,6 +439,11 @@
       // A legacy prompt may also have separate visible text sections.
       // Reject nested copies and prose owned by another message; a
       // whole-wrapper fallback is safe only with no nested role unit.
+      if (copies.length === 1) {
+        const node = copies[0];
+        return containingMessage(node) === element && !node.parentElement?.closest(".whitespace-pre-wrap,details")
+          ? copies : [];
+      }
       content = copies.length ? Array.from(copies).filter(node =>
         containingMessage(node) === element && !node.parentElement?.closest(".whitespace-pre-wrap,details"))
         : element.querySelector(messageSelector) ? [] : [element];
