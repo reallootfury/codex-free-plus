@@ -102,6 +102,20 @@ struct CoreTests {
         """
         let inventory = #"[{"command":"rg","availability":"Not found","permission":"Not verified"},{"command":"git","availability":"Found on PATH","permission":"Allowed"}]"#
         check(CommandInventoryRow.parse(inventory)?.map(\.command) == ["rg", "git"], "structured command inventory")
+        for availability in ["Found on PATH", "Not found", "Unverified alias"] {
+            for permission in ["Allowed", "Not granted", "Not verified"] {
+                let row = CommandInventoryRow(command: "git", availability: availability, permission: permission)
+                let expected: CommandInventoryStatus = availability == "Not found" ? .missing :
+                    (availability == "Found on PATH" && permission == "Allowed" ? .ready : .attention)
+                check(row.status == expected, "inventory status \(availability) / \(permission)")
+            }
+        }
+        let reviewed = BrewProvisionPlan.parse(brew)
+        check(commandInstallBlocker(plan: reviewed, busy: false, running: false) == nil, "reviewed install enabled")
+        check(commandInstallBlocker(plan: reviewed, busy: false, running: true) != nil, "running bridge prevents install")
+        check(commandInstallBlocker(plan: reviewed, busy: true, running: false) != nil, "busy manager prevents install")
+        check(commandInstallBlocker(plan: nil, busy: false, running: false) != nil, "unreviewed install disabled")
+        check(commandInstallBlocker(plan: BrewProvisionPlan.parse(brew.replacingOccurrences(of: "ripgrep", with: "--force")), busy: false, running: false) != nil, "unsafe plan disabled")
         check(CommandInventoryRow.parse(inventory.replacingOccurrences(of: "git", with: "rg")) == nil, "duplicate inventory rows rejected")
         check(CommandInventoryRow.parse(inventory.replacingOccurrences(of: "Not found", with: "Unknown")) == nil, "unknown inventory status rejected")
         check(BrewProvisionPlan.parse(brew)?.installStep == ["/opt/homebrew/bin/brew","install","ripgrep"], "fixed brew install plan")

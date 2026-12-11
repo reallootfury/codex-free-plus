@@ -476,11 +476,20 @@ struct UtilityResult {
 
 // Only the installed, bundled helper produces these read-only plans.
 // Never treat a project-provided string as a package-manager command.
+enum CommandInventoryStatus: Equatable {
+    case ready, missing, attention
+}
+
 struct CommandInventoryRow: Decodable, Identifiable {
     let command: String
     let availability: String
     let permission: String
     var id: String { command }
+    var status: CommandInventoryStatus {
+        if availability == "Not found" { return .missing }
+        if availability == "Found on PATH" && permission == "Allowed" { return .ready }
+        return .attention
+    }
 
     static func parse(_ text: String) -> [Self]? {
         guard let rows = try? JSONDecoder().decode([Self].self, from: Data(text.utf8)),
@@ -520,6 +529,16 @@ struct BrewProvisionPlan: Decodable, Equatable {
               steps[0] == [executable, "install"] + packages else { return nil }
         return steps[0]
     }
+}
+
+func commandInstallBlocker(plan: BrewProvisionPlan?, busy: Bool, running: Bool) -> String? {
+    if busy { return "Review or installation in progress." }
+    if running { return "Stop the bridge or resolve the occupied port before installing." }
+    guard let plan else { return "Review command access to prepare an installation plan." }
+    if let blocked = plan.blocked { return blocked }
+    if plan.packages.isEmpty { return "No mapped packages need installation for this profile." }
+    if plan.installStep == nil { return "Installation plan unavailable; use Copy tool setup." }
+    return nil
 }
 
 func runUtility(_ executable: String, arguments: [String], cwd: URL? = nil,
