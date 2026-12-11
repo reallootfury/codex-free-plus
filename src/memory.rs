@@ -133,15 +133,59 @@ pub fn load_memory(config: &AppConfig) -> Memory {
     let Ok(raw) = std::fs::read_to_string(memory_path(config)) else {
         return empty_memory(config);
     };
+    decode_memory(config, &raw)
+}
+
+// A single bounded snapshot for repeated read-only working-memory pages.
+// The file is read afresh on every call; exact bytes, not timestamps, decide
+// reuse. Never use this cache for read-modify-write operations.
+#[derive(Default)]
+pub(crate) struct WorkingReadCache {
+    entry: Option<(PathBuf, String, String, std::sync::Arc<Memory>)>,
+}
+
+impl WorkingReadCache {
+    pub(crate) fn load(&mut self, config: &AppConfig) -> std::sync::Arc<Memory> {
+        const MAX_CACHED_BYTES: usize = 64 * 1024;
+        if !memory_enabled(config) {
+            self.entry = None;
+            return empty_memory(config).into();
+        }
+        let path = memory_path(config);
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            self.entry = None;
+            return empty_memory(config).into();
+        };
+        let work_dir = config.work_dir.to_string_lossy();
+        if let Some((cached_path, cached_root, cached_raw, memory)) = &self.entry
+            && cached_path == &path && cached_root == &work_dir && cached_raw == &raw
+        {
+            return memory.clone();
+        }
+        self.entry = None;
+        if raw.len() <= MAX_CACHED_BYTES
+            && let Ok(mut memory) = serde_json::from_str::<Memory>(&raw)
+            && memory.work_dir == work_dir
+        {
+            validate_loaded_handoff(config, &mut memory);
+            let memory = std::sync::Arc::new(memory);
+            self.entry = Some((path, work_dir.into_owned(), raw, memory.clone()));
+            return memory;
+        }
+        decode_memory(config, &raw).into()
+    }
+}
+
+fn decode_memory(config: &AppConfig, raw: &str) -> Memory {
     // The writer emits a well-typed Memory document. Decode that common
     // case directly instead of allocating a JSON DOM and copying strings.
     // Preserve the legacy per-field recovery path for malformed records.
-    if let Ok(mut memory)=serde_json::from_str::<Memory>(&raw){
+    if let Ok(mut memory)=serde_json::from_str::<Memory>(raw){
         if memory.work_dir!=config.work_dir.to_string_lossy(){return empty_memory(config);}
         validate_loaded_handoff(config, &mut memory);
         return memory;
     }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
         return empty_memory(config);
     };
     let Some(obj) = value.as_object() else {
@@ -777,6 +821,57 @@ fn startup_locator_cost(key: &str) -> Option<usize> {
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+
+    #[test]
+    fn working_cache_reuses_only_exact_current_project_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::default_config(dir.path().to_path_buf());
+        config.memory.dir = Some(dir.path().join("state").to_string_lossy().into_owned());
+        let mut memory = empty_memory(&config);
+        put(&mut memory, "key", "first".into(), "fixture");
+        assert!(save_memory(&config, &memory));
+        let mut cache = WorkingReadCache::default();
+        let first = cache.load(&config);
+        assert!(std::sync::Arc::ptr_eq(&first, &cache.load(&config)));
+        memory.notes.get_mut("key").unwrap().value = "other".into();
+        assert!(save_memory(&config, &memory));
+        let next = cache.load(&config);
+        assert!(!std::sync::Arc::ptr_eq(&first, &next));
+        assert_eq!(next.notes["key"].value, "other");
+        let mut wrong = config.clone();
+        wrong.work_dir = dir.path().join("other");
+        assert!(cache.load(&wrong).notes.is_empty());
+        assert!(cache.entry.is_none());
+        assert_eq!(cache.load(&config).notes["key"].value, "other");
+        std::fs::remove_file(memory_path(&config)).unwrap();
+        assert!(cache.load(&config).notes.is_empty());
+        assert!(cache.entry.is_none());
+        assert!(save_memory(&config, &memory));
+        assert_eq!(cache.load(&config).notes["key"].value, "other");
+        config.memory.enabled = Some(false);
+        assert!(cache.load(&config).notes.is_empty());
+        assert!(cache.entry.is_none());
+    }
+
+    #[test]
+    fn working_cache_preserves_legacy_recovery_and_skips_large_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::default_config(dir.path().to_path_buf());
+        config.memory.dir = Some(dir.path().join("state").to_string_lossy().into_owned());
+        let mut memory = empty_memory(&config);
+        put(&mut memory, "large", "x".repeat(70 * 1024), "fixture");
+        assert!(save_memory(&config, &memory));
+        let mut cache = WorkingReadCache::default();
+        assert_eq!(cache.load(&config).notes["large"].value.len(), 70 * 1024);
+        assert!(cache.entry.is_none());
+        std::fs::write(memory_path(&config), r#"{"notes":{"valid":{"value":"recovered"},"bad":false}}"#).unwrap();
+        let recovered = cache.load(&config);
+        assert_eq!(recovered.notes["valid"].value, "recovered");
+        assert_eq!(recovered.notes.len(), 1);
+        assert!(cache.entry.is_none());
+        std::fs::write(memory_path(&config), b"invalid").unwrap();
+        assert!(cache.load(&config).notes.is_empty());
+    }
 
     fn blank() -> Memory {
         Memory { work_dir: "synthetic".into(), plan: None, notes: BTreeMap::new(), handoff: None }

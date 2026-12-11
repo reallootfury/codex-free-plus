@@ -149,7 +149,7 @@ impl Tool for Recall {
         }))
     }
 
-    async fn call(&self, args: Value, config: &AppConfig, _session: &SessionState) -> ToolResult {
+    async fn call(&self, args: Value, config: &AppConfig, session: &SessionState) -> ToolResult {
         if args.get("manifest").is_some(){
             if args["scope"]!="archive"{return ToolResult::error("manifest requires scope=archive");}
             let config=config.clone();
@@ -247,15 +247,10 @@ impl Tool for Recall {
         if ["keys","after_key","terms","queries"].iter().any(|k|args.get(k).is_some()){return ToolResult::error("Batch exact keys, cursor browsing, ranked terms and batch queries require scope=archive");}
         let ceiling=crate::memory_archive::page_budget(config);
         let config = config.clone();
-        let mut memory = match tokio::task::spawn_blocking(move || load_memory(&config)).await {
-            Ok(m) => m,
-            Err(e) => return ToolResult::error(e.to_string()),
-        };
         let paging=["query","offset","limit","keys_only","include_plan"].iter().any(|key|args.get(key).is_some());
         if paging{
             // A filtered/key-only request must not disclose the separate
             // continuation summary. Ordinary recall restores it.
-            memory.handoff=None;
             let query=args.get("query").and_then(Value::as_str).unwrap_or("").to_lowercase();
             let offset=args.get("offset").and_then(Value::as_u64).unwrap_or(0);
             let limit=args.get("limit").and_then(Value::as_u64).unwrap_or(32);
@@ -263,11 +258,25 @@ impl Tool for Recall {
             let keys_only=args.get("keys_only").and_then(Value::as_bool)==Some(true);
             let start_requested=usize::try_from(offset).unwrap_or(usize::MAX);
             let include_plan=args.get("include_plan").and_then(Value::as_bool)!=Some(false);
-            return match render_working_page(memory,&query,start_requested,limit as usize,keys_only,include_plan,ceiling){
+            let cache = session.working_read_cache.clone();
+            let memory = match tokio::task::spawn_blocking(move || {
+                match cache.lock() {
+                    Ok(mut cache) => cache.load(&config),
+                    Err(_) => std::sync::Arc::new(load_memory(&config)),
+                }
+            }).await {
+                Ok(m) => m,
+                Err(e) => return ToolResult::error(e.to_string()),
+            };
+            return match render_working_page(&memory,&query,start_requested,limit as usize,keys_only,include_plan,ceiling){
                 Ok((text,more))=>ToolResult::text(text).with_truncation(more),
                 Err(error)=>ToolResult::error(error),
             };
         }
+        let memory = match tokio::task::spawn_blocking(move || load_memory(&config)).await {
+            Ok(m) => m,
+            Err(e) => return ToolResult::error(e.to_string()),
+        };
         match render_recall_memory(&memory, ceiling) {
             Ok((text, more)) => ToolResult::text(if text.is_empty() { NOTHING_REMEMBERED.into() } else { text }).with_truncation(more),
             Err(error) => ToolResult::error(error),
@@ -279,17 +288,15 @@ impl Tool for Recall {
 /// Never advance past an unrepresented match; oversized values get an exact
 /// key locator instead of a silently clipped body. Offset paging is a live
 /// snapshot per call, not a versioned multi-call snapshot.
-fn render_working_page(mut memory:crate::memory::Memory,query:&str,offset:usize,limit:usize,keys_only:bool,include_plan:bool,ceiling:u64)->Result<(String,bool),String>{
+fn render_working_page(memory:&crate::memory::Memory,query:&str,offset:usize,limit:usize,keys_only:bool,include_plan:bool,ceiling:u64)->Result<(String,bool),String>{
     use crate::output_accounting::json_payload_bytes as cost;
     const PLAN_LOCATOR:&str="[Plan omitted; recover with scope=working and plan_only=true.]";
-    let notes=std::mem::take(&mut memory.notes);
+    let notes=&memory.notes;
     let n=notes.len();
     let reserve=cost(&format!("\n\n(notes {n}..{n} of {n}; next_offset={})",n.max(1000)));
     let budget=ceiling.checked_sub(reserve).ok_or("Output budget too small for working page cursor")?;
-    memory.handoff=None;
-    if !include_plan{memory.plan=None;}
     let plan_budget=if notes.is_empty(){budget}else{budget/2};
-    let (mut text,mut omitted)=match memory.plan.as_ref(){
+    let (mut text,mut omitted)=match memory.plan.as_ref().filter(|_| include_plan){
         None=>(String::new(),false),
         Some(plan)=>match render_plan_within_json_budget(plan,plan_budget){
             Some(rendered)=>(rendered,false),
@@ -301,12 +308,12 @@ fn render_working_page(mut memory:crate::memory::Memory,query:&str,offset:usize,
     let mut emitted=0usize;
     let mut full=false;
     for (key,note) in notes{
-        if !contains_folded(&key,query)&&!contains_folded(&note.value,query){continue;}
+        if !contains_folded(key,query)&&!contains_folded(&note.value,query){continue;}
         let index=total;
         total+=1;
         if index<offset||emitted>=limit||full{continue;}
         let prefix=if emitted>0{"\n"}else if text.is_empty(){"Notes:\n"}else{"\n\nNotes:\n"};
-        let framing=cost(prefix)+4+cost(&key);
+        let framing=cost(prefix)+4+cost(key);
         let metadata;
         let value=if keys_only{metadata=format!("[{} bytes]",note.value.len());metadata.as_str()}else{note.value.as_str()};
         let mut locator=String::new();
@@ -340,7 +347,7 @@ fn render_working_page(mut memory:crate::memory::Memory,query:&str,offset:usize,
         if used.saturating_add(row_cost)>budget{return Err("Output budget too small for working note locator; request a larger permitted budget".into());}
         text.push_str(prefix);
         text.push_str("- ");
-        text.push_str(&key);
+        text.push_str(key);
         text.push_str(": ");
         text.push_str(value);
         used+=row_cost;
@@ -364,14 +371,14 @@ mod tests{
         let memory=Memory{work_dir:"fixture".into(),plan:None,handoff:None,notes:[
             ("a", "small".to_owned()),("b","🎮\"\\\n".repeat(300)),("c","last".into())
         ].into_iter().map(|(key,value)|(key.into(),MemoryNote{value,updated_at:String::new()})).collect()};
-        let (first,more)=render_working_page(memory.clone(),"",0,32,false,false,498).unwrap();
+        let (first,more)=render_working_page(&memory,"",0,32,false,false,498).unwrap();
         assert!(more&&first.contains("- a: small")&&first.contains("next_offset=1")&&!first.contains("- b:"));
-        let (second,more)=render_working_page(memory.clone(),"",1,32,false,false,498).unwrap();
+        let (second,more)=render_working_page(&memory,"",1,32,false,false,498).unwrap();
         assert!(more&&second.contains("- b: [")&&second.contains("value omitted")&&second.contains("- c: last")&&second.contains("next_offset=none"));
         for page in [&first,&second]{assert!(serde_json::to_vec(&serde_json::json!({"content":page})).unwrap().len()<=512);}
-        let (empty,more)=render_working_page(memory.clone(),"missing",0,32,false,false,498).unwrap();
+        let (empty,more)=render_working_page(&memory,"missing",0,32,false,false,498).unwrap();
         assert!(!more&&empty.contains("notes 0..0 of 0; next_offset=none"));
-        let (past,more)=render_working_page(memory,"",usize::MAX,32,true,false,498).unwrap();
+        let (past,more)=render_working_page(&memory,"",usize::MAX,32,true,false,498).unwrap();
         assert!(!more&&past.contains("notes 3..3 of 3; next_offset=none"));
     }
     #[test]
@@ -385,14 +392,14 @@ mod tests{
                 step:"p".repeat(180),status:PlanStepStatus::InProgress}]}),
             notes:[(key.clone(),MemoryNote{value:"v".repeat(4096),updated_at:String::new()})].into_iter().collect()};
         for keys_only in [false,true] {
-            let (page,more)=render_working_page(memory.clone(),"",0,32,keys_only,true,498).unwrap();
+            let (page,more)=render_working_page(&memory,"",0,32,keys_only,true,498).unwrap();
             assert!(more&&page.contains("plan_only=true")&&page.contains(&format!("- {key}:"))&&page.contains("next_offset=none"),"{page}");
             assert!(keys_only||page.contains("value omitted"));
             assert!(serde_json::to_vec(&serde_json::json!({"content":page})).unwrap().len()<=512);
         }
         let mut small=memory;
         small.notes.get_mut(&key).unwrap().value="short".into();
-        let (page,more)=render_working_page(small,"",0,32,false,true,498).unwrap();
+        let (page,more)=render_working_page(&small,"",0,32,false,true,498).unwrap();
         assert!(more&&page.contains(&format!("- {key}: short"))&&page.contains("plan_only=true"),"{page}");
     }
     #[test]
