@@ -175,7 +175,7 @@ fn page(cfg:&AppConfig,conn:&Connection,task:Option<&str>,limit:u64,keys_only:bo
 }
 
 pub(crate) fn recall(cfg:&AppConfig,args:&Value)->R<(String,bool)>{
-    if args.get("queries").is_some(){return memory_archive::recall_checkpoint_chunks(cfg,args);}
+    if args.get("queries").is_some(){return memory_archive::recall_checkpoint_batch(cfg,args);}
     if args.get("summary_only").is_some()||args.get("evidence_key").is_some(){
         let conn=memory_archive::open(cfg,false)?;
         let tx=conn.as_ref().map(|c|c.unchecked_transaction().map_err(err)).transpose()?;
@@ -244,6 +244,7 @@ pub(crate) fn recall(cfg:&AppConfig,args:&Value)->R<(String,bool)>{
 }
 
 pub(crate) fn recall_chunk_in(cfg:&AppConfig,args:&Value,conn:Option<&Connection>)->R<(String,bool)>{
+    if args.get("terms").is_some(){return recall_ranked_in(cfg,args,conn);}
     if args.get("summary_only").is_some(){return recall_summary_in(cfg,args,conn);}
     recall_frozen_value_in(cfg,args,conn)
 }
@@ -280,6 +281,15 @@ fn recall_summary_in(cfg:&AppConfig,args:&Value,conn:Option<&Connection>)->R<(St
 }
 
 fn recall_ranked(cfg:&AppConfig,args:&Value)->R<(String,bool)>{
+    let query=historical_query(args)?;
+    let conn=memory_archive::open(cfg,false)?;
+    let tx=conn.as_ref().map(|c|c.unchecked_transaction().map_err(err)).transpose()?;
+    let result=render_ranked(cfg,tx.as_deref(),query)?;
+    if let Some(tx)=tx{tx.commit().map_err(err)?;}
+    Ok(result)
+}
+type HistoricalQuery=(Vec<String>,usize,Option<(u32,i64)>);
+fn historical_query(args:&Value)->R<HistoricalQuery>{
     if args.as_object().is_none_or(|o|o.keys().any(|k|!matches!(k.as_str(),"scope"|"terms"|"limit"|"before_score"|"before_id"|"output_tokens"))){
         return Err("Historical relevance search accepts terms, limit, paired before_score/before_id and output_tokens only".into());
     }
@@ -290,16 +300,83 @@ fn recall_ranked(cfg:&AppConfig,args:&Value)->R<(String,bool)>{
         (Some(score),Some(revision))=>Some((score.as_u64().filter(|n|(1..=40).contains(n)).ok_or("Invalid history score cursor")? as u32,id(revision,false)?)),
         _=>return Err("History cursor requires both before_score and before_id".into()),
     };
-    let conn=memory_archive::open(cfg,false)?;
-    let tx=conn.as_ref().map(|c|c.unchecked_transaction().map_err(err)).transpose()?;
+    Ok((terms,limit,before))
+}
+fn recall_ranked_in(cfg:&AppConfig,args:&Value,conn:Option<&Connection>)->R<(String,bool)>{
+    render_ranked(cfg,conn,historical_query(args)?)
+}
+fn render_ranked(cfg:&AppConfig,conn:Option<&Connection>,(terms,limit,before):HistoricalQuery)->R<(String,bool)>{
     let budget=memory_archive::page_budget(cfg);
-    let (matches,more,last)=ranked(tx.as_deref(),&terms,CheckpointOrder::HistoricalPage{before},limit,budget.saturating_sub(160))?;
+    let (matches,more,last)=ranked(conn,&terms,CheckpointOrder::HistoricalPage{before},limit,budget.saturating_sub(160))?;
+    historical_page(matches,more,last,budget)
+}
+pub(crate) fn render_historical_batch_page(cfg:&AppConfig,conn:Option<&Connection>,selection:RankSelection)->R<(String,bool)>{
+    let budget=memory_archive::page_budget(cfg);
+    let (matches,more,last)=selection.render(conn,budget.saturating_sub(160))?;
+    historical_page(matches,more,last,budget)
+}
+fn historical_page(matches:String,more:bool,last:Option<(u32,i64)>,budget:u64)->R<(String,bool)>{
     if more&&last.is_none(){return Err("Output budget too small for history match; increase permitted output budget".into());}
     let next=if more{last.map(|(score,id)|json!({"before_score":score,"before_id":id}))}else{None};
     let text=format!("{{\"scope\":\"checkpoints\",\"matches\":{matches},\"next_cursor\":{}}}",serde_json::to_string(&next).map_err(err)?);
     if json_payload_bytes(&text)>budget{return Err("Output budget too small for history search".into());}
-    if let Some(tx)=tx{tx.commit().map_err(err)?;}
     Ok((text,more))
+}
+
+// Fuse fully validated ranked batches. Indexed batches are fused only when
+// substantial term overlap and a dense shared posting justify a union scan.
+// Sparse indexed and mixed exact/ranked requests keep the ordinary path.
+// Each lane has its own cursor and bounded heap; all share one row snapshot.
+pub(crate) fn batch_historical_rank(conn:Option<&Connection>,queries:&[Value])->R<Option<Vec<RankSelection>>>{
+    let Some(conn)=conn.filter(|_|queries.len()>1)else{return Ok(None);};
+    if !has_schema(conn)?{return Ok(None);}
+    let indexed=context_index::ready(conn)?;
+    let queries=queries.iter().map(historical_query).collect::<R<Vec<_>>>()?;
+    let mut unique=Vec::<&str>::new();
+    let lanes=queries.iter().map(|(terms,_,_)|terms.iter().map(|term|{
+        unique.iter().position(|&old|old==term).unwrap_or_else(||{
+            unique.push(term);unique.len()-1
+        })
+    }).collect::<Vec<_>>()).collect::<Vec<_>>();
+    let candidates=if indexed{
+        let total=lanes.iter().map(Vec::len).sum::<usize>();
+        if unique.len()*4>total*3{return Ok(None);}
+        let shared=unique.iter().enumerate().filter_map(|(i,&term)|lanes.iter().all(|lane|lane.contains(&i)).then_some(term)).collect::<Vec<_>>();
+        if shared.is_empty(){return Ok(None);}
+        let mut dense=false;
+        for gram in context_index::candidates(conn,&shared)?{
+            if conn.query_row("SELECT EXISTS(SELECT 1 FROM checkpoint_index_grams WHERE gram=?1 LIMIT 1 OFFSET 16)",[gram],|row|row.get::<_,bool>(0)).map_err(err)?{dense=true;break;}
+        }
+        if !dense{return Ok(None);}
+        context_index::candidates(conn,&unique)?
+    }else{Vec::new()};
+    let finders=unique.iter().map(|term|memchr::memmem::Finder::new(term.as_bytes())).collect::<Vec<_>>();
+    let mut weights=vec![0u32;finders.len()];
+    let mut selections=queries.iter().map(|(_,limit,_)|RankSelection::new(*limit,false)).collect::<Vec<_>>();
+    let sql=if indexed{
+        let placeholders=std::iter::repeat_n("?",candidates.len()).collect::<Vec<_>>().join(",");
+        format!("SELECT h.id,h.task,h.summary FROM (SELECT DISTINCT id FROM checkpoint_index_grams WHERE gram IN ({placeholders})) g JOIN checkpoint_history h ON h.id=g.id")
+    }else{"SELECT id,task,summary FROM checkpoint_history".into()};
+    let mut stmt=conn.prepare_cached(&sql).map_err(err)?;
+    let mut rows=stmt.query(rusqlite::params_from_iter(candidates)).map_err(err)?;
+    let mut task_scratch=String::new();
+    let mut summary_scratch=String::new();
+    while let Some(row)=rows.next().map_err(err)?{
+        let id:i64=row.get(0).map_err(err)?;
+        let task=row.get_ref(1).map_err(err)?.as_str().map_err(err)?;
+        let summary=row.get_ref(2).map_err(err)?.as_str().map_err(err)?;
+        if task.len()>128||summary.len()>MAX_HANDOFF_BYTES{return Err("Oversized stored checkpoint".into());}
+        let task=rank_fold(task,&mut task_scratch);
+        let summary=rank_fold(summary,&mut summary_scratch);
+        for (weight,finder) in weights.iter_mut().zip(&finders){
+            *weight=4*u32::from(finder.find(task.as_bytes()).is_some())+u32::from(finder.find(summary.as_bytes()).is_some());
+        }
+        for ((lane,(_,limit,before)),selection) in lanes.iter().zip(&queries).zip(&mut selections){
+            let score=lane.iter().map(|&i|weights[i]).sum::<u32>();
+            if score!=0&&!before.is_some_and(|b|(score,id)>=b){selection.admit((0,score,id),*limit);}
+        }
+    }
+    Ok(Some(selections))
 }
 
 /// Bounded metadata discovery only. No task body enters a new conversation
@@ -554,6 +631,79 @@ mod tests{
         save(&cfg,&json!({"build_index":true}),"now").unwrap();
         let conn=memory_archive::open(&cfg,false).unwrap().unwrap();
         assert!(batch_rank(Some(&conn),&queries,8).unwrap().is_none(),"ready selective index stays in use");
+    }
+    #[test]
+    fn ranked_checkpoint_batch_matches_independent_pages_and_chunks(){
+        let (_root,mut cfg)=fixture();
+        cfg.output.max_tool_output_tokens=Some(4096);
+        let old=saved(&cfg,json!({"task":"renderer","expected_id":0,"handoff":"old ABI ÉTÉ"}));
+        saved(&cfg,json!({"task":"renderer","expected_id":old,"handoff":"new ABI"}));
+        saved(&cfg,json!({"task":"other","expected_id":0,"handoff":"ABI ÉTÉ"}));
+        let q=json!({"terms":["abi"],"limit":1});
+        let first=read(&cfg,q.clone());
+        let second=json!({"terms":["abi"],"limit":1,"before_score":first["next_cursor"]["before_score"],"before_id":first["next_cursor"]["before_id"]});
+        let unicode=json!({"terms":["ÉTÉ"],"limit":4});
+        let missing=json!({"terms":["missing"],"limit":4});
+        let queries=vec![q,second,unicode,missing];
+        let expected=queries.iter().map(|q|read(&cfg,q.clone())).collect::<Vec<_>>();
+        let args=json!({"scope":"checkpoints","queries":queries});
+        assert_eq!(read(&cfg,args.clone())["pages"],json!(expected));
+        let conn=memory_archive::open(&cfg,false).unwrap().unwrap();
+        let tx=conn.unchecked_transaction().unwrap();
+        for budget in [128,256,4096]{
+            let mut bounded=cfg.clone();bounded.output.max_tool_output_tokens=Some(budget);
+            let ranks=batch_historical_rank(Some(&tx),&queries).unwrap().expect("unindexed queries share one scan");
+            assert_eq!(ranks.len(),queries.len());
+            for (rank,query) in ranks.into_iter().zip(&queries){
+                assert_eq!(render_historical_batch_page(&bounded,Some(&tx),rank),recall_ranked_in(&bounded,query,Some(&tx)));
+            }
+        }
+        tx.commit().unwrap();drop(conn);
+        let mixed=json!({"scope":"checkpoints","queries":[queries[0],{"task":"renderer","checkpoint_id":old,"summary_only":true}]});
+        let result=read(&cfg,mixed);
+        assert_eq!(result["pages"][0],expected[0]);
+        assert_eq!(result["pages"][1]["value"],"old ABI ÉTÉ");
+        assert!(recall(&cfg,&json!({"queries":[{"terms":["abi"],"before_id":old}]})).is_err());
+        assert!(recall(&cfg,&json!({"queries":[{"terms":["abi"],"summary_only":true}]})).is_err());
+        save(&cfg,&json!({"build_index":true}),"now").unwrap();
+        assert_eq!(read(&cfg,args.clone())["pages"],json!(expected));
+        let conn=memory_archive::open(&cfg,false).unwrap().unwrap();
+        assert!(batch_historical_rank(Some(&conn),&queries).unwrap().is_none(),"ready index stays selective");
+        drop(conn);
+        let conn=memory_archive::open(&cfg,true).unwrap().unwrap();
+        conn.execute_batch("DROP TABLE checkpoint_index_pending").unwrap();drop(conn);
+        assert_eq!(read(&cfg,args)["pages"],json!(expected));
+    }
+    #[test]
+    fn overlapping_indexed_history_batch_matches_sparse_and_unindexed_pages(){
+        let (_root,mut cfg)=fixture();
+        cfg.output.max_tool_output_tokens=Some(4096);
+        for i in 0..32{
+            saved(&cfg,json!({"task":format!("renderer-{i:02}"),"expected_id":0,"handoff":format!("Common ABI ÉTÉ marker-{i:02}")}));
+        }
+        let first=json!({"terms":["common","abi","ÉTÉ","marker-01"],"limit":2});
+        let cursor=read(&cfg,first.clone())["next_cursor"].clone();
+        let queries=vec![first,json!({"terms":["common","abi","ÉTÉ","marker-02"],"limit":3}),json!({"terms":["common","abi","ÉTÉ","marker-01"],"limit":4,"before_score":cursor["before_score"],"before_id":cursor["before_id"]}),json!({"terms":["common","abi","ÉTÉ","missing"],"limit":4})];
+        let args=json!({"scope":"checkpoints","queries":queries});
+        let expected=read(&cfg,args.clone());
+        save(&cfg,&json!({"build_index":true}),"now").unwrap();
+        assert_eq!(read(&cfg,args.clone()),expected);
+        let conn=memory_archive::open(&cfg,false).unwrap().unwrap();
+        let tx=conn.unchecked_transaction().unwrap();
+        for budget in [128,256,4096]{
+            let mut bounded=cfg.clone();bounded.output.max_tool_output_tokens=Some(budget);
+            let ranks=batch_historical_rank(Some(&tx),&queries).unwrap().expect("overlapping dense indexed queries fuse");
+            assert_eq!(ranks.len(),queries.len());
+            for (rank,q) in ranks.into_iter().zip(&queries){
+                assert_eq!(render_historical_batch_page(&bounded,Some(&tx),rank),recall_ranked_in(&bounded,q,Some(&tx)));
+            }
+        }
+        let sparse=vec![json!({"terms":["marker-01"]}),json!({"terms":["marker-02"]})];
+        assert!(batch_historical_rank(Some(&tx),&sparse).unwrap().is_none());
+        tx.commit().unwrap();drop(conn);
+        let conn=memory_archive::open(&cfg,true).unwrap().unwrap();
+        conn.execute("INSERT INTO checkpoint_index_pending(id) VALUES(1)",[]).unwrap();drop(conn);
+        assert_eq!(read(&cfg,args),expected);
     }
     #[test]
     fn batched_checkpoint_chunks_recover_summary_and_frozen_evidence(){

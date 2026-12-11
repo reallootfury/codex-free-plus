@@ -8,6 +8,78 @@ async fn main(){
     let mut cfg=default_config(root.path().to_path_buf());
     cfg.memory.dir=Some(root.path().join("state").to_string_lossy().into_owned());
     let session=SessionState::new();
+    if std::env::args().any(|a|a=="--selected-manifest"||a=="--selected-baseline"){
+        use sha2::{Digest,Sha256};
+        let manifest=std::env::args().any(|a|a=="--selected-manifest");
+        cfg.output.max_tool_output_tokens=Some(10000);
+        let value=|i:usize|format!("verified evidence {i} ÉTÉ \\ \n").repeat(200);
+        let hashes=(0..256).map(|i|format!("{:x}",Sha256::digest(value(i).as_bytes()))).collect::<Vec<_>>();
+        for start in (0..256).step_by(64){
+            let notes=(start..start+64).map(|i|json!({"key":format!("note-{i:03}"),"value":value(i)})).collect::<Vec<_>>();
+            let r=Remember.call(json!({"scope":"archive","notes":notes}),&cfg,&session).await;
+            assert!(!r.is_error,"{}",r.joined_text());
+        }
+        for round in 0..128{
+            let selected=(0..8).map(|i|i*32+round%32).collect::<Vec<_>>();
+            let keys=selected.iter().map(|i|format!("note-{i:03}")).collect::<Vec<_>>();
+            let mut actual=Vec::new();
+            let mut cursor=json!(0);
+            loop{
+                let mut args=json!({"scope":"archive","keys":keys,"limit":4});
+                if manifest{
+                    args["manifest"]=true.into();
+                    if cursor.is_string(){args["after_key"]=cursor.clone();}
+                }else{args["offset"]=cursor.clone();}
+                let r=Recall.call(args,&cfg,&session).await;
+                assert!(!r.is_error,"{}",r.joined_text());
+                let v:Value=serde_json::from_str(&r.joined_text()).unwrap();
+                for n in v["notes"].as_array().unwrap(){
+                    let i=selected[actual.len()];
+                    assert_eq!(n["key"],format!("note-{i:03}"));
+                    let hash=if manifest{n["value_sha256"].as_str().unwrap().to_owned()}else{format!("{:x}",Sha256::digest(n["value"].as_str().unwrap().as_bytes()))};
+                    assert_eq!(hash,hashes[i]);
+                    actual.push(hash);
+                }
+                cursor=v[if manifest{"next_after_key"}else{"next_offset"}].clone();
+                if cursor.is_null(){break;}
+            }
+            assert_eq!(actual.len(),selected.len());
+            std::hint::black_box(actual);
+        }
+        return;
+    }
+    if std::env::args().any(|a|a=="--manifest"||a=="--manifest-baseline"){
+        use sha2::{Digest,Sha256};
+        let manifest=std::env::args().any(|a|a=="--manifest");
+        let value="verified evidence ÉTÉ \n".repeat(200);
+        let hash=format!("{:x}",Sha256::digest(value.as_bytes()));
+        cfg.output.max_tool_output_tokens=Some(10000);
+        let notes=(0..64).map(|i|json!({"key":format!("note-{i:03}"),"value":value})).collect::<Vec<_>>();
+        let r=Remember.call(json!({"scope":"archive","notes":notes}),&cfg,&session).await;
+        assert!(!r.is_error,"{}",r.joined_text());
+        for _ in 0..64{
+            let mut after=String::new();
+            let mut count=0;
+            loop{
+                let mut args=json!({"scope":"archive","after_key":after,"limit":8});
+                if manifest{args["manifest"]=true.into();}
+                let r=Recall.call(args,&cfg,&session).await;
+                assert!(!r.is_error,"{}",r.joined_text());
+                let v:Value=serde_json::from_str(&r.joined_text()).unwrap();
+                for note in v["notes"].as_array().unwrap(){
+                    assert_eq!(note["key"],format!("note-{count:03}"));
+                    if manifest{assert_eq!(note["value_sha256"],hash);}
+                    else{assert_eq!(format!("{:x}",Sha256::digest(note["value"].as_str().unwrap().as_bytes())),hash);}
+                    count+=1;
+                }
+                let Some(next)=v["next_after_key"].as_str()else{break;};
+                after=next.to_owned();
+            }
+            assert_eq!(count,64);
+            std::hint::black_box(count);
+        }
+        return;
+    }
     for i in 0..64{
         let r=Remember.call(json!({"scope":"archive","key":format!("note-{i:03}"),"value":format!("verified evidence {i}")}),&cfg,&session).await;
         assert!(!r.is_error,"{}",r.joined_text());

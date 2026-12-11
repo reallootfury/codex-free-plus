@@ -142,6 +142,14 @@ benchmarks:
     exec: ./target/release/examples/bench_archive_batch
   - name: archive-exact-batch
     exec: ./target/release/examples/bench_archive_batch --batch
+  - name: archive-manifest-full-values
+    exec: ./target/release/examples/bench_archive_batch --manifest-baseline
+  - name: archive-manifest-hashes
+    exec: ./target/release/examples/bench_archive_batch --manifest
+  - name: archive-selected-full-values
+    exec: ./target/release/examples/bench_archive_batch --selected-baseline
+  - name: archive-selected-hashes
+    exec: ./target/release/examples/bench_archive_batch --selected-manifest
   - name: archive-write-individual
     exec: ./target/release/examples/bench_archive_write_batch
   - name: archive-write-batch
@@ -232,7 +240,19 @@ benchmarks:
     exec: node packaging/bench_capture_validation.mjs large
   - name: capture-validation-short
     exec: node packaging/bench_capture_validation.mjs short
+  - name: capture-visible-prose
+    exec: node packaging/bench_capture_visible.mjs
+  - name: capture-visible-scoped-prose
+    exec: node packaging/bench_capture_visible.mjs --scoped
   - name: checkpoint-rank-ascii
     exec: ./target/release/examples/bench_checkpoint_rank
   - name: checkpoint-rank-unicode
     exec: ./target/release/examples/bench_checkpoint_rank --unicode
+  - name: checkpoint-rank-ascii-batch
+    exec: ./target/release/examples/bench_checkpoint_rank --batch
+  - name: checkpoint-rank-unicode-batch
+    exec: ./target/release/examples/bench_checkpoint_rank --unicode --batch
+  - name: checkpoint-indexed-overlap
+    exec: ./target/release/examples/bench_checkpoint_rank --batch --indexed
+  - name: checkpoint-indexed-sparse
+    exec: ./target/release/examples/bench_checkpoint_rank --batch --indexed --sparse
