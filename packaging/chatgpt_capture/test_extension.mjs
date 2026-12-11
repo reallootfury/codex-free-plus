@@ -641,6 +641,77 @@ test("individual extraction skips streaming assistants and rejects oversized sou
   assert.ok(protocol.validText(large));
 });
 
+test("simple rendered prose preflights without text walkers and preserves exact extraction", (t) => {
+  const protocol = runtime({NodeFilter:{SHOW_TEXT:4}}).codexFreeCaptureProtocol;
+  let walkers = 0, renderedReads = 0;
+  const leaf = length => ({nodeType:3,length,nextSibling:null,
+    get data(){assert.fail("raw text must never replace rendered extraction");}});
+  const wrapper = child => ({nodeType:1,firstChild:child,nextSibling:null});
+  const row = (text,sourceLength,depth=0,mixed=false) => {
+    const firstLeaf = leaf(sourceLength);
+    const leaves = [firstLeaf];
+    if (mixed) {
+      const secondLeaf = leaf(1);
+      leaves.push(secondLeaf);
+      firstLeaf.nextSibling = secondLeaf;
+    }
+    let firstChild = firstLeaf;
+    for(let i=0;i<depth;i++)firstChild = wrapper(firstChild);
+    return {firstChild,matches:()=>true,closest:()=>null,checkVisibility:()=>true,
+      dataset:{messageAuthorRole:"user",messageId:id},querySelectorAll:()=>[],querySelector:()=>null,
+      ownerDocument:{createTreeWalker(_scope,filter){
+        assert.equal(filter,4);walkers++;
+        let index=0;return {nextNode:()=>leaves[index++]??null};
+      }},
+      get innerText(){renderedReads++;return text;}
+    };
+  };
+  const text="Rendered\nmessage 🎮";
+  const cases=[row(text,text.length),row(text,text.length,2),row(text,text.length,0,true),row(text,text.length,4)];
+  for(let rowId=0;rowId<128;rowId++){
+    for(const element of cases)assert.equal(protocol.visibleMessage(element).text,text);
+  }
+  t.diagnostic(`512 rendered reads, ${walkers} text-walker allocations`);
+  assert.equal(walkers,256,"only branched or deeper prose needs a walker");
+  assert.equal(renderedReads,512);
+  const tooLarge=row(text,2*1024*1024+1,2);
+  assert.equal(protocol.visibleMessage(tooLarge).limited,true);
+  assert.equal(renderedReads,512,"oversized source must fail before innerText");
+  assert.equal(walkers,256);
+});
+
+test("visible wrapper fallback checks visibility once per synchronous extraction or anchor", () => {
+  const protocol=runtime({NodeFilter:{SHOW_TEXT:4}}).codexFreeCaptureProtocol;
+  let checks=0,reads=0;
+  const wrapper={matches:()=>true,closest:()=>null,checkVisibility(){checks++;return true;},
+    dataset:{messageAuthorRole:"user",messageId:id},querySelectorAll:()=>[],querySelector:()=>null,
+    firstChild:{nodeType:3,length:7,nextSibling:null},get innerText(){reads++;return "visible";}};
+  assert.equal(protocol.hasVisibleMessageAnchor(wrapper),true);
+  assert.equal(checks,1);
+  assert.equal(reads,0);
+  assert.equal(protocol.visibleMessage(wrapper).text,"visible");
+  assert.equal(checks,2);
+  assert.equal(reads,1);
+  wrapper.closest=()=>({});
+  assert.equal(protocol.hasVisibleMessageAnchor(wrapper),false);
+  assert.equal(protocol.visibleMessage(wrapper),null);
+  assert.equal(checks,2);
+  assert.equal(reads,1);
+});
+
+test("anchor checks skip hidden prose and stop before reading later sections", () => {
+  const protocol=runtime({NodeFilter:{SHOW_TEXT:4}}).codexFreeCaptureProtocol;
+  const checked=[];
+  const wrapper={matches:()=>true,closest:()=>null,checkVisibility:()=>true,
+    dataset:{messageAuthorRole:"user",messageId:id},querySelector:()=>null};
+  const section=(name,visible)=>({closest:s=>s===protocol.messageSelector?wrapper:null,
+    checkVisibility(){checked.push(name);return visible;},
+    get innerText(){assert.fail("anchor inspection must never read prose");}});
+  wrapper.querySelectorAll=()=>[section("hidden",false),section("first",true),section("later",true)];
+  assert.equal(protocol.hasVisibleMessageAnchor(wrapper),true);
+  assert.deepEqual(checked,["hidden","first"]);
+});
+
 test("boxless message wrappers expose only visibly rendered prose", () => {
   const visibleStyle={display:"block",visibility:"visible",opacity:"1",contentVisibility:"visible"};
   const protocol=runtime({NodeFilter:{SHOW_TEXT:4},getComputedStyle:node=>node.style??visibleStyle}).codexFreeCaptureProtocol;

@@ -74,8 +74,10 @@ impl Tool for Recall {
     }
 
     fn input_schema(&self) -> Value {
-        let mut batch_schema=json!({"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"query":{"type":"string"},"key":{"type":"string"},"keys":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"string"}},"terms":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string"}},"goal":{"type":"string"},"include_history":{"type":"boolean"},"include_transcripts":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"after_key":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":64},"keys_only":{"type":"boolean"},"task":{"type":"string"},"checkpoint_id":{"type":"integer","minimum":1,"maximum":9007199254740991u64},"summary_only":{"type":"boolean"},"evidence_key":{"type":"string"},"value_offset":{"type":"integer","minimum":0},"value_sha256":{"type":"string"}},"additionalProperties":false},"description":"Archive, context, transcript or checkpoints scope: 1..16 queries in one read snapshot. Archive accepts page filters or exact key with value_offset and continuation hash. Context accepts goal or terms with optional include_history, include_transcripts, limit and keys_only. Checkpoints batches only exact summary/frozen evidence chunks. Transcript accepts independent searches, exact conversation/message_id chunks or capture_status=true with conversation. Pages follow input order and share the output budget."});
+        let mut batch_schema=json!({"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"query":{"type":"string"},"key":{"type":"string"},"keys":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"string"}},"terms":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string"}},"goal":{"type":"string"},"include_history":{"type":"boolean"},"include_transcripts":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"after_key":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":64},"keys_only":{"type":"boolean"},"task":{"type":"string"},"checkpoint_id":{"type":"integer","minimum":1,"maximum":9007199254740991u64},"summary_only":{"type":"boolean"},"evidence_key":{"type":"string"},"value_offset":{"type":"integer","minimum":0},"value_sha256":{"type":"string"}},"additionalProperties":false},"description":"Archive, context, transcript or checkpoints scope: 1..16 queries in one read snapshot. Archive accepts page filters or exact key with value_offset and continuation hash. Context accepts goal or terms with optional include_history, include_transcripts, limit and keys_only. Checkpoints accepts exact summary/frozen evidence chunks or ranked terms with limit and paired before_score/before_id. Transcript accepts independent searches, exact conversation/message_id chunks or capture_status=true with conversation. Pages follow input order and share the output budget."});
         let properties=batch_schema["items"]["properties"].as_object_mut().expect("static batch properties");
+        properties.insert("before_score".into(),json!({"type":"integer","minimum":1,"maximum":40}));
+        properties.insert("before_id".into(),json!({"type":"integer","minimum":1,"maximum":9007199254740991u64}));
         properties.insert("after_message_id".into(), json!({"type":"string"}));
         for key in ["include_working","current_only","concept_fallback","coverage_ranked","stem_fallback","transcript_current_only","transcript_concept_fallback","transcript_coverage_ranked","transcript_stem_fallback"]{
             properties.insert(key.into(),json!({"type":"boolean"}));
@@ -105,7 +107,7 @@ impl Tool for Recall {
                 "before_message":{"type":"integer","minimum":1,"maximum":9007199254740991u64,"description":"Transcript scope only: exclusive record cursor, from next_before_message."},
                 "key":{"type":"string","description":"Exact case-sensitive working or archive note key. Working returns lossless value chunks. Do not combine with query or keys."},
                 "keys":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"string"},"description":"Batch exact archive keys in one read snapshot. Missing keys are omitted, duplicates collapse, results are sorted and paged. Do not combine with key or query."},
-                "after_key":{"type":"string","description":"Archive-only unfiltered indexed cursor. Use empty string for the first page, then next_after_key until null. Do not combine with query, key, keys or offset."},
+                "after_key":{"type":"string","description":"Archive-only indexed cursor. Use empty string for the first page, then next_after_key until null. Do not combine with query, key or offset; keys is allowed only with manifest=true."},
                 "terms":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string"},"description":"Ranked lexical search in archive, checkpoints or context scope; 1..8 literal phrases, each >=3 Unicode characters and <=128 UTF-8 bytes. Checkpoints returns historical match metadata; context returns current heads and archive notes. Cannot combine with query, key, keys or after_key."},
                 "goal":{"type":"string","description":"Context, transcript, semantic or hybrid scope: concise goal, up to 4096 UTF-8 bytes. Quote exact identifiers; cannot combine with terms."},
                 "include_history":{"type":"boolean","description":"Context scope only: also return up to eight historical revision metadata matches under the shared output budget."},
@@ -124,6 +126,7 @@ impl Tool for Recall {
             "additionalProperties": false
         });
         let properties=schema["properties"].as_object_mut().expect("static properties");
+        properties.insert("manifest".into(),json!({"type":"boolean","description":"Archive only: true returns a metadata-only cursor page including value SHA-256. Optional keys selects 1..64 exact note keys; repeat the same keys with next_after_key for subsequent pages."}));
         properties.insert("after_message_id".into(), json!({"type":"string","description":"Transcript scope with exact conversation. Browse exclusively after this exact message ID in ascending archive capture order. Follow next_after_message_id until null. External chronology and reply relationships are unverified."}));
         properties.insert("include_working".into(), json!({"type":"boolean","description":"Context scope only: include matching working notes under the shared output budget. Default false."}));
         properties.insert("plan_only".into(), json!({"type":"boolean","description":"Working scope: true returns the saved plan as lossless UTF-8 chunks of JSON. Use without key or list filters."}));
@@ -146,6 +149,15 @@ impl Tool for Recall {
     }
 
     async fn call(&self, args: Value, config: &AppConfig, _session: &SessionState) -> ToolResult {
+        if args.get("manifest").is_some(){
+            if args["scope"]!="archive"{return ToolResult::error("manifest requires scope=archive");}
+            let config=config.clone();
+            return match tokio::task::spawn_blocking(move || crate::memory_archive::manifest(&config,&args)).await{
+                Ok(Ok((text,more)))=>ToolResult::text(text).with_truncation(more),
+                Ok(Err(e))=>ToolResult::error(e),
+                Err(e)=>ToolResult::error(e.to_string()),
+            };
+        }
         if args.get("handoff_only").is_some() && args.get("scope").is_some_and(|scope| scope != "working") {
             return ToolResult::error("handoff_only requires scope=working");
         }

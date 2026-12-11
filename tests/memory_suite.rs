@@ -944,6 +944,39 @@ async fn explicit_archive_scope_survives_fresh_sessions_without_loading_working_
 // ─── update_plan persistence ───────────────────────────────────────────
 
 #[tokio::test]
+async fn archive_reconciliation_tools_reject_mixed_scopes_and_stale_guards(){
+    let root=TempDir::new().unwrap();
+    let cfg=make_config(&root);
+    std::fs::create_dir_all(&cfg.work_dir).unwrap();
+    let session=SessionState::new();
+    let notes=json!([{"key":"shared","value":"initial"}]);
+    let initial=Remember.call(json!({"scope":"archive","notes":notes,"expected_values":{"shared":"none"}}),&cfg,&session).await;
+    assert!(!initial.is_error,"{}",initial.joined_text());
+    let inventory=Recall.call(json!({"scope":"archive","manifest":true}),&cfg,&session).await;
+    assert!(!inventory.is_error,"{}",inventory.joined_text());
+    let manifest:serde_json::Value=serde_json::from_str(&inventory.joined_text()).unwrap();
+    assert!(manifest["notes"][0].get("value").is_none());
+    let hash=manifest["notes"][0]["value_sha256"].clone();
+    let selected=Recall.call(json!({"scope":"archive","manifest":true,"keys":["missing","shared","shared"],"limit":1}),&cfg,&session).await;
+    assert!(!selected.is_error,"{}",selected.joined_text());
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&selected.joined_text()).unwrap(),manifest);
+    assert!(Recall.call(json!({"scope":"archive","keys":["shared"],"after_key":""}),&cfg,&session).await.is_error);
+    let update=Remember.call(json!({"scope":"archive","notes":[{"key":"shared","value":"new"}],"expected_values":{"shared":hash}}),&cfg,&session).await;
+    assert!(!update.is_error,"{}",update.joined_text());
+    for args in [
+        json!({"scope":"archive","notes":notes,"expected_values":{"shared":hash}}),
+        json!({"scope":"working","notes":notes,"expected_values":{"shared":"none"}}),
+        json!({"scope":"checkpoints","task":"x","handoff":"x","expected_id":0,"notes":notes,"expected_values":{"shared":"none"}}),
+        json!({"scope":"archive","notes":notes,"expected_values":{"shared":"none"},"key":"other"}),
+    ]{assert!(Remember.call(args,&cfg,&session).await.is_error);}
+    for args in [json!({"manifest":true}),json!({"scope":"archive","manifest":false}),json!({"scope":"archive","manifest":true,"query":"shared"})]{
+        assert!(Recall.call(args,&cfg,&session).await.is_error);
+    }
+    let actual=Recall.call(json!({"scope":"archive","key":"shared"}),&cfg,&session).await;
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&actual.joined_text()).unwrap()["notes"][0]["value"],"new");
+}
+
+#[tokio::test]
 async fn update_plan_set_in_one_session_recalled_in_next() {
     let root = TempDir::new().unwrap();
     let config = make_config(&root);

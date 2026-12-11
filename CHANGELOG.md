@@ -6,8 +6,28 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Archive note reconciliation exposes bounded hash-only manifests and
+  atomic content-guarded imports with idempotent replay. No automatic
+  remote connections or history/transcript replication.
+  Exact-key manifests additionally support selective reconciliation without
+  transferring full values or unrelated notes.
+
+- Historical checkpoint recall accepts up to 16 ranked queries in one
+  read snapshot, with independent ranking, cursors and bounded output.
+  Unindexed all-ranked batches share one history scan and repeated term
+  matching; overlapping dense indexed batches share a deduplicated candidate
+  union, while sparse/disjoint and mixed exact/ranked requests retain selective lookup.
+
 ### Changed
 
+- Chat Capture 0.10.62 avoids intermediate prose generators, unnecessary
+  text walkers for simple containers, and duplicate checks of the same
+  rendered wrapper. Separate prose and boxless wrappers retain their checks.
+- Hybrid recall prefers locally coherent excerpts over scattered full-message
+  matches in cross-chat multi-term retrieval without changing exact lookups.
+- Deep line seeking narrows dense buffered newline positions with bulk counts.
 - Chat Capture 0.10.61 skips hidden or inert transcript roots so a stale
   view cannot prevent capture of the currently rendered transcript.
 - Cross-chat hybrid recall can recover terminology matches from additional

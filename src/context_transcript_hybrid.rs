@@ -53,7 +53,7 @@ struct Candidate {
 // excerpt if it directly contains more of the query's required terms.
 fn excerpt_coverage(row:&Value,terms:&[String])->usize{
     let Some(excerpt)=row["excerpt"].as_str() else{return 0;};
-    let folded=excerpt.to_lowercase();
+    let folded=transcript_rank::fold_excerpt(excerpt,excerpt.is_ascii());
     terms.iter().filter(|term|folded.match_indices(term.as_str()).any(|(start,text)|{
         transcript_rank::anchor_boundary(&folded,start,start+text.len())
     })).count()
@@ -177,6 +177,16 @@ pub(crate) fn recall(cfg:&AppConfig,args:&Value)->R<(String,bool)>{
     // Require a majority for longer queries and two distinct terms for
     // multi-term queries. A one-word query can be a plain exact lookup.
     let required=terms.len().div_ceil(2).max(2).min(terms.len()) as u64;
+    if diversify && terms.len() > 1 && lexical.first().is_some_and(|row|row["match_kind"]!="word_stem") {
+        // Coverage ranking counts a whole message. Prefer candidates
+        // whose returned excerpt actually contains the required terms
+        // together. Preserve the prior order among equally supported
+        // windows and keep distant matches as inspectable leads.
+        lexical.sort_by_cached_key(|row| {
+            let visible = if lexical_supported(row, required) { excerpt_coverage(row, &terms) } else { 0 };
+            std::cmp::Reverse(if visible >= required as usize { visible } else { 0 })
+        });
+    }
     let strong=lexical.first().is_some_and(|row|anchored||lexical_supported(row, required));
     let mut report=json!({"scope":"hybrid","search_terms":terms,"semantic_status":"not_needed",
         "evidence_status":"retrieved_candidates_not_verified_answers"});
@@ -270,6 +280,38 @@ pub(crate) fn recall(cfg:&AppConfig,args:&Value)->R<(String,bool)>{
 mod tests{
     use super::*;
     fn item(id:&str,terms:u64)->Value{json!({"conversation":"test","message_id":id,"matched_terms":terms})}
+
+    #[test]
+    fn coherent_lexical_excerpt_precedes_scattered_full_message_matches() {
+        let (_root,cfg)=super::super::tests::fixture();
+        let message=|id:&str,text:String|super::super::Message{
+            message_id:id.into(),role:"assistant".into(),text,
+        };
+        let answer="The staging buffer retained output across device reset.";
+        super::super::import(&cfg,"earlier",&[message("answer",answer.into())],"earlier").unwrap();
+        let filler="Routine notes record irrelevant process details. ".repeat(20);
+        let scattered=format!("Renderer review. {filler} Staging review. {filler} Buffer review.");
+        for i in 0..6 {
+            super::super::import(&cfg,&format!("noise-{i}"),&[message("log",scattered.clone())],"later").unwrap();
+        }
+        let goal="renderer staging buffer";
+        let render=|(body,_):(String,bool)|serde_json::from_str::<Value>(&body).unwrap();
+        let hybrid=render(recall(&cfg,&json!({"scope":"hybrid","goal":goal,"limit":3})).unwrap());
+        let sources=|page:&Value|page["messages"].as_array().unwrap().iter()
+            .map(|row|row["conversation"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(sources(&hybrid),["earlier","noise-5","noise-4"]);
+        assert_eq!(hybrid["messages"][0]["excerpt"],answer);
+        assert_eq!(hybrid["messages"][0]["matched_terms"],2);
+        assert_eq!(hybrid["messages"][1]["matched_terms"],3);
+        assert_eq!(hybrid["messages"][0]["match_kind"],"lexical_coverage");
+        assert_eq!(hybrid["semantic_status"],"not_indexed");
+
+        let direct=render(literal(&cfg,&json!({"scope":"transcript","goal":goal,"limit":3,
+            "ranked":true,"coverage_ranked":true,"keys_only":false})).unwrap());
+        assert_eq!(sources(&direct),["noise-5","noise-4","noise-3"]);
+        let scoped=render(recall(&cfg,&json!({"scope":"hybrid","goal":goal,"limit":3,"conversation":"noise-5"})).unwrap());
+        assert_eq!(sources(&scoped),["noise-5"]);
+    }
 
     #[test]
     fn complete_literal_page_skips_derived_retrieval_but_explicit_threshold_does_not() {

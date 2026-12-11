@@ -452,6 +452,25 @@ fn count_remaining_lines(reader: &mut impl BufRead, trailing_empty: bool, cancel
     }
 }
 
+// The caller already counted the current buffer. For deep offsets, use
+// bulk newline counts to narrow the search before walking individual hits.
+fn newline_position(mut chunk: &[u8], mut ordinal: usize) -> usize {
+    let mut base = 0;
+    while ordinal >= 128 && chunk.len() > 1024 {
+        let middle = chunk.len() / 2;
+        let (left, right) = chunk.split_at(middle);
+        let before = memchr::memchr_iter(b'\n', left).count();
+        if ordinal < before {
+            chunk = left;
+        } else {
+            chunk = right;
+            ordinal -= before;
+            base += middle;
+        }
+    }
+    base + memchr::memchr_iter(b'\n', chunk).nth(ordinal).unwrap()
+}
+
 // Skip complete lines in buffered blocks; account for the final logical
 // line (including an empty trailing line) if the offset is beyond EOF.
 fn skip_lines(reader: &mut impl BufRead, offset: usize, cancellation: &CancellationToken) -> io::Result<(usize, u64, bool)> {
@@ -466,7 +485,7 @@ fn skip_lines(reader: &mut impl BufRead, offset: usize, cancellation: &Cancellat
         let remaining = offset - skipped;
         let newlines = memchr::memchr_iter(b'\n', chunk).count();
         let len = if newlines >= remaining {
-            memchr::memchr_iter(b'\n', chunk).nth(remaining - 1).unwrap() + 1
+            newline_position(chunk, remaining - 1) + 1
         } else {
             chunk.len()
         };
@@ -681,6 +700,28 @@ fn render_line_page(
 #[cfg(test)]
 mod tests {
     use super::{count_remaining_lines, escaped_bytes, fitting_prefix};
+
+    #[test]
+    fn dense_line_seek_retains_exact_buffer_offsets() {
+        use super::skip_lines;
+        use std::io::{BufRead, BufReader};
+        use tokio_util::sync::CancellationToken;
+
+        let mut source = b"line\r\n\n".repeat(25_000);
+        source.extend_from_slice(b"last");
+        let mut expected = source.iter().enumerate().filter_map(|(i, &byte)|
+            (byte == b'\n').then_some(i + 1)).collect::<Vec<_>>();
+        expected.insert(0, 0);
+        for capacity in [1023, 1024, 1025, 8193, 65_536] {
+            for offset in [0, 1, 128, 129, 170, 171, 2048, 18_724, 18_725, 32_768, 50_000] {
+                let mut reader = BufReader::with_capacity(capacity, source.as_slice());
+                let byte = expected[offset];
+                assert_eq!(skip_lines(&mut reader, offset, &CancellationToken::new()).unwrap(),
+                    (offset, byte as u64, true));
+                assert_eq!(reader.fill_buf().unwrap()[0], source[byte]);
+            }
+        }
+    }
 
     #[cfg(any(target_os="macos",target_os="linux",windows))]
     #[tokio::test]
