@@ -8,11 +8,30 @@ import sys
 import time
 import socket
 import gc
+from threading import Event
 from unittest.mock import patch
 from control_panel import make_overrides, make_args, terminal_command, parse_report, parse_memory_report, memory_args, probe_args, parse_probe_report, default_workspace, capture_registration_args, operation_directory, default_preferences, PreferenceStore, validate_preferences, build_panel, PREF_LIMIT, PRESETS, FIELDS, PANEL_PALETTES
 
 
 class ControlPanelTests(unittest.TestCase):
+    def test_named_server_profiles_roundtrip_and_reject_invalid_fields(self):
+        defaults = default_preferences(__file__)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            entry = {"binary": str(root / "bridge"), "project": str(root / "game"),
+                     "config": str(root / "roblox.json"), "development_port": "8766"}
+            profiles = {"Roblox": entry}
+            value = {**defaults, "server_profiles": profiles}
+            path = root / "prefs.json"
+            PreferenceStore(path, defaults).save(value)
+            self.assertEqual(PreferenceStore(path, defaults).value["server_profiles"], profiles)
+            for invalid in ({"Roblox": {**entry, "config": "relative.json"}},
+                            {"Roblox": {**entry, "development_port": "0"}},
+                            {"Roblox": {**entry, "apiKey": "not-allowed"}},
+                            {str(i): entry for i in range(17)}):
+                with self.assertRaises(ValueError):
+                    validate_preferences({**defaults, "server_profiles": invalid}, defaults)
+
     def test_removed_assistant_preferences_migrate_without_losing_development_settings(self):
         defaults = default_preferences(__file__)
         legacy = {**defaults, "page":"Desktop Assistant", "development_port":"3002",
@@ -385,6 +404,21 @@ class PreferenceTests(unittest.TestCase):
         root.withdraw()
         try:
             ui = build_panel(root, self.path)
+            profile_root = self.path.parent
+            profile_config = profile_root / "game.json"
+            profile_config.write_text("{}")
+            ui["variables"]["project"].set(str(profile_root))
+            ui["variables"]["config"].set(str(profile_config))
+            ui["variables"]["binary"].set(str(profile_root / "bridge"))
+            ui["variables"]["development_port"].set("8766")
+            ui["server_profile_name"].set("Roblox")
+            ui["profile_buttons"][0].invoke()
+            ui["variables"]["development_port"].set("9876")
+            ui["profile_buttons"][1].invoke()
+            self.assertEqual(ui["variables"]["development_port"].get(), "8766")
+            self.assertEqual(ui["variables"]["config"].get(), str(profile_config))
+            ui["profile_buttons"][2].invoke()
+            self.assertIn("--require-authentication", root.clipboard_get())
             from control_panel import PANEL_IDENTITY
             self.assertIn(PANEL_IDENTITY, root.title())
             from tkinter import ttk
@@ -423,6 +457,7 @@ class PreferenceTests(unittest.TestCase):
         root.withdraw()
         try:
             ui = build_panel(root, self.path)
+            self.assertIn("Roblox", PreferenceStore(self.path, self.defaults).value["server_profiles"])
             self.assertEqual(ui["variables"]["binary"].get(), "synthetic.exe")
             self.assertEqual(ui["variables"]["appearance"].get(), "Dark")
             self.assertEqual(ui["variables"]["profile"].get(), "custom")
@@ -527,16 +562,18 @@ class PreferenceTests(unittest.TestCase):
                 time.sleep(.02)
             self.assertTrue(condition())
         ui = build_panel(root, self.path)
-        self.assertEqual(set(ui["pages"]), {"Workspace","Performance","Memory","Storage","Diagnostics","Settings"})
+        self.assertEqual(set(ui["pages"]), {"Workspace","Integrations","Performance","Memory","Storage","Diagnostics","Settings"})
         try:
             ui["variables"]["binary"].set(sys.executable)
             ui["variables"]["project"].set(str(self.path.parent))
             ui["variables"]["config"].set(str(config_file))
-            manager = ui["manager"]
+            manager = ui["managed_bridges"].selected
             with patch("control_panel.make_args", side_effect=fixture_args):
                 with socket.socket() as listener:
                     listener.bind(("127.0.0.1", 0))
-                    listener.listen(1)
+                    # This fixture does not accept connections. Leave room for
+                    # repeated idle probes throughout the GUI test.
+                    listener.listen(128)
                     # Detect the terminal listener on the chosen override,
                     # even when the selected profile still specifies port 0.
                     ui["variables"]["development_port"].set(str(listener.getsockname()[1]))
@@ -746,11 +783,201 @@ class PreferenceTests(unittest.TestCase):
                 self.assertEqual(config_file.read_bytes(), before)
             self.assertTrue(config_file.with_name("fixture.json.pre-development-tools.bak").is_file())
         finally:
-            child = ui["manager"].process
+            child = ui["managed_bridges"].selected.process
             if child is not None and child.poll() is None:
                 child.kill()
                 child.wait(timeout=5)
             root.destroy()
+
+    def test_gui_inspects_roblox_and_clears_stale_profile_results(self):
+        gc.collect()
+        try:
+            import tkinter as tk
+            root = tk.Tk()
+        except (ImportError, RuntimeError):
+            self.skipTest("Tk unavailable")
+        except Exception as exc:
+            if type(exc).__name__ == "TclError":
+                self.skipTest("Graphical session unavailable")
+            raise
+        root.withdraw()
+        selected = self.path.with_name("roblox.json")
+        selected.write_text(json.dumps({"mcpServers": {
+            "Roblox_Studio": {"command": "private-command"},
+            "private-token": {"command": "private-command", "disabled": True},
+        }}), encoding="utf-8")
+        saved_profile = dict(binary=sys.executable, project=str(self.path.parent),
+                             config=str(selected), development_port="8766")
+        PreferenceStore(self.path, self.defaults).save({**self.defaults,
+                                                        "server_profiles": {"Roblox": saved_profile}})
+        ui = build_panel(root, self.path)
+        try:
+            ui["select_page"]("Integrations")
+            ui["integration_profile_combo"].set("Roblox")
+            ui["integration_load_button"].invoke()
+            self.assertEqual(ui["variables"]["config"].get(), str(selected))
+            self.assertEqual(ui["variables"]["development_port"].get(), "8766")
+            ui["integration_button"].invoke()
+            deadline = time.monotonic() + 5
+            while ui["integration_button"].instate(["disabled"]) and time.monotonic() < deadline:
+                root.update()
+                time.sleep(.02)
+            tree = ui["integration_rows"]
+            rows = [tree.item(item, "values") for item in tree.get_children()]
+            self.assertEqual(rows, [("Roblox Studio", "Enabled", "stdio", "direct"),
+                                    ("Entry 2", "Disabled", "stdio", "direct")])
+            ui["variables"]["config"].set(str(self.path.with_name("other.json")))
+            self.assertEqual(tree.get_children(), ())
+            self.assertIn("changed", ui["integration_status"].get())
+        finally:
+            root.destroy()
+
+    def test_gui_loads_and_controls_two_owned_profiles(self):
+        gc.collect()
+        try:
+            import tkinter as tk
+            root = tk.Tk()
+        except (ImportError, RuntimeError):
+            self.skipTest("Tk unavailable")
+        except Exception as exc:
+            if type(exc).__name__ == "TclError":
+                self.skipTest("Graphical session unavailable")
+            raise
+        root.withdraw()
+        program = (
+            "import sys,json,signal,time\n"
+            "if '--check-config' in sys.argv:\n"
+            " print(json.dumps({'valid':True,'port':0,'tunnelConfigured':True}));sys.exit(0)\n"
+            "assert '--require-authentication' in sys.argv\n"
+            "def stop(*args):sys.exit(0)\n"
+            "signal.signal(signal.SIGINT,stop);signal.signal(signal.SIGTERM,stop)\n"
+            "print('Local fixture diagnostic redacted',flush=True)\n"
+            "print('OpenAI Secure MCP Tunnel: ready',flush=True)\n"
+            "while True:time.sleep(.05)\n")
+
+        def fixture_args(binary, project, config, overrides=None, mode="serve"):
+            return [sys.executable, "-u", "-c", program,
+                    *make_args(binary, project, config, overrides, mode)[1:]]
+
+        def until(condition):
+            deadline = time.monotonic() + 12
+            while not condition() and time.monotonic() < deadline:
+                root.update()
+                time.sleep(.02)
+            self.assertTrue(condition())
+
+        def choose(name):
+            ui["server_profile_name"].set(name)
+            ui["profile_buttons"][1].invoke()
+            return ui["managed_bridges"].selected
+
+        profiles = {}
+        for name in ("Alpha", "Beta"):
+            config = self.path.with_name(f"{name}.json")
+            config.write_text(json.dumps({"port": 0,
+                "openaiTunnel": {"tunnelId": "tunnel_" + name[0].lower() * 32}}))
+            profiles[name] = dict(binary=sys.executable, project=str(self.path.parent), config=str(config),
+                                  development_port="")
+        profiles["Bad"] = {**profiles["Alpha"], "binary": str(self.path.with_name("missing-bridge")),
+                           "config": str(self.path.with_name("bad.json"))}
+        PreferenceStore(self.path, self.defaults).save({**self.defaults, **profiles["Alpha"],
+                                                        "server_profiles": profiles})
+        ui = build_panel(root, self.path)
+        owned = ui["managed_bridges"]
+        children = []
+        try:
+            with patch("control_panel.make_args", side_effect=fixture_args):
+                alpha = choose("Alpha")
+                ui["start_button"].invoke()
+                until(lambda: alpha.state()[0] == "Tunnel ready (reported)")
+                children.append(alpha.process)
+                beta = choose("Beta")
+                self.assertIsNot(alpha, beta)
+                self.assertTrue(alpha.active())
+                self.assertTrue(ui["stop_button"].instate(["disabled"]))
+                ui["start_button"].invoke()
+                until(lambda: beta.state()[0] == "Tunnel ready (reported)")
+                children.append(beta.process)
+                self.assertIn("Alpha", ui["running_profiles"].get())
+                self.assertIn("Beta", ui["running_profiles"].get())
+                ui["restart_button"].invoke()
+                until(lambda: beta.process is not None and beta.process is not children[-1] and
+                      beta.state()[0] == "Tunnel ready (reported)")
+                children.append(beta.process)
+                self.assertIsNone(children[0].poll())
+                self.assertEqual(children[1].poll(), 0)
+                self.assertIs(choose("Alpha"), alpha)
+                ui["stop_button"].invoke()
+                until(lambda: not alpha.active())
+                self.assertTrue(beta.active())
+                self.assertNotIn("Alpha", ui["running_profiles"].get())
+
+                self.assertIs(choose("Beta"), beta)
+                from control_panel import run_local_check
+                entered, release = Event(), Event()
+                def delayed_check(*args):
+                    entered.set()
+                    if not release.wait(5):
+                        return None
+                    return run_local_check(*args)
+                with patch("control_panel.run_local_check", side_effect=delayed_check):
+                    ui["start_all_button"].invoke()
+                    try:
+                        until(entered.is_set)
+                        ui["cancel_all_button"].invoke()
+                    finally:
+                        release.set()
+                    until(lambda: "queue cancelled" in ui["status"].get())
+                self.assertFalse(alpha.active())
+                self.assertTrue(beta.active())
+                ui["stop_button"].invoke()
+                until(lambda: not beta.active())
+
+                # Stop All also cancels validation of the first process,
+                # when no owned process exists yet.
+                entered.clear()
+                release.clear()
+                with patch("control_panel.run_local_check", side_effect=delayed_check):
+                    ui["start_button"].invoke()
+                    try:
+                        until(entered.is_set)
+                        self.assertFalse(ui["stop_all_button"].instate(["disabled"]))
+                        ui["stop_all_button"].invoke()
+                    finally:
+                        release.set()
+                    until(lambda: "Start cancelled" in ui["status"].get())
+                self.assertFalse(owned.running())
+                self.assertTrue(ui["stop_all_button"].instate(["disabled"]))
+
+                ui["start_all_button"].invoke()
+                until(lambda: "queue complete" in ui["status"].get())
+                self.assertIn("2 requested", ui["status"].get())
+                self.assertIn("1 failed", ui["status"].get())
+                self.assertIs(owned.selected, beta)
+                self.assertEqual(ui["variables"]["config"].get(), profiles["Beta"]["config"])
+                until(lambda: len(owned.running()) == 2 and
+                      all(session.bridge.state()[0] == "Tunnel ready (reported)" for session in owned.running()))
+                children.extend(session.bridge.process for session in owned.running())
+                ui["stop_all_button"].invoke()
+                until(lambda: not owned.running())
+
+                ui["start_button"].invoke()
+                until(lambda: beta.state()[0] == "Tunnel ready (reported)")
+                children.append(beta.process)
+                self.assertTrue(ui["save"]())
+                with patch("tkinter.messagebox.askyesno", return_value=True):
+                    ui["close"]()
+                    until(lambda: not owned.running())
+                self.assertEqual([child.poll() for child in children], [0] * 6)
+        finally:
+            for child in [*children, *(session.bridge.process for session in owned.running())]:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
+            try:
+                root.destroy()
+            except tk.TclError:
+                pass
 
 
 if __name__ == "__main__":

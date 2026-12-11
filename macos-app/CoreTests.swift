@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 @main
 struct CoreTests {
@@ -9,10 +10,86 @@ struct CoreTests {
         }
     }
 
-    static func main() throws {
+    private static func listenFixture() -> Never {
+        let socket = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard socket >= 0 else { exit(2) }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafeMutablePointer(to: &address) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(socket, $0, length) == 0 && Darwin.listen(socket, 8) == 0 &&
+                    Darwin.getsockname(socket, $0, &length) == 0
+            }
+        }
+        guard bound else { exit(2) }
+        FileHandle.standardOutput.write(Data("\(UInt16(bigEndian: address.sin_port))\n".utf8))
+        while true { _ = Darwin.pause() }
+    }
+
+    private static func launchFixture(_ run: OwnedBridgeRun) throws -> Int {
+        run.process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+        run.process.arguments = ["--listener-fixture"]
+        run.process.standardOutput = run.pipe
+        try run.process.run()
+        let output = run.pipe.fileHandleForReading.availableData
+        guard let port = Int(String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return port
+    }
+
+    private static func processOwnership() throws {
+        let cfg = BridgeSelection(project: "/fixture", configuration: "/fixture/config.json",
+                                  executable: "/fixture/bridge", port: "", capture: "")
+        let first = OwnedBridgeRun(selection: cfg, identity: BridgeLaunchIdentity(port: 0, tunnel: "first"))
+        let second = OwnedBridgeRun(selection: cfg, identity: BridgeLaunchIdentity(port: 0, tunnel: "second"))
+        let replacement = OwnedBridgeRun(selection: cfg, identity: first.identity)
+        defer {
+            for run in [first, second, replacement] { run.requestStop() }
+        }
+        var registry = BridgeProcessRegistry()
+        check(registry.reserve(first, at: .workspace), "workspace server reserved")
+        check(registry.reserve(second, at: .saved("Other")), "independent profile server reserved")
+        check(!registry.reserve(replacement, at: .saved("Duplicate")), "same tunnel rejected at another slot")
+        check(BridgeLaunchIdentity(port: 3000, tunnel: nil).conflicts(with: BridgeLaunchIdentity(port: 3000, tunnel: nil)),
+              "same fixed port rejected")
+        let port1 = try launchFixture(first)
+        let port2 = try launchFixture(second)
+        check(port1 != port2 && portOccupied(port1) && portOccupied(port2), "two owned listeners are live")
+        registry[.workspace]?.requestStop()
+        first.process.waitUntilExit()
+        check(registry.retire(.workspace, launchID: first.id) === first, "selected identity retired")
+        check(registry.reserve(replacement, at: .workspace), "selected slot can restart")
+        let restartedPort = try launchFixture(replacement)
+        check(registry.retire(.workspace, launchID: first.id) == nil, "late exit cannot retire the restart")
+        check(portOccupied(restartedPort) && portOccupied(port2) && second.process.isRunning,
+              "restarting one profile leaves the other listening")
+        for slot in registry.slots { registry[slot]?.requestStop() }
+        second.process.waitUntilExit()
+        replacement.process.waitUntilExit()
+        check(!portOccupied(port2) && !portOccupied(restartedPort), "stop all retires both owned listeners")
+    }
+
+    static func main() async throws {
+        if CommandLine.arguments.dropFirst().first == "--listener-fixture" { listenFixture() }
+        try processOwnership()
         check(portArguments("") == [], "blank port uses profile")
         check(portArguments("3002") == ["--port", "3002"], "explicit port")
         check(portArguments("65535") == ["--port", "65535"], "upper bound")
+        let profile = SavedBridgeProfile(name: "Roblox", project: "/game", configuration: "/private/game.json",
+                                         executable: "/bin/bridge", port: "8766", capture: "")
+        check(profile.valid, "valid saved profile")
+        let profileData = try JSONEncoder().encode([profile])
+        check(SavedBridgeProfile.decode(profileData) == [profile], "profile round trip")
+        let duplicates = try JSONEncoder().encode([profile, profile])
+        check(SavedBridgeProfile.decode(duplicates) == nil, "duplicate profile names rejected")
+        let bad = SavedBridgeProfile(name: "Bad", project: "relative", configuration: "/config",
+                                     executable: "/bin/bridge", port: "8766", capture: "")
+        check(!bad.valid, "relative profile path rejected")
+        check(SavedBridgeProfile.decode(Data(repeating: 0, count: 512 * 1024 + 1)) == nil, "profile data bounded")
         for invalid in ["0", "1023", "65536", "abc", " 3002", "+3002"] {
             check(portArguments(invalid) == nil, "invalid port \(invalid)")
         }
@@ -32,10 +109,38 @@ struct CoreTests {
         check(reader.feed(Data(exact.utf8)).isEmpty && reader.feed(Data("x".utf8)).isEmpty, "skip fragmented oversized line")
         let following = Data([10, 255, 10]) + Data("OpenAI Secure MCP Tunnel: ready\r\n".utf8)
         check(reader.feed(following) == [.ready], "recover after oversized and invalid UTF-8 lines")
+        let integrations = """
+        {"rows":[{"index":1,"enabled":true,"transport":"stdio","exposure":"gateway","allow_count":2,
+                  "exclude_count":0,"startup_timeout":"default","tool_timeout":"configured","issue":null}],
+         "total":1,"truncated":false,"issue":null}
+        """
+        check(MCPInventory.parse(integrations)?.rows.first?.allowCount == 2, "redacted integration inventory decoded")
+        check(MCPInventory.parse(integrations)?.rows.first?.displayState == "Enabled", "valid integration shown as enabled")
+        let invalidIntegration = integrations.replacingOccurrences(of: "\"issue\":null}],", with: "\"issue\":\"Invalid configuration\"}],")
+        check(MCPInventory.parse(invalidIntegration)?.rows.first?.displayState == "Invalid", "invalid integration is not shown as enabled")
+        let preset = integrations.replacingOccurrences(of: "\"index\":1", with: "\"index\":1,\"preset\":\"Roblox Studio\"")
+        check(MCPInventory.parse(preset)?.rows.first?.preset == "Roblox Studio", "known preset decoded")
+        check(MCPInventory.parse(preset.replacingOccurrences(of: "Roblox Studio", with: "untrusted label")) == nil,
+              "arbitrary preset label rejected")
+        check(MCPInventory.parse(integrations.replacingOccurrences(of: "gateway", with: "unsupported")) == nil,
+              "unknown integration exposure rejected")
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("codexfree-test-" + UUID().uuidString, isDirectory: true)
         let paths = BridgePaths(root: root, home: root)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: paths.debugCache, withIntermediateDirectories: true)
+        let listenerConfig = root.appendingPathComponent("listener.json")
+        let snapshot = BridgeListenerSnapshot()
+        try Data("{\"port\":4101}".utf8).write(to: listenerConfig)
+        let firstPort = await snapshot.port(listenerConfig.path)
+        check(firstPort == 4101, "initial listener configuration")
+        let originalDate = try FileManager.default.attributesOfItem(atPath: listenerConfig.path)[.modificationDate]!
+        try Data("{\"port\":4102}".utf8).write(to: listenerConfig, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: originalDate], ofItemAtPath: listenerConfig.path)
+        let replacementPort = await snapshot.port(listenerConfig.path)
+        check(replacementPort == 4102, "same-size and same-mtime replacement refreshes port")
+        try FileManager.default.removeItem(at: listenerConfig)
+        let missingPort = await snapshot.port(listenerConfig.path)
+        check(missingPort == nil, "disappearing listener configuration clears snapshot")
         try Data("[package]".utf8).write(to: paths.checkout.appendingPathComponent("Cargo.toml"))
         // /var on macOS is an alias for /private/var. Test with canonical root.
         let canonical = BridgePaths(root: root.resolvingSymlinksInPath(), home: root)

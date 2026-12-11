@@ -64,6 +64,119 @@ class DevelopmentToolsTests(unittest.TestCase):
                 self.assertTrue(json.loads(output.getvalue()))
             self.assertEqual(path.read_bytes(), original)
 
+    def test_mcp_inventory_reports_only_configured_metadata_without_execution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / "private-config.json"
+            path.write_text(json.dumps({"mcpServers": {
+                "private-local-name": {"command": "private-command", "args": ["private-arg"],
+                                       "env": {"private-env": "private-value"}, "cwd": "private-cwd"},
+                "private-remote-name": {
+                    "disabled": True, "type": "Streamable_HTTP", "mode": "gateway",
+                    "url": "https://private-host.invalid/private-path?key=private-token",
+                    "bearerTokenEnvVar": "private-bearer-env",
+                    "httpHeaders": {"private-header": "private-header-value"},
+                    "envHttpHeaders": {"private-other-header": "private-header-env"},
+                    "tools": ["private-allow1", "private-allow2"],
+                    "disabledTools": ["private-exclusion"], "startupTimeoutSec": 0,
+                    "toolTimeoutSec": 2.5,
+                },
+                "private-invalid-name": {
+                    "disabled": "private-flag", "command": "private-command", "url": "private-url",
+                    "mode": "private-mode", "tools": [False], "disabledTools": {},
+                    "startupTimeoutSec": True, "toolTimeoutSec": -1,
+                },
+            }}), encoding="utf-8")
+            original = path.read_bytes()
+            with patch("sys.argv", ["development_tools.py", "--config", str(path), "--mcp-inventory"]), \
+                 patch("sys.stdout", new_callable=io.StringIO) as output, \
+                 patch("development_tools.subprocess.Popen", side_effect=AssertionError("launched process")), \
+                 patch("socket.getaddrinfo", side_effect=AssertionError("queried DNS")):
+                self.assertIsNone(main())
+            self.assertNotIn("private-", output.getvalue())
+            report = json.loads(output.getvalue())
+            self.assertEqual(report, {"total": 3, "truncated": False, "issue": None, "rows": [
+                {"index": 1, "enabled": True, "transport": "stdio", "exposure": "direct",
+                 "allow_count": None, "exclude_count": 0, "startup_timeout": "default",
+                 "tool_timeout": "default", "issue": None},
+                {"index": 2, "enabled": False, "transport": "http", "exposure": "gateway",
+                 "allow_count": 2, "exclude_count": 1, "startup_timeout": "configured",
+                 "tool_timeout": "configured", "issue": None},
+                {"index": 3, "enabled": None, "transport": "unknown", "exposure": "unknown",
+                 "allow_count": None, "exclude_count": None, "startup_timeout": "invalid",
+                 "tool_timeout": "invalid", "issue": "The enabled setting is invalid."},
+            ]})
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_mcp_inventory_recognizes_only_the_fixed_roblox_preset(self):
+        from development_tools import mcp_inventory
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / "config.json"
+            path.write_text(json.dumps({"mcpServers": {
+                "Roblox_Studio": {"command": "private-command"},
+                "Roblox_Studio-private-token": {"command": "private-command"},
+            }}), encoding="utf-8")
+            result = mcp_inventory(path)
+            self.assertEqual(result["rows"][0]["preset"], "Roblox Studio")
+            self.assertNotIn("preset", result["rows"][1])
+            self.assertNotIn("private-", json.dumps(result))
+
+    def test_mcp_inventory_is_bounded_and_sanitizes_config_errors(self):
+        from development_tools import CONFIG_LIMIT, mcp_inventory
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / "private-config.json"
+            for raw in (b"[]", b'{"private-key":1,"private-key":2}',
+                        b'\xffprivate-value', b" " * (CONFIG_LIMIT + 1),
+                        b'{"mcpServers": ["private-value"]}'):
+                with self.subTest(length=len(raw)):
+                    path.write_bytes(raw)
+                    report = mcp_inventory(path)
+                    self.assertEqual(report["rows"], [])
+                    self.assertIsNotNone(report["issue"])
+                    self.assertNotIn("private-", json.dumps(report))
+            path.write_text('{"mcpServers":null,"other":"private-value"}', encoding="utf-8")
+            self.assertEqual(mcp_inventory(path), {"rows": [], "total": 0, "truncated": False, "issue": None})
+            specs = {f"private-server-{i}": {"command": "private-command"} for i in range(130)}
+            path.write_text(json.dumps({"mcpServers": specs}), encoding="utf-8")
+            report = mcp_inventory(path)
+            self.assertEqual(report["total"], 130)
+            self.assertTrue(report["truncated"])
+            self.assertEqual([row["index"] for row in report["rows"]], list(range(1, 129)))
+
+    def test_mcp_inventory_cannot_combine_with_config_writes(self):
+        with patch("sys.argv", ["development_tools.py", "--config", "private", "--mcp-inventory", "--apply"]), \
+             patch("sys.stderr", new_callable=io.StringIO) as error, \
+             patch("development_tools.merge_config", side_effect=AssertionError("entered a write path")):
+            with self.assertRaises(SystemExit) as invalid:
+                main()
+        self.assertEqual(invalid.exception.code, 2)
+        self.assertIn("--mcp-inventory requires --config and is read-only", error.getvalue())
+        self.assertNotIn("private", error.getvalue())
+
+    def test_mcp_inventory_explains_individual_configuration_issues(self):
+        from development_tools import mcp_inventory
+
+        rows = [
+            ({"url": "https://private.invalid/", "type": "sse"}, "unknown",
+             "The transport settings are missing or inconsistent."),
+            ({"command": "private-tool", "httpHeaders": {"Authorization": "private-token"}},
+             "stdio", "The stdio transport has HTTP settings."),
+            ({"url": "https://private.invalid/", "cwd": "private-directory"},
+             "http", "The HTTP transport has stdio settings."),
+            ({"command": "private-tool", "mode": []}, "stdio", "The exposure mode is invalid."),
+            ({"command": "private-tool", "disabledTools": [7]}, "stdio", "The tool filters are invalid."),
+            ({"command": "private-tool", "toolTimeoutSec": 2**64}, "stdio", "A timeout setting is invalid."),
+            (False, "unknown", "The integration settings must be an object."),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / "config.json"
+            path.write_text(json.dumps({"mcpServers": {str(i): row[0] for i, row in enumerate(rows)}}), encoding="utf-8")
+            result = mcp_inventory(path)
+        self.assertNotIn("private-", json.dumps(result))
+        self.assertEqual([(row["transport"], row["issue"]) for row in result["rows"]],
+                         [(transport, issue) for _, transport, issue in rows])
+
     def test_streamed_installer_combines_output_and_reports_exit(self):
         from development_tools import stream_install_step
         chunks = []
