@@ -772,6 +772,13 @@ test("legacy multipart prompts preserve visible owned sections without foreign o
   wrapper.querySelector=()=>hidden;
   wrapper.querySelectorAll=()=>[hidden,first,nested,foreign,second];
   assert.equal(protocol.visibleMessage(wrapper).text,"first section\n\nsecond section");
+  for (const [copy, expected] of [[first,"first section"],[hidden,null],[nested,null],[foreign,null]]) {
+    wrapper.querySelectorAll=()=>[copy];
+    const captured=protocol.visibleMessage(wrapper);
+    assert.equal(captured?.text??null,expected);
+    assert.equal(protocol.hasVisibleMessageAnchor(wrapper),expected!==null);
+    if(expected===null)assert.equal(captured.limited,true);
+  }
   wrapper.querySelectorAll=()=>[];
   wrapper.querySelector=s=>s===protocol.messageSelector?foreign:null;
   assert.equal(protocol.visibleMessage(wrapper).limited,true,"whole-wrapper fallback must not include another message");
