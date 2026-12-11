@@ -89,6 +89,8 @@ PACKAGES = {
         (1, ("clang",), "LLVM.LLVM"),
         (2, ("sccache",), "Mozilla.sccache"),
         (2, ("hyperfine",), "sharkdp.hyperfine"),
+        (2, ("fd",), "sharkdp.fd"), (2, ("jq",), "jqlang.jq"),
+        (2, ("ruff",), "astral-sh.ruff"), (2, ("shellcheck",), "koalaman.shellcheck"),
     ),
 }
 
