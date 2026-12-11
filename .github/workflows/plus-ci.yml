@@ -43,7 +43,10 @@ jobs:
       matrix:
         os: ${{ fromJSON(inputs.release_targets && '["ubuntu-24.04", "ubuntu-24.04-arm", "windows-2025", "macos-15", "macos-15-intel"]' || '["ubuntu-24.04", "windows-2025", "macos-15"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # Cold release builds compile both default and native-git variants.
+    # The previous 45-minute limit canceled all four completed v1.3.30
+    # native jobs before packaging. Keep the full verification matrix.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:

@@ -46,6 +46,11 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Desktop package-only installation remains available while a bridge is
+  running; the local operator still reviews the exact package plan separately
+  from command permissions. WinGet supports additional fd, jq, Ruff and
+  ShellCheck packages. The native release matrix now allows 120 minutes per
+  job so cold builds can finish without dropping verification stages.
 - Chat Capture 0.10.63 detects already-mounted messages that become visible
   when a nested region is unmasked.
 - Automatic semantic recall uses a bounded eligibility-aware fallback when
