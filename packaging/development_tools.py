@@ -6,6 +6,7 @@ changes require a separate review and retain an original-file backup.
 """
 import argparse
 import codecs
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -55,6 +56,9 @@ PACKAGES = {
         (2, ("uv",), "uv"), (2, ("cargo-nextest",), "cargo-nextest"),
         (2, ("cargo-audit",), "cargo-audit"), (2, ("cargo-bloat",), "cargo-bloat"),
         (2, ("cargo-llvm-lines",), "cargo-llvm-lines"), (2, ("samply",), "samply"),
+        (2, ("fd",), "fd"), (2, ("ruff",), "ruff"),
+        (2, ("meson",), "meson"), (2, ("cargo-deny",), "cargo-deny"),
+        (2, ("cargo-flamegraph",), "cargo-flamegraph"), (2, ("swift-format",), "swift-format"),
     ),
     "apt-get": (
         (0, ("git",), "git"), (0, ("python3",), "python3"),
@@ -204,8 +208,10 @@ def provision_plan(system, profile, which=None, elevated=False, *, selected=None
         available = native
     manager, path = available[0] if available else (None, None)
     groups = PACKAGES.get(manager, ())
-    requested = [(commands, package) for level, commands, package in groups
-                 if level <= PROFILES.index(profile)]
+    catalog = set(COMMON + NATIVE[system])
+    requested = [(tuple(name for name in commands if name in catalog), package)
+                 for level, commands, package in groups
+                 if level <= PROFILES.index(profile) and catalog.intersection(commands)]
     selection = None
     if selected is not None:
         if (not isinstance(selected, (list, tuple)) or not selected or len(selected) > len(COMMON) or
@@ -508,6 +514,38 @@ def review_summary(result):
     ))
 
 
+def reviewed_inventory_rows(result, plan=None):
+    """Explain readiness and supported installation separately from permission."""
+    packages = {name: package for package, names in package_choices(plan)
+                for name in names} if plan else {}
+    rows = inventory_rows(result)
+    for row in rows:
+        package = packages.get(row["command"]) if row["availability"] != "Found on PATH" else None
+        row["package"] = package
+        if row["availability"] == "Found on PATH":
+            action = "Ready" if row["permission"] == "Allowed" else "Grant access"
+        elif package:
+            action = "Install " + package
+        elif plan is None:
+            action = "Review installation"
+        elif plan["blocked"]:
+            action = "Installer unavailable"
+        else:
+            action = "Manual setup / PATH"
+        row["action"] = action
+    return rows
+
+
+def command_review(path, system, profile, which=None, *, selected=None):
+    # One short-lived snapshot. Never reuse discovery across installs or
+    # approval boundaries; no credentials or configuration hashes returned.
+    lookup = lru_cache(maxsize=128)(which if which is not None else local_lookup())
+    result = merge_config(path, system, which=lookup)
+    full = provision_plan(system, profile, lookup)
+    plan = full if selected is None else provision_plan(system, profile, lookup, selected=selected)
+    return {"rows": reviewed_inventory_rows(result, full), "plan": plan}
+
+
 def config_read(path):
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
@@ -617,10 +655,13 @@ def main():
     parser.add_argument("--apply", action="store_true", help="Apply installed command additions to --config as the local operator")
     parser.add_argument("--summary", action="store_true", help="Print the human-readable readiness inventory (read-only)")
     parser.add_argument("--inventory", action="store_true", help="Print catalog-only GUI rows (read-only, requires --config)")
+    parser.add_argument("--review-profile", choices=PROFILES, help="Review inventory and install plan together (read-only, requires --config)")
     parser.add_argument("--provision", choices=PROFILES, help="Preview missing packages for an optional development profile")
     parser.add_argument("--tool", action="append", help="Limit provisioning to a mapped command; repeat for multiple tools")
     parser.add_argument("--install", action="store_true", help="Install the reviewed provisioning plan from a local interactive terminal")
     args = parser.parse_args()
+    if args.review_profile and (not args.config or args.inventory or args.apply or args.summary or args.provision or args.install):
+        parser.error("--review-profile requires --config and is read-only")
     if args.inventory and (not args.config or args.apply or args.summary or args.provision or args.install):
         parser.error("--inventory requires --config and is read-only")
     if args.apply and not args.config:
@@ -629,13 +670,17 @@ def main():
         parser.error("--summary is read-only")
     if args.install and not args.provision:
         parser.error("--install requires --provision")
-    if args.tool and not args.provision:
-        parser.error("--tool requires --provision")
+    if args.tool and not (args.provision or args.review_profile):
+        parser.error("--tool requires --provision or --review-profile")
     if args.provision and (args.apply or args.allowed_stdin or (args.config and not args.install)):
         parser.error("Provisioning is separate from --apply/--allowed-stdin; --config requires --install")
     if args.install and args.summary:
         parser.error("--summary is read-only")
     try:
+        if args.review_profile:
+            print(json.dumps(command_review(args.config, platform.system(), args.review_profile,
+                                            selected=args.tool), separators=(",", ":")))
+            return
         if args.provision:
             system = platform.system()
             elevated = hasattr(os, "geteuid") and os.geteuid() == 0

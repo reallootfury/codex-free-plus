@@ -272,3 +272,7 @@ benchmarks:
     exec: ./target/release/examples/bench_checkpoint_rank --batch --indexed --sparse
   - name: working-recall-exact
     exec: ./target/release/examples/bench_working_recall --exact
+  - name: command-review-legacy
+    exec: python3 packaging/bench_command_review.py --legacy
+  - name: command-review-combined
+    exec: python3 packaging/bench_command_review.py

@@ -13,6 +13,33 @@ from unittest.mock import MagicMock
 
 
 class DevelopmentToolsTests(unittest.TestCase):
+    def test_combined_review_explains_every_missing_command_and_reuses_lookup(self):
+        from development_tools import command_review
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory).resolve() / "config.json"
+            config.write_text('{"allowedCommands":["git"]}')
+            probes = []
+            def lookup(name):
+                probes.append(name)
+                return {"brew": "/opt/homebrew/bin/brew", "git": "/usr/bin/git"}.get(name)
+            before = config.read_bytes()
+            review = command_review(config, "Darwin", "performance", lookup, selected=["rg"])
+            rows = {row["command"]: row for row in review["rows"]}
+            self.assertEqual(rows["rg"]["package"], "ripgrep")
+            self.assertEqual(rows["fd"]["package"], "fd")
+            self.assertEqual(rows["git"]["action"], "Ready")
+            self.assertIsNone(rows["xcodebuild"]["package"])
+            self.assertEqual(rows["xcodebuild"]["action"], "Manual setup / PATH")
+            self.assertEqual(review["plan"]["packages"], ["ripgrep"])
+            self.assertEqual(review["plan"]["selected"], ["rg"])
+            self.assertEqual(len(probes), len(set(probes)))
+            self.assertEqual(config.read_bytes(), before)
+            blocked = command_review(config, "Darwin", "performance", lambda _: None)
+            self.assertEqual(blocked["rows"][0]["action"], "Installer unavailable")
+            linux_brew = provision_plan("Linux", "performance", lambda name: "/opt/linuxbrew/bin/brew" if name == "brew" else None)
+            self.assertNotIn("swift-format", linux_brew["requested_commands"])
+            self.assertNotIn("swift-format", linux_brew["packages"])
+
     def test_gui_inventory_is_catalog_only_and_read_only(self):
         from development_tools import inventory_rows
         result = report("Windows", ["git", "node", "private-custom-name"],
