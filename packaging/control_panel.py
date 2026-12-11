@@ -580,7 +580,7 @@ def build_panel(root, preferences_path=None):
         if event.widget is not page_canvas and not inside_page(event.widget):
             return
         # Native input and log scrolling must not be intercepted.
-        if isinstance(event.widget, (tk.Text, ttk.Spinbox, ttk.Combobox, ttk.Entry)):
+        if isinstance(event.widget, (tk.Text, ttk.Spinbox, ttk.Combobox, ttk.Entry, ttk.Treeview)):
             return
         direction = -1 if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0 else 1
         page_canvas.yview_scroll(direction * 3, "units")
@@ -984,6 +984,19 @@ def build_panel(root, preferences_path=None):
                   lightcolor=[("disabled", canvas), ("pressed", accent), ("active", accent)],
                   darkcolor=[("disabled", canvas), ("pressed", accent), ("active", accent)])
         style.configure("TSeparator", background=line)
+        # Treeview has its own field and heading colors in clam; setting
+        # the global foreground alone leaves white rows in dark mode.
+        style.configure("CommandInventory.Treeview", background=inset, fieldbackground=inset,
+                        foreground=fg, bordercolor=line, lightcolor=line, darkcolor=line,
+                        font=(family, 11), rowheight=max(26, round(26 * design.scale)))
+        style.map("CommandInventory.Treeview", background=[("selected", selected)],
+                  foreground=[("selected", fg)])
+        style.configure("CommandInventory.Treeview.Heading", background=surface, foreground=fg,
+                        bordercolor=line, lightcolor=line, darkcolor=line, font=(family, 11, "bold"),
+                        padding=(6, 8))
+        style.map("CommandInventory.Treeview.Heading",
+                  background=[("pressed", selected), ("active", selected)],
+                  foreground=[("pressed", fg), ("active", fg)])
         root.option_add("*TCombobox*Listbox.background", surface)
         root.option_add("*TCombobox*Listbox.foreground", fg)
         root.option_add("*TCombobox*Listbox.selectBackground", accent)
@@ -1300,9 +1313,10 @@ def build_panel(root, preferences_path=None):
     inventory_body = ttk.Frame(inventory_panel)
     inventory_body.pack(fill="x")
     inventory_table = ttk.Treeview(inventory_body, columns=("command", "path", "permission"),
-                                   show="headings", height=8, selectmode="none")
-    for key, heading, width in (("command", "Command", 130), ("path", "Availability", 140),
-                                ("permission", "Configured access", 160)):
+                                   show="headings", height=14, selectmode="none",
+                                   style="CommandInventory.Treeview")
+    for key, heading, width in (("command", "Command", 155), ("path", "Availability", 170),
+                                ("permission", "Configured access", 185)):
         inventory_table.heading(key, text=heading)
         inventory_table.column(key, width=width, minwidth=85)
     inventory_scroll = ttk.Scrollbar(inventory_body, orient="vertical", command=inventory_table.yview)
