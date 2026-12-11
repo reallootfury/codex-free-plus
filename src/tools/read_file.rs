@@ -28,7 +28,7 @@ impl Tool for ReadFile {
         json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "File path relative to work-dir" },
+                "path": { "type": "string", "description": "File path relative to work-dir, or an absolute file path in a locally configured readOnlyRoots directory (ordinary reads only)" },
                 "offset": { "type": "number", "description": "Start reading from this line (0-based). Default: 0" },
                 "limit": { "type": "number", "description": "Maximum number of lines to return. Capped by the server's own line and byte budget." },
                 "count_total": { "type": "boolean", "description": "Count all lines in line mode (default true). Set false to return the requested page without scanning the remaining file; continuation offsets are still exact." },
@@ -92,14 +92,21 @@ pub(super) fn read_file_sync(args:&Value,config:&AppConfig,cancellation:&Cancell
         return ToolResult::error("path must be a string");
     };
 
-    let file_path = match resolve_safe_path(path, &config.work_dir, false) {
-        Ok(p) => p,
-        Err(e) => return ToolResult::error(e),
+    let (file_path, mut reference) = match resolve_safe_path(path, &config.work_dir, false) {
+        Ok(p) => (p, None),
+        Err(e) if config.read_only_roots.is_empty() => return ToolResult::error(e),
+        Err(_) => match crate::safe_path::open_reference_file(path, &config.work_dir, &config.read_only_roots) {
+            Ok(file) => (std::path::PathBuf::from(path), Some(file)),
+            Err(e) => return ToolResult::error(e),
+        },
     };
 
-    let file_len=match std::fs::metadata(&file_path){
-        Ok(meta) if meta.is_file()=>meta.len(),
-        _=>return ToolResult::error(format!("File not found: {path}")),
+    let file_len=match reference.as_ref(){
+        Some((_, len)) => *len,
+        None => match std::fs::metadata(&file_path) {
+            Ok(meta) if meta.is_file()=>meta.len(),
+            _=>return ToolResult::error(format!("File not found: {path}")),
+        },
     };
 
     let (byte_offset,byte_limit)=match byte_args(args){Ok(v)=>v,Err(e)=>return ToolResult::error(e)};
@@ -118,6 +125,13 @@ pub(super) fn read_file_sync(args:&Value,config:&AppConfig,cancellation:&Cancell
     let units = output_units(config);
     let result = (|| {
         check_cancelled(cancellation)?;
+        if let Some((file, _)) = reference.take() {
+            return if let Some(start) = byte_offset {
+                read_bytes_opened(file, start, byte_limit, budget, units, cancellation)
+            } else {
+                read_lines_opened(file, file_len, offset, limit, budget, units, count_total, cancellation)
+            };
+        }
         if let Some(result)=super::project_context::with_retained_snapshot(config,&file_path,|snapshot| {
             if let Some(start)=byte_offset {
                 let bytes=snapshot.bytes();
@@ -345,7 +359,17 @@ fn read_bytes(
     units: usize,
     cancellation: &CancellationToken,
 ) -> io::Result<(String, bool)> {
-    let mut file = File::open(path)?;
+    read_bytes_opened(File::open(path)?, offset, requested, budget, units, cancellation)
+}
+
+fn read_bytes_opened(
+    mut file: File,
+    offset: u64,
+    requested: Option<usize>,
+    budget: FileBudget,
+    units: usize,
+    cancellation: &CancellationToken,
+) -> io::Result<(String, bool)> {
     let total = file.metadata()?.len();
     let start = offset.min(total);
     let limit = requested
@@ -527,7 +551,19 @@ fn read_lines(
     count_total: bool,
     cancellation: &CancellationToken,
 ) -> io::Result<(String, bool)> {
-    let mut file = File::open(path)?;
+    read_lines_opened(File::open(path)?, file_len, offset, requested, budget, units, count_total, cancellation)
+}
+
+fn read_lines_opened(
+    mut file: File,
+    file_len: u64,
+    offset: usize,
+    requested: Option<usize>,
+    budget: FileBudget,
+    units: usize,
+    count_total: bool,
+    cancellation: &CancellationToken,
+) -> io::Result<(String, bool)> {
     // A fresh descriptor starts at zero. Small files need neither the
     // checkpoint cache's metadata probe nor a separate seek syscall.
     // If a file grows after stat, the ordinary reader still reads to EOF.
@@ -721,6 +757,40 @@ fn render_line_page(
 #[cfg(test)]
 mod tests {
     use super::{count_remaining_lines, escaped_bytes, fitting_prefix};
+
+    #[tokio::test]
+    async fn reference_reads_are_opt_in_and_do_not_grant_writes() {
+        use super::*;
+        use crate::tools::write_file::WriteFile;
+        use crate::tools::apply_patch::ApplyPatch;
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("work");
+        let reference = root.path().join("reference");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(&reference).unwrap();
+        let file = reference.join("fixture.txt");
+        std::fs::write(&file, "hello\nworld\n").unwrap();
+        let mut config = crate::config::default_config(work);
+        let session = SessionState::new();
+        let request = json!({"path": file});
+        assert!(ReadFile.call(request.clone(), &config, &session).await.is_error);
+        config.read_only_roots = crate::safe_path::open_read_only_roots(vec![reference.to_string_lossy().into_owned()]).unwrap();
+        let result = ReadFile.call(request.clone(), &config, &session).await;
+        assert!(!result.is_error, "{}", result.joined_text());
+        assert!(result.joined_text().contains("1\thello"));
+        let result = ReadFile.call(json!({"path": file, "byte_offset": 6, "byte_limit": 5}), &config, &session).await;
+        assert!(!result.is_error, "{}", result.joined_text());
+        assert!(result.joined_text().starts_with("world"));
+        let batch = crate::tools::read_files::ReadFiles.call(json!({"files":[request]}), &config, &session).await;
+        assert!(!batch.is_error, "{}", batch.joined_text());
+        assert!(batch.joined_text().contains("1\thello"));
+        let listing = crate::tools::list_directory::ListDirectory.call(json!({"path":reference}), &config, &session).await;
+        assert!(!listing.is_error, "{}", listing.joined_text());
+        assert_eq!(listing.joined_text(), "file\t12B\tfixture.txt");
+        assert!(WriteFile.call(json!({"path":file,"content":"replacement"}), &config, &session).await.is_error);
+        assert!(ApplyPatch.call(json!({"input":format!("*** Begin Patch\n*** Update File: {}\n@@\n-hello\n+replacement\n*** End Patch\n", file.display())}), &config, &session).await.is_error);
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "hello\nworld\n");
+    }
 
     #[test]
     fn dense_line_seek_retains_exact_buffer_offsets() {

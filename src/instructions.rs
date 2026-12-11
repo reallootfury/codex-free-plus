@@ -14,7 +14,7 @@ pub const CONVERSATION_AUTH_INSTRUCTIONS: &str = "This connector requires one-ti
 /// The behavioural half of what Codex tells its model, ported from
 /// `codex-rs/core/gpt-5.2-codex_prompt.md`.
 pub const AGENT_BRIEF: &str = concat!(
-    "You are acting as a coding agent on the user's own machine. These tools are not a simulation: they read and write real files and run real commands in the working directory named under Environment below. Every path a tool takes is relative to that directory, and nothing outside it can be read or written. Work the way an engineer with the checkout open would — look before editing, change files in place, and verify what you changed.\n",
+    "You are acting as a coding agent on the user's own machine. These tools are not a simulation: they read and write real files and run real commands in the working directory named under Environment below. Keep all edits and command working directories inside that workspace. Native file inspection is workspace-scoped unless the local operator has explicitly configured read-only reference directories. Do not bypass either boundary. Work the way an engineer with the checkout open would — look before editing, change files in place, and verify what you changed.\n",
     "\n## Finding and reading code\n\n",
     "- Prefer glob, grep, list_directory, read_file and tree over shelling out. They behave identically on every OS; shell commands do not.\n",
     "- Read a file before editing it. Do not infer its contents from its name, from a search hit, or from an earlier turn.\n",
@@ -76,6 +76,11 @@ pub const AGENT_BRIEF: &str = concat!(
 );
 
 fn configured_agent_brief(config: &AppConfig) -> String {
+    let mut brief = AGENT_BRIEF.to_string();
+    if config.read_only_root_count() > 0 {
+        brief.push_str("\n## Read-only reference access\n\n");
+        brief.push_str(&format!("{} operator-approved reference directories are configured for this server. Use explicit absolute paths supplied by the user with ordinary read_file, read_files, or list_directory. No edits, shell access, artifact export, native asynchronous reads, or recursive searches are granted outside the workspace.\n", config.read_only_root_count()));
+    }
     let mut host_file_guidance = Vec::new();
     if config.artifact_ingress.enabled {
         host_file_guidance.push("- Use import_host_file when the user attaches a file or asks you to place a ChatGPT-generated file into the project. Do not reconstruct binary files through write_file or substitute an arbitrary URL.");
@@ -84,11 +89,11 @@ fn configured_agent_brief(config: &AppConfig) -> String {
         host_file_guidance.push("- Use export_host_file when the user asks to receive, download, or open a file that exists in the active project. Return the resource from that tool instead of pasting base64 data or merely reporting a local path.");
     }
     if host_file_guidance.is_empty() {
-        return AGENT_BRIEF.to_string();
+        return brief;
     }
 
     format!(
-        "{AGENT_BRIEF}\n\n## Host files\n\n{}",
+        "{brief}\n\n## Host files\n\n{}",
         host_file_guidance.join("\n")
     )
 }

@@ -450,6 +450,8 @@ Every tool that advertises an `outputSchema` also returns `structuredContent` ma
 
 All project-scoped paths are resolved relative to the active project root: `--work-dir` in single-project mode, or the root selected for the current ChatGPT conversation in multi-project mode. Non-ChatGPT clients use the root selected for their current MCP transport session.
 
+Optional reference files: a local operator can set `"readOnlyRoots": ["/absolute/path/to/reference"]` in a server configuration outside the writable workspace/access root before startup. The default is empty. Ordinary `read_file`, `read_files`, and `list_directory` accept explicit absolute paths in these directories; they use directory-scoped handles and the existing output limits. Reference listings are nonrecursive and do not apply the workspace's ignore rules. Paths must use the configured directory spelling (including case on Windows). Up to 16 existing directories are supported; entire filesystem roots are rejected. The grant is pinned until the bridge restarts and is server-wide, not per conversation. Only select directories whose contents may be shared with every authorized client of that server; never select credential stores or private unrelated data. This does not grant write, patch, shell, artifact-export, native asynchronous read, or recursive search access outside the active workspace. Existing command execution and external MCP servers are not OS-level sandboxes. The diagnostic report exposes the configured root count without disclosing paths.
+
 ## Config file
 
 For the local high-capacity profile, bounded large-file reads, batch reads, and

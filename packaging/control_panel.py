@@ -202,7 +202,7 @@ def parse_report(stdout):
             # Only expose known, nonsensitive values from the report.
             names = ("version", "platform", "arch", "nativeTools", "port",
                      "tunnelConfigured", "bearerConfigured", "executionMode",
-                     "allowedCommands", "profile", "scanSlots", "batchJobs",
+                     "allowedCommands", "readOnlyRootCount", "profile", "scanSlots", "batchJobs",
                      "readJobs", "literalIndexFiles", "repositoryIndexMib",
                      "adaptiveWorkers", "maxToolOutputTokens")
             return {k: value[k] for k in names if k in value}

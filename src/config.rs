@@ -580,6 +580,7 @@ fn apply_performance_overrides(
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FileConfig {
+    read_only_roots: Option<Vec<String>>,
     api_key: Option<String>,
     conversation_auth_token: Option<String>,
     port: Option<u16>,
@@ -806,6 +807,7 @@ pub fn default_config(work_dir: std::path::PathBuf) -> AppConfig {
         inspection_snapshots: None,
         project_clone_dir: work_dir.clone(),
         work_dir,
+        read_only_roots: Vec::new(),
         multi_project: false,
         project_catalog: ProjectCatalogConfig::default(),
         worktrees: default_worktree_config(),
@@ -1271,8 +1273,21 @@ fn load_file_config(cli: &Cli, announce: bool) -> Result<FileConfig, String> {
             if announce {
                 announce_loaded_config(&selection, config_path);
             }
-            serde_json::from_str(&text)
-                .map_err(|error| format!("invalid config file {}: {error}", config_path.display()))
+            let file: FileConfig = serde_json::from_str(&text)
+                .map_err(|error| format!("invalid config file {}: {error}", config_path.display()))?;
+            // A remotely writable project config must not confer new read
+            // privileges on the next restart. Require an operator-side file.
+            if file.read_only_roots.as_ref().is_some_and(|roots| !roots.is_empty()) {
+                let work = resolve_cli_work_dir(cli)?;
+                let canonical_work = work.canonicalize().map_err(|e| e.to_string())?;
+                let canonical_config = config_path.canonicalize().map_err(|e| e.to_string())?;
+                if canonical_config.starts_with(&canonical_work)
+                    || crate::safe_path::lexical_normalize(config_path).starts_with(crate::safe_path::lexical_normalize(&work))
+                {
+                    return Err("readOnlyRoots requires an operator config outside the writable workspace/access root".into());
+                }
+            }
+            Ok(file)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             if announce {
@@ -1473,6 +1488,7 @@ fn resolve_audit(file: Option<PartialAudit>, cli: &Cli) -> Result<AuditConfig, S
 pub fn load_config(cli: Cli) -> Result<AppConfig, String> {
     let work_dir = resolve_cli_work_dir(&cli)?;
     let mut file = load_file_config(&cli, true)?;
+    let read_only_roots = crate::safe_path::open_read_only_roots(file.read_only_roots.take().unwrap_or_default())?;
     let project_clone_dir = resolve_project_clone_dir(
         &work_dir,
         cli.project_clone_dir.as_deref(),
@@ -1569,6 +1585,7 @@ pub fn load_config(cli: Cli) -> Result<AppConfig, String> {
     Ok(AppConfig {
         inspection_snapshots: None,
         work_dir,
+        read_only_roots,
         multi_project: cli.multi_project || file.multi_project.unwrap_or(false),
         project_clone_dir,
         project_catalog,
@@ -2260,6 +2277,26 @@ mod tests {
         let server = merged.get("http").unwrap();
         assert_eq!(server.url.as_deref(), Some("https://example.invalid/mcp"));
         assert_eq!(server.args, ["--stdio"]);
+    }
+
+    #[test]
+    fn reference_grants_require_external_operator_configuration() {
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("work");
+        let reference = root.path().join("reference");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(&reference).unwrap();
+        let local = root.path().join("operator.json");
+        let project = work.join("project.json");
+        let contents = json!({"readOnlyRoots":[reference],"codexMcp":{"enabled":false}});
+        for path in [&local, &project] {
+            std::fs::write(path, contents.to_string()).unwrap();
+        }
+        assert_eq!(load_config(cli(&work, &local)).unwrap().read_only_root_count(), 1);
+        let error = load_config(cli(&work, &project)).unwrap_err();
+        assert!(error.contains("outside the writable workspace"), "{error}");
+        std::fs::write(&local, r#"{"readOnlyRoots":[],"codexMcp":{"enabled":false}}"#).unwrap();
+        assert_eq!(load_config(cli(&work, &local)).unwrap().read_only_root_count(), 0);
     }
 
     #[test]

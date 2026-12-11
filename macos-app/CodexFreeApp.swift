@@ -1749,6 +1749,7 @@ struct MainView: View {
                         GridRow { Text("Authentication"); Text(report.tunnelConfigured ? "Native tunnel" : report.bearerConfigured ? "Bearer configured" : "Not configured") }
                         GridRow { Text("Execution mode"); Text(report.executionMode) }
                         GridRow { Text("Allowed commands"); Text("\(report.allowedCommands)") }
+                        GridRow { Text("Read-only reference folders"); Text(report.readOnlyRootCount.map(String.init) ?? "Unsupported by bridge") }
                         GridRow { Text("Profile"); Text(report.profile) }
                         GridRow { Text("Scan / batch / read"); Text("\(report.scanSlots) / \(report.batchJobs) / \(report.readJobs)") }
                         GridRow { Text("Literal cache entries"); Text("\(report.literalIndexFiles)") }

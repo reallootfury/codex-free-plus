@@ -263,7 +263,7 @@ class ControlPanelTests(unittest.TestCase):
                          ["bin","quickstart","--work-dir","project","--config","cfg"])
 
     def test_report_filters(self):
-        self.assertEqual(parse_report('log\n{"valid":true,"version":"x","secret":"hidden"}\n'), {"version":"x"})
+        self.assertEqual(parse_report('log\n{"valid":true,"version":"x","readOnlyRootCount":2,"secret":"hidden"}\n'), {"version":"x","readOnlyRootCount":2})
         with self.assertRaises(ValueError):
             parse_report('{"valid":false}')
 
