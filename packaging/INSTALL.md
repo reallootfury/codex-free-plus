@@ -13,6 +13,17 @@ For first-time setup, copy Quickstart from Settings, then run it in Terminal.
 Follow the upstream setup instructions for the native tunnel and connector.
 Stop an existing terminal bridge before starting the managed process.
 
+For an existing source checkout, the macOS manager prefers
+`~/.codex-free/plus-local/mac-settings.json`, then `mac-settings.json` in
+the checkout, then `~/.codex-free/codex.config.json`. Use the actual
+configuration selected in Settings when launching outside the manager. For
+example, from `~/codex-free-plus` with the private macOS configuration:
+
+    ./target/release/codex-free --config "$HOME/.codex-free/plus-local/mac-settings.json" --work-dir "$PWD" --require-authentication
+
+Use an explicit `--port` only if overriding that configuration's development
+port. A missing configuration is not a reason to disable authentication.
+
 From a source checkout, `bash macos-app/build.sh` installs the launcher in
 `~/Applications`. It uses the release executable from the checkout.
 During development use `bash macos-app/build.sh --check` to run the native
@@ -567,13 +578,19 @@ blobs and their committed modes in one pass, ignores local replacement refs,
 and excludes untracked or checkout-filtered bytes. The normal source handoff
 command continues to include eligible working-tree changes.
 
-From the repository's Actions tab, run **Assemble Codex Free Plus release
-draft** with an existing Git tag. The workflow tests and builds the tagged
-revision for Windows x64, Linux x64 and ARM64, and macOS Intel and Apple
-Silicon. After the builds succeed, one draft receives the five native
-archives, the Windows x64 setup EXE, two macOS DMGs, two Linux DEBs,
-the verified source ZIP, and their SHA-256 checksums. Review the
-draft and publish it from GitHub when ready.
+From the repository's Actions tab, run **Assemble Codex Free Plus release**
+with an existing Git tag. The default manual action assembles a draft.
+An explicit publish request, or a push to a dedicated release branch
+named `release/vX.Y.Z`, builds and tests the exact selected revision for
+Windows x64, Linux x64 and ARM64, and macOS Intel and Apple Silicon.
+For publication the tag must match the application's declared version.
+The workflow verifies all twelve distribution files (five portable native
+archives, five native installers, the source ZIP and browser capture ZIP)
+and their twelve SHA-256 checksums before creating a draft. The branch
+release creates a new tag without replacing an existing tag; all publish
+requests verify the draft's attachment inventory and the tested tag
+before marking the release public. Do not push to a release branch unless
+you intend to publish it. Ordinary development branches do not publish.
 
 The Windows setup EXE is built from the exact checked portable ZIP by
 Inno Setup 6, using the runner's installed compiler. It is per-user,
@@ -603,7 +620,23 @@ input companions and live preview are no longer included. Development
 port overrides, ordinary file image viewing, browser companion and memory
 remain supported. Stop any older desktop-only process and remove its
 separate ChatGPT connector before using this release. Do not repurpose
-the old profile for a development tunnel.
+the old profile for a development tunnel. The runtime intentionally rejects
+retired profiles without modifying them. Global Codex MCP discovery skips
+obsolete helper registrations. After stopping the old desktop
+process and confirming the development configuration is separate, explicitly
+remove the retired file if present (macOS/Linux/WSL):
+
+    rm -f "$HOME/.codex-free/desktop.config.json"
+
+Windows PowerShell:
+
+    Remove-Item -LiteralPath "$HOME\.codex-free\desktop.config.json" -Force -ErrorAction Stop
+
+Do not delete the shared `.codex-free` directory or its credential store:
+these may contain active development authentication, archives and command
+permissions. Retire the old tunnel and any dedicated credential in the
+provider's management interface only after verifying it is not used for
+development.
 
 Release verification runs the packaged development bridge from a temporary
 installation, not the build-tree executable. On a native build host run

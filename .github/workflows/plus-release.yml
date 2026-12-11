@@ -1,17 +1,23 @@
-name: Assemble Codex Free Plus release draft
+name: Assemble Codex Free Plus release
 on:
+  push:
+    branches: ['release/v*']
   workflow_dispatch:
     inputs:
       tag:
         description: Existing Git tag to build
         type: string
         required: true
+      publish:
+        description: Publish after all native installer and asset checks pass
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: codex-free-plus-release-${{ inputs.tag }}
+  group: codex-free-plus-release-${{ github.event_name == 'push' && github.ref_name || format('release/{0}', inputs.tag) }}
   cancel-in-progress: false
 
 jobs:
@@ -20,15 +26,33 @@ jobs:
     timeout-minutes: 10
     outputs:
       revision: ${{ steps.revision.outputs.sha }}
+      tag: ${{ steps.request.outputs.tag }}
+      publish: ${{ steps.request.outputs.publish }}
     steps:
-      - name: Check the tag name
+      - name: Resolve explicit release request
+        id: request
+        shell: bash
         env:
-          RELEASE_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_BRANCH: ${{ github.ref_name }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+          REQUESTED_PUBLISH: ${{ inputs.publish }}
         run: |
-          [[ "$RELEASE_TAG" =~ ^[[:alnum:]][[:alnum:]._-]{0,99}$ ]]
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == push ]]; then
+            [[ "$RELEASE_BRANCH" =~ ^release/v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            tag="${RELEASE_BRANCH#release/}"
+            publish=true
+          else
+            tag="$REQUESTED_TAG"
+            publish="$REQUESTED_PUBLISH"
+          fi
+          [[ "$tag" =~ ^[[:alnum:]][[:alnum:]._-]{0,99}$ ]]
+          [[ "$publish" == true || "$publish" == false ]]
+          printf 'tag=%s\npublish=%s\n' "$tag" "$publish" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: ${{ github.event_name == 'push' && github.sha || format('refs/tags/{0}', steps.request.outputs.tag) }}
           persist-credentials: false
       - name: Record the revision for every platform
         id: revision
@@ -38,6 +62,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - name: Check the published application version
+        if: steps.request.outputs.publish == 'true'
+        env:
+          RELEASE_TAG: ${{ steps.request.outputs.tag }}
+        run: |
+          python -c 'import os, plistlib; from pathlib import Path; expected = "v" + plistlib.loads(Path("macos-app/Info.plist").read_bytes())["CFBundleShortVersionString"]; assert os.environ["RELEASE_TAG"] == expected, f"Expected tag {expected}"'
       - name: Verify source packaging
         working-directory: packaging
         run: python -B -m unittest -v test_package_source
@@ -70,9 +100,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: ${{ github.event_name == 'push' && needs.source.outputs.revision || format('refs/tags/{0}', needs.source.outputs.tag) }}
           persist-credentials: false
-      - name: Check the tag still points to the tested revision
+      - name: Check the selected revision
         env:
           TESTED_REVISION: ${{ needs.source.outputs.revision }}
         run: test "$(git rev-parse HEAD)" = "$TESTED_REVISION"
@@ -81,13 +111,16 @@ jobs:
           pattern: codex-free-plus-*
           path: release-assets
           merge-multiple: true
-      - name: Verify and attach all assets to one draft
+      - name: Verify and attach all assets to one draft, then publish if requested
         shell: bash
         working-directory: release-assets
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: ${{ needs.source.outputs.tag }}
           TESTED_REVISION: ${{ needs.source.outputs.revision }}
+          PUBLISH: ${{ needs.source.outputs.publish }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_BRANCH: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           expected=(
@@ -111,5 +144,24 @@ jobs:
             sha256sum --strict --check "$file.sha256"
             assets+=("$file" "$file.sha256")
           done
+          if [[ "$EVENT_NAME" == push ]]; then
+            # Do not publish a superseded branch snapshot or move an existing tag.
+            remote="$(git ls-remote --exit-code origin "refs/heads/$RELEASE_BRANCH")"
+            test "${remote%%$'\t'*}" = "$TESTED_REVISION"
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f "ref=refs/tags/$RELEASE_TAG" -f "sha=$TESTED_REVISION" >/dev/null
+          fi
           gh release create "$RELEASE_TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --target "$TESTED_REVISION" --draft --generate-notes
+          # The draft is not public until every required attachment is present.
+          diff -u <(printf '%s\n' "${assets[@]}" | sort) \
+            <(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --json assets --jq '.assets[].name' | sort)
+          if [[ "$PUBLISH" == true ]]; then
+            # A manual run may have selected an annotated tag; peel it to a commit.
+            remote="$(git ls-remote --exit-code origin "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}")"
+            revision="$(printf '%s\n' "$remote" | tail -n 1 | cut -f1)"
+            test "$revision" = "$TESTED_REVISION"
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --draft=false --latest
+          fi

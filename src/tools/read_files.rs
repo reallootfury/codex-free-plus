@@ -58,7 +58,10 @@ impl ReadFiles {
     async fn run(&self, args: Value, config: &AppConfig, cancellation: CancellationToken) -> ToolResult {
         let _cancel_on_drop = cancellation.clone().drop_guard();
         if cancellation.is_cancelled() { return ToolResult::error("Batch read cancelled"); }
-        let Some(files) = args.get("files").and_then(Value::as_array) else {
+        let Value::Object(mut request) = args else {
+            return ToolResult::error("files must be an array of read_file argument objects");
+        };
+        let Some(Value::Array(files)) = request.remove("files") else {
             return ToolResult::error("files must be an array of read_file argument objects");
         };
         if files.is_empty() || files.len() > 64 {
@@ -93,11 +96,11 @@ impl ReadFiles {
         let mut file_config = config.clone();
         file_config.output.max_tool_output_tokens = Some(per_file);
         let file_config = std::sync::Arc::new(file_config);
-        let mut pending = files.iter().cloned().enumerate();
         let mut tasks = JoinSet::new();
         let mut results = vec![None; files.len()];
         let concurrency=crate::resource_pressure::recommended(config.performance.read_jobs.min(config.scan_scheduler.slots()),config.performance.adaptive_workers);
-        let group_size=portable_group_size(files,concurrency);
+        let group_size=portable_group_size(&files,concurrency);
+        let mut pending = files.into_iter().enumerate();
         loop {
             if cancellation.is_cancelled() { return ToolResult::error("Batch read cancelled"); }
             while tasks.len() < concurrency {

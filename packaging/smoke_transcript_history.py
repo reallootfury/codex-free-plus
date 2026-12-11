@@ -68,6 +68,19 @@ def exercise(binary, root, key, port, session, phase):
         assert "transcript" in tools["recall"]["inputSchema"]["properties"]["scope"]["enum"]
         assert "include_transcripts" in tools["recall"]["inputSchema"]["properties"]
         assert "capture_status" in tools["recall"]["inputSchema"]["properties"]
+        assert "known_values" in tools["recall"]["inputSchema"]["properties"]
+        assert "known_values" in tools["recall"]["inputSchema"]["properties"]["queries"]["items"]["properties"]
+        sync_value = "synthetic reconciliation evidence é"
+        sync_hash = hashlib.sha256(sync_value.encode()).hexdigest()
+        if phase == "import":
+            call("remember", {"scope": "archive", "notes": [{"key": "sync-fixture", "value": sync_value}]})
+        comparison = json.loads(call("recall", {
+            "scope": "archive", "manifest": True,
+            "known_values": {"sync-fixture": sync_hash, "missing": sync_hash, "absent": "none"},
+            "output_tokens": 128,
+        }))
+        assert comparison == {"scope": "archive", "compared": 3, "unchanged": 2, "differences": {"missing": "none"}}
+        call("recall", {"scope": "archive", "known_values": {"sync-fixture": sync_hash}}, denied=True)
         capture_marker = "capture-only-fixture-41"
         f1 = json.dumps({"sequence": 1, "messages": [{"message_id": "one", "role": "user", "text": capture_marker}]}) + "\n"
         f2 = json.dumps({"sequence": 2, "messages": [{"message_id": "two", "role": "assistant", "text": "captured reply"}]}) + "\n"

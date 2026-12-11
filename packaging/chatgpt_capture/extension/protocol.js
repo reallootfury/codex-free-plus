@@ -156,16 +156,26 @@
   }
 
   function validPackedText(value) {
-    if(typeof value!=="string"||!value.length||value.length>4*Math.ceil(maxTextBytes/3)||value.length%4||/[^A-Za-z0-9+/=]/.test(value))return false;
+    if(typeof value!=="string"||!value.length||value.length>4*Math.ceil(maxTextBytes/3)||value.length%4)return false;
     try{
       let bytes;
       if (typeof Uint8Array.fromBase64 === "function") {
+        // The native decoder validates the alphabet itself, but accepts
+        // ASCII whitespace. Reject it to preserve our canonical wire form.
+        if (/[\t\n\f\r ]/.test(value)) return false;
         // Strict padding and zero overflow bits enforce the same
         // canonical form as the legacy binary-string round trip.
         bytes = Uint8Array.fromBase64(value, {lastChunkHandling: "strict"});
       } else {
+        if (/[^A-Za-z0-9+/=]/.test(value)) return false;
+        // With a complete four-character final group, only the unused
+        // bits of its last data sextet need an explicit canonical check.
+        // atob still rejects misplaced or excessive padding.
+        if (value.endsWith("=") && (value.endsWith("==")
+          ? !"AQgw".includes(value[value.length-3])
+          : !"AEIMQUYcgkosw048".includes(value[value.length-2]))) return false;
         const binary = atob(value);
-        if (binary.length > maxTextBytes || btoa(binary) !== value) return false;
+        if (binary.length > maxTextBytes) return false;
         // atob returns one code unit per byte. Fill the final buffer
         // directly instead of invoking a mapping callback per byte.
         bytes = new Uint8Array(binary.length);
@@ -229,14 +239,18 @@
     return `${id.toLowerCase()}-${hash}`;
   }
 
+  function hasVisibilityMask(element) {
+    return !!element.closest?.(hiddenSelector);
+  }
+
   function rendered(element) {
-    return !element.closest(hiddenSelector)
+    return !hasVisibilityMask(element)
       && element.checkVisibility({checkOpacity: true, checkVisibilityCSS: true});
   }
 
   function firstUnmaskedElement(doc, selector) {
     const first = doc.querySelector(selector);
-    if (!first?.closest?.(hiddenSelector)) return first;
+    if (!first || !hasVisibilityMask(first)) return first;
     // A masked stale root can precede the active timeline. Exclude the
     // mask and its descendants without loading all matching roots or
     // requiring a CSS box on the transcript wrapper.
@@ -279,17 +293,17 @@
   // visibility constraints, then require a rendered prose container.
   // Do not use innerText on a boxless wrapper (it can fall back to
   // textContent and include hidden or auxiliary text).
-  function visibleWrapper(element) {
-    if (rendered(element)) return true;
-    if (element.closest(hiddenSelector) ||
-        typeof getComputedStyle !== "function") return false;
-    if (getComputedStyle(element).display !== "contents") return false;
+  function wrapperVisibility(element) {
+    if (rendered(element)) return "rendered";
+    if (hasVisibilityMask(element) ||
+        typeof getComputedStyle !== "function") return null;
+    if (getComputedStyle(element).display !== "contents") return null;
     for (let node = element; node; node = node.parentElement) {
       const style = getComputedStyle(node);
       if (style.display === "none" || style.visibility !== "visible" ||
-          Number(style.opacity) === 0 || style.contentVisibility === "hidden") return false;
+          Number(style.opacity) === 0 || style.contentVisibility === "hidden") return null;
     }
-    return true;
+    return "contents";
   }
 
   function singleSourceId(raw) {
@@ -414,7 +428,7 @@
     return topLevel('[data-markdown-text-style="assistant-message"],.markdown');
   }
 
-  function* visibleProse(element, {role, id, layout}) {
+  function proseCandidates(element, {role, id, layout}) {
     // Select the supported rendered prose containers and exclude details
     // and nested message roles. The host can change these selectors.
     let content;
@@ -429,27 +443,48 @@
         containingMessage(node) === element && !node.parentElement?.closest(".whitespace-pre-wrap,details"))
         : element.querySelector(messageSelector) ? [] : [element];
     }
-    for (const node of content) {
-      if (layout === "legacy" && role === "assistant" && (node.closest("[data-message-author-role]") !== element
-          || node.parentElement.closest(".markdown,details"))) continue;
-      if (rendered(node)) yield node;
-    }
+    return content;
+  }
+
+  function eligibleProse(element, node, role, layout, wrapperRendered) {
+    return !(layout === "legacy" && role === "assistant" && (node.closest("[data-message-author-role]") !== element
+          || node.parentElement.closest(".markdown,details"))) &&
+      ((wrapperRendered && node === element) || rendered(node));
   }
 
   // A history control needs a visibly rendered, attributable anchor,
   // but it does not need to allocate or inspect the message text.
   function hasVisibleMessageAnchor(element) {
     const marker = messageMarker(element);
-    return (marker?.role === "user" || marker?.role === "assistant") &&
-      typeof marker.id === "string" && messagePattern.test(marker.id) &&
-      visibleWrapper(element) && !visibleProse(element, marker).next().done;
+    if ((marker?.role !== "user" && marker?.role !== "assistant") ||
+        typeof marker.id !== "string" || !messagePattern.test(marker.id)) return false;
+    const visibility = wrapperVisibility(element);
+    if (!visibility) return false;
+    for (const node of proseCandidates(element, marker)) {
+      if (eligibleProse(element, node, marker.role, marker.layout, visibility === "rendered")) return true;
+    }
+    return false;
+  }
+
+  function singleTextDescendant(element) {
+    // Short prompts and simple Markdown paragraphs often have exactly
+    // one text node. Bound the shortcut and let the walker handle branches.
+    for (let depth = 0; depth < 4; depth++) {
+      const child = element.firstChild;
+      if (!child || child.nextSibling !== null) return null;
+      if (child.nodeType === 3) return child;
+      if (child.nodeType !== 1) return null;
+      element = child;
+    }
+    return null;
   }
 
   function visibleMessage(element, skipAssistant = false, marker=messageMarker(element)) {
     if (!marker) return null;
     const {role,id,layout}=marker;
     if ((role !== "user" && role !== "assistant") || (skipAssistant && role === "assistant")) return null;
-    if (!visibleWrapper(element)) return null;
+    const visibility = wrapperVisibility(element);
+    if (!visibility) return null;
     if (typeof id !== "string" || !messagePattern.test(id)) return {limited: true};
     if (layout === "timeline") {
       const parent=element.parentElement?.closest(unitSelector);
@@ -460,14 +495,23 @@
     let sourceUnits = 0;
     let sourceNodes = 0;
     let parts = 0;
-    for (const node of visibleProse(element, marker)) {
+    for (const node of proseCandidates(element, marker)) {
+      // Reuse a rendered wrapper check only within this synchronous call.
+      // Boxless wrappers and separate prose nodes still need their own check.
+      if (!eligibleProse(element, node, role, layout, visibility === "rendered")) continue;
       // Guard innerText's allocation for pathological source messages.
       // This conservative preflight can reject a message whose rendered
       // text would be smaller after Chrome hides or collapses source text.
-      const walker = node.ownerDocument.createTreeWalker(node, NodeFilter.SHOW_TEXT);
-      for (let child = walker.nextNode(); child; child = walker.nextNode()) {
-        sourceUnits += child.length;
+      const single = singleTextDescendant(node);
+      if (single) {
+        sourceUnits += single.length;
         if (sourceUnits > maxTextBytes || ++sourceNodes > 8192) return {limited: true};
+      } else {
+        const walker = node.ownerDocument.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+        for (let child = walker.nextNode(); child; child = walker.nextNode()) {
+          sourceUnits += child.length;
+          if (sourceUnits > maxTextBytes || ++sourceNodes > 8192) return {limited: true};
+        }
       }
       const part = node.innerText;
       if (typeof part !== "string") return {limited: true};
@@ -484,6 +528,6 @@
     conversationId, isCanonicalConversationId, capturePreferences, encodedSize, messageWireSize, emptyRequestWireSize, requestWireSize,
     maxFrameBytes, maxLargeFrameBytes, legacyLargeFrameBytes, legacyTextBytes, maxTextBytes, maxMessages, validText, validMessage, revision,fitMessage,largeMessage,largeRequest,extendedMessage,extendedRequest,
     visibleMessage, hasVisibleMessageAnchor, messageSelector, messageMarker, containingMessage,
-    replacementMessageElements,visibleHistoryInventory,firstUnmaskedElement
+    replacementMessageElements,visibleHistoryInventory,firstUnmaskedElement,hasVisibilityMask
   });
 })();

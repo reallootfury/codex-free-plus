@@ -1,6 +1,7 @@
 name: Codex Free Plus native build
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -13,6 +14,11 @@ on:
         default: false
 permissions:
   contents: read
+# PR updates replace obsolete builds. Manual and reusable release runs use a
+# unique group, so they cannot cancel a tagged release or another PR.
+concurrency:
+  group: plus-native-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   source_audit:
     runs-on: ubuntu-24.04
