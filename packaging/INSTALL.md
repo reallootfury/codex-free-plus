@@ -13,6 +13,17 @@ For first-time setup, copy Quickstart from Settings, then run it in Terminal.
 Follow the upstream setup instructions for the native tunnel and connector.
 Stop an existing terminal bridge before starting the managed process.
 
+For an existing source checkout, the macOS manager prefers
+`~/.codex-free/plus-local/mac-settings.json`, then `mac-settings.json` in
+the checkout, then `~/.codex-free/codex.config.json`. Use the actual
+configuration selected in Settings when launching outside the manager. For
+example, from `~/codex-free-plus` with the private macOS configuration:
+
+    ./target/release/codex-free --config "$HOME/.codex-free/plus-local/mac-settings.json" --work-dir "$PWD" --require-authentication
+
+Use an explicit `--port` only if overriding that configuration's development
+port. A missing configuration is not a reason to disable authentication.
+
 From a source checkout, `bash macos-app/build.sh` installs the launcher in
 `~/Applications`. It uses the release executable from the checkout.
 During development use `bash macos-app/build.sh --check` to run the native
@@ -603,7 +614,22 @@ input companions and live preview are no longer included. Development
 port overrides, ordinary file image viewing, browser companion and memory
 remain supported. Stop any older desktop-only process and remove its
 separate ChatGPT connector before using this release. Do not repurpose
-the old profile for a development tunnel.
+the old profile for a development tunnel. The runtime intentionally rejects
+retired profiles without modifying them. After stopping the old desktop
+process and confirming the development configuration is separate, explicitly
+remove the retired file if present (macOS/Linux/WSL):
+
+    rm -f "$HOME/.codex-free/desktop.config.json"
+
+Windows PowerShell:
+
+    Remove-Item -LiteralPath "$HOME\.codex-free\desktop.config.json" -Force -ErrorAction Stop
+
+Do not delete the shared `.codex-free` directory or its credential store:
+these may contain active development authentication, archives and command
+permissions. Retire the old tunnel and any dedicated credential in the
+provider's management interface only after verifying it is not used for
+development.
 
 Release verification runs the packaged development bridge from a temporary
 installation, not the build-tree executable. On a native build host run
