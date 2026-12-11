@@ -1227,7 +1227,7 @@ def build_panel(root, preferences_path=None):
                                      (stop_button, not active or stopping),
                                      (restart_button, not active or stopping or operation_busy or closing),
                                      (command_button, operation_busy or closing),
-                                     (bulk_install_button, active or external_listener or operation_busy or closing)):
+                                     (bulk_install_button, operation_busy or closing)):
                 if button.instate(["disabled"]) != disabled:
                     button.state(["disabled" if disabled else "!disabled"])
             development_port_entry.state(["disabled" if active or operation_busy or closing else "!disabled"])
@@ -1434,7 +1434,7 @@ def build_panel(root, preferences_path=None):
                 page_canvas.yview_moveto(max(0, top-8)/max(1, page_host.winfo_height()))
         root.after_idle(reveal)
 
-    def review_commands(profile="performance"):
+    def review_commands(profile="performance", *, packages_only=False):
         """Local operator action only, with exact reviewed additions and backup."""
         nonlocal operation_busy, last_install_command
         if operation_busy or closing:
@@ -1479,7 +1479,7 @@ def build_panel(root, preferences_path=None):
                 result = merge_config(selected, system, apply=apply, which=lookup,
                                       review=not apply, expected=expected if apply else None,
                                       candidates=candidates)
-                plan = desktop_provision_plan(system, profile, lookup, elevated) if stage == "review" and not read_only else None
+                plan = desktop_provision_plan(system, profile, lookup, elevated) if stage == "review" and (packages_only or not read_only) else None
                 if plan is not None:
                     result["llvm_repair"] = llvm_path_repair()
                 results.put((result, plan, None))
@@ -1518,13 +1518,16 @@ def build_panel(root, preferences_path=None):
                 finish("Configuration selection changed. Review again.")
             else:
                 show_inventory(result, plan)
-                if read_only or manager.active() or external_listener:
-                    finish("Review only — stop the running bridge or resolve the occupied port, then review again to install tools or grant access.")
+                if not packages_only and (read_only or manager.active() or external_listener):
+                    finish("Review only — use Install all missing tools for package-only installation. Stop the relevant bridge before granting access.")
                     select_page("Settings")
                     return
                 if stage == "install":
                     install_output.append("[Fresh PATH verification complete. Review command permissions separately.]\n")
                     flush_install_output()
+                    if packages_only:
+                        finish("Package installation finished. Command permissions unchanged. Restart a running bridge to refresh PATH.")
+                        return
                 repair = result.get("llvm_repair")
                 groups = package_choices(plan) if plan else []
                 rows = [(package, f"{', '.join(names)} — {TOOL_PURPOSES.get(names[0], package)} ({package})")
@@ -1551,11 +1554,14 @@ def build_panel(root, preferences_path=None):
                             status.set(str(exc))
 
                     def install_selection(keys):
-                        if config.get() != selected or manager.active() or external_listener:
+                        if config.get() != selected or (not packages_only and (manager.active() or external_listener)):
                             finish("Configuration or bridge state changed. Review again.")
                             return
                         if not keys:
-                            permission_review(result)
+                            if packages_only:
+                                finish("No packages selected; command permissions unchanged.")
+                            else:
+                                permission_review(result)
                             return
                         try:
                             narrowed = remember_selection(keys)
@@ -1574,10 +1580,16 @@ def build_panel(root, preferences_path=None):
                     show_review("1. Install or repair developer tools",
                         "Uncheck anything you do not want. Related commands share a package. "
                         "Watch the console below. Copy selected setup if administrator authentication is required. "
-                        "Command access is reviewed separately.", rows, install_selection,
+                        "Command access is reviewed separately. "
+                        + ("A bridge is active or its port is occupied. Stopping it first is recommended; installation will not stop it or change its configuration."
+                           if packages_only and (read_only or manager.active() or external_listener) else ""), rows, install_selection,
                         lambda: finish("Command access unchanged."), "Install selected", copy_selection)
                 else:
-                    permission_review(result)
+                    if packages_only:
+                        finish((plan or {}).get("blocked") or
+                               "No supported missing packages to install. Check Next action for manual setup or PATH repair. Command permissions unchanged.")
+                    else:
+                        permission_review(result)
 
         def permission_review(result):
             proposed = result["suggested_additions"]
@@ -1781,7 +1793,7 @@ def build_panel(root, preferences_path=None):
                                 style="Accent.TButton")
     command_button.pack(side="left", padx=(0, 8))
     bulk_install_button = ttk.Button(launch, text="Install all missing tools…",
-                                     command=lambda: review_commands("performance"),
+                                     command=lambda: review_commands("performance", packages_only=True),
                                      style="Accent.TButton")
     bulk_install_button.grid(row=5, column=0, columnspan=3, sticky="w", pady=(8, 0))
     setup_menu = ttk.Menubutton(setup_actions, text="Copy tool setup")

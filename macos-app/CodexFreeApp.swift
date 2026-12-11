@@ -217,8 +217,8 @@ final class BridgeController: ObservableObject {
                 commandReview += plan.packages.isEmpty ? "\nNo mapped packages need installation for the \(profile) profile." : "\nInstallation plan cannot be run safely in the manager. Use Copy tool setup."
                 return
             }
-            guard !active, !externalListener, !maintenanceBusy else {
-                commandReview += "\nStop the running bridge or resolve the occupied port before installing."
+            guard !maintenanceBusy else {
+                commandReview += "\nAnother maintenance operation is running."
                 return
             }
             guard expected != nil || (confirmBulk && profile == "performance" && tools.isEmpty && plan.selected == nil) else {
@@ -233,10 +233,11 @@ final class BridgeController: ObservableObject {
             alert.messageText = confirmBulk ? "Install all supported missing tools?" : "Install reviewed developer tools?"
             alert.informativeText = plan.packages.joined(separator: ", ") + "\n\n" +
                 step.joined(separator: " ") +
-                "\n\nHomebrew may install or update dependencies. This does not grant command permissions."
+                "\n\nHomebrew may install or update dependencies. This does not grant command permissions." +
+                (active || externalListener ? "\n\nA bridge is running or its port is occupied. Stopping it first is recommended. Installing packages will not stop it or change its configuration. Restart it later to refresh PATH." : "")
             alert.addButton(withTitle: "Install")
             alert.addButton(withTitle: "Not now")
-            guard alert.runModal() == .alertFirstButtonReturn, !active, !externalListener,
+            guard alert.runModal() == .alertFirstButtonReturn,
                   !maintenanceBusy, configuration == selected else { return }
             maintenanceBusy = true
             defer { maintenanceBusy = false }
@@ -270,7 +271,7 @@ final class BridgeController: ObservableObject {
                     after.packages.isEmpty else {
                     return (false, "Package manager returned, but fresh PATH discovery is incomplete. Reopen the manager and review again.")
                 }
-                return (true, "Installation complete; command permissions remain unchanged.")
+                return (true, "Installation complete; command permissions remain unchanged. Restart a running bridge to refresh PATH.")
             }.value
             guard self.configuration == selected else {
                 commandReview = installed.1 + " Configuration selection changed; review again."
@@ -974,6 +975,10 @@ struct MainView: View {
                     }
                     Text("Install all reviews every supported missing package in the performance profile. Unsupported commands need manual setup.")
                         .font(.caption).foregroundStyle(.secondary)
+                    if controller.active || controller.externalListener {
+                        Text("Package installation is available with confirmation. Stopping the bridge first is recommended; permission changes remain separate.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     if controller.commandPlan?.selected != nil {
                         Button("Install reviewed package…") { controller.installReviewedTools() }
                             .disabled(controller.installBlocker != nil)
@@ -1040,7 +1045,7 @@ struct MainView: View {
                         }
                         .frame(minHeight: 300, idealHeight: 340)
                     }
-                    Text("Review is read-only and works while a bridge is running. Stop the bridge before installing. Permission updates remain a separate local terminal review via Copy tool setup.")
+                    Text("Review and confirmed package-only installation work while a bridge is running. Stopping first is recommended. Permission updates require a stopped bridge and a separate local terminal review via Copy tool setup.")
                         .font(.caption).foregroundStyle(.secondary)
                 }.padding(6)
             }

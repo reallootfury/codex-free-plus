@@ -552,7 +552,6 @@ struct BrewProvisionPlan: Decodable, Equatable {
 
 func commandBulkInstallBlocker(busy: Bool, running: Bool) -> String? {
     if busy { return "Review or installation in progress." }
-    if running { return "Stop the bridge or resolve the occupied port before installing." }
     return nil
 }
 

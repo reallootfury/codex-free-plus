@@ -248,6 +248,14 @@ class DevelopmentToolsTests(unittest.TestCase):
         self.assertIn("Rustlang.Rustup", plan["steps"][0])
         self.assertNotIn("--accept-package-agreements", plan["steps"][0])
 
+    def test_windows_extra_performance_tools_are_mapped(self):
+        plan = provision_plan("Windows", "performance",
+            lambda name: r"C:\fixture\winget.exe" if name == "winget" else None,
+            selected=["fd", "jq", "ruff", "shellcheck"])
+        self.assertEqual(plan["packages"], ["sharkdp.fd", "jqlang.jq", "astral-sh.ruff", "koalaman.shellcheck"])
+        self.assertFalse(plan["remaining_unmapped"])
+        self.assertEqual(len(plan["steps"]), 4)
+
     def test_provision_profiles_group_shared_packages_and_skip_present(self):
         paths = {"brew": "/opt/homebrew/bin/brew", "git": "/usr/bin/git", "python3": "/usr/bin/python3"}
         essential = provision_plan("Darwin", "essential", paths.get)

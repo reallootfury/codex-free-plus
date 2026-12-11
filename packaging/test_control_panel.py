@@ -544,7 +544,7 @@ class PreferenceTests(unittest.TestCase):
                     self.assertTrue(ui["start_button"].instate(["disabled"]))
                     self.assertTrue(ui["stop_button"].instate(["disabled"]))
                     self.assertFalse(ui["command_button"].instate(["disabled"]))
-                    self.assertTrue(ui["bulk_install_button"].instate(["disabled"]))
+                    self.assertFalse(ui["bulk_install_button"].instate(["disabled"]))
                     with patch("control_panel.desktop_provision_plan", return_value=None), \
                          patch("control_panel.local_lookup", return_value=lambda name: name == "git"):
                         original = config_file.read_bytes()
@@ -567,6 +567,24 @@ class PreferenceTests(unittest.TestCase):
                             self.assertEqual(tuple(str(table.tag_configure(tag, "foreground"))
                                                    for tag in ("ready", "missing", "attention")), expected)
                             self.assertEqual(table.get_children(), item_ids)
+                    from development_tools import desktop_provision_plan
+                    package_plan = desktop_provision_plan("Darwin", "essential",
+                        lambda name: "/opt/homebrew/bin/brew" if name == "brew" else None)
+                    with patch("control_panel.desktop_provision_plan", return_value=package_plan), \
+                         patch("control_panel.llvm_path_repair", return_value=None), \
+                         patch("control_panel.install_desktop_reviewed", return_value=[]) as install:
+                        before = config_file.read_bytes()
+                        ui["bulk_install_button"].invoke()
+                        until(lambda: "ripgrep" in ui["review_rows"])
+                        install.assert_not_called()
+                        self.assertTrue(all(v.get() for v in ui["review_rows"].values()))
+                        ui["review_actions"]["yes"].invoke()
+                        until(lambda: "Package installation finished" in ui["status"].get())
+                        install.assert_called_once()
+                        self.assertEqual(install.call_args.args[0]["packages"], package_plan["packages"])
+                        self.assertEqual(config_file.read_bytes(), before)
+                        self.assertFalse(ui["review_rows"])
+                        self.assertEqual(ui["process_metric"].get(), "External listener")
                     ui["start_button"].invoke()
                     self.assertFalse(manager.active())
                 ui["variables"]["development_port"].set("")
@@ -581,7 +599,7 @@ class PreferenceTests(unittest.TestCase):
                 self.assertEqual(ui["tools_metric"].get(), "42")
                 self.assertEqual(ui["process_metric"].get(), "Active")
                 self.assertFalse(ui["command_button"].instate(["disabled"]))
-                self.assertTrue(ui["bulk_install_button"].instate(["disabled"]))
+                self.assertFalse(ui["bulk_install_button"].instate(["disabled"]))
                 with patch("control_panel.desktop_provision_plan", return_value=None), \
                      patch("control_panel.local_lookup", return_value=lambda name: name == "git"):
                     original = config_file.read_bytes()
