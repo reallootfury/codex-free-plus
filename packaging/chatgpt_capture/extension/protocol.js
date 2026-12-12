@@ -193,11 +193,18 @@
   // valid message exceed its bounded native wire frame.
   // Encode only that rare case, preserving the original revision digest.
   function fitMessage(conversation,message,wireBytes=messageWireSize(message)) {
+    if(emptyRequestWireSize(conversation)+wireBytes<=maxFrameBytes)return message;
+    if(!validText(message.text))return null;
+    return fitValidatedMessage(conversation,message,wireBytes,messageTier(message,wireBytes));
+  }
+
+  // Use only after validating the exact observed body and classifying it.
+  // The worker and native host still validate the delivered frame.
+  function fitValidatedMessage(conversation,message,wireBytes,tier) {
     const overhead=emptyRequestWireSize(conversation);
     if(overhead+wireBytes<=maxFrameBytes)return message;
-    if(!validText(message.text))return null;
-    const frameLimit=extendedMessage(message)?maxLargeFrameBytes:legacyLargeFrameBytes;
-    if(largeMessage(message)&&overhead+wireBytes<=frameLimit)return message;
+    const frameLimit=tier==="extended"?maxLargeFrameBytes:legacyLargeFrameBytes;
+    if(tier!=="ordinary"&&overhead+wireBytes<=frameLimit)return message;
     const bytes=encoding.encode(message.text);
     let text_b64;
     if (typeof bytes.toBase64 === "function") {
@@ -224,6 +231,12 @@
   }
   function largeMessage(message) {return exceedsTextBytes(message,normalTextBytes);}
   function extendedMessage(message) {return exceedsTextBytes(message,legacyTextBytes);}
+  function messageTier(message,wireBytes) {
+    // Exact wire bytes upper-bound the UTF-8 body length. Check the next
+    // raw threshold only when that bound cannot already classify it.
+    if(wireBytes<=normalTextBytes||!largeMessage(message))return "ordinary";
+    return wireBytes>legacyTextBytes&&extendedMessage(message)?"extended":"large";
+  }
   function largeRequest(request,bytes=requestWireSize(request)) {
     // Exact validated JSON wire size bounds each decoded message's UTF-8
     // size (JSON escaping and base64 can only increase it).
@@ -233,10 +246,17 @@
     return bytes>legacyLargeFrameBytes||(bytes>legacyTextBytes&&request.messages.some(extendedMessage));
   }
 
-  async function revision(id, role, text) {
+  async function revisionHash(role, text) {
     const digest = await crypto.subtle.digest("SHA-256", encoding.encode(JSON.stringify([role, text])));
-    const hash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+
+  function revisionFromHash(id, hash) {
     return `${id.toLowerCase()}-${hash}`;
+  }
+
+  async function revision(id, role, text) {
+    return revisionFromHash(id, await revisionHash(role, text));
   }
 
   function hasVisibilityMask(element) {
@@ -531,7 +551,8 @@
 
   globalThis.codexFreeCaptureProtocol = Object.freeze({
     conversationId, isCanonicalConversationId, capturePreferences, encodedSize, messageWireSize, emptyRequestWireSize, requestWireSize,
-    maxFrameBytes, maxLargeFrameBytes, legacyLargeFrameBytes, legacyTextBytes, maxTextBytes, maxMessages, validText, validMessage, revision,fitMessage,largeMessage,largeRequest,extendedMessage,extendedRequest,
+    maxFrameBytes, maxLargeFrameBytes, legacyLargeFrameBytes, legacyTextBytes, maxTextBytes, maxMessages, validText, validMessage,
+    revision, revisionHash, revisionFromHash, fitMessage,fitValidatedMessage,messageTier,largeMessage,largeRequest,extendedMessage,extendedRequest,
     visibleMessage, hasVisibleMessageAnchor, messageSelector, messageMarker, containingMessage,
     replacementMessageElements,visibleHistoryInventory,firstUnmaskedElement,hasVisibilityMask
   });

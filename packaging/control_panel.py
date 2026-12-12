@@ -25,13 +25,15 @@ from managed_bridge import (ManagedBridges, configured_tunnel_fingerprint, port_
 from development_tools import (merge_config, desktop_provision_plan, desktop_failure,
                                install_desktop_reviewed, local_lookup, package_choices,
                                select_package_plan, refresh_windows_path, llvm_path_repair,
-                               repair_llvm_path, stream_install_step, reviewed_inventory_rows, mcp_inventory)
+                               repair_llvm_path, stream_install_step, reviewed_inventory_rows, mcp_inventory,
+                               mcp_editor, MCP_EDITOR_FIELDS, connection_inventory, connection_display_name,
+                               local_connection_key, connection_inspection)
 from functools import lru_cache
 from desktop_style import DesktopStyle, set_scrollbar, update_event_text
 
 # Desktop UI release; independent of the selected bridge and preference schema.
-PANEL_VERSION = "1.3.31"
-PANEL_BUILD = "180"
+PANEL_VERSION = "1.3.33"
+PANEL_BUILD = "181"
 PANEL_IDENTITY = f"v{PANEL_VERSION} · build {PANEL_BUILD}"
 
 class InstallOutput:
@@ -104,6 +106,7 @@ FIELDS = (
     ("lspIdleSeconds", "Language server idle seconds", 0, 300),
     ("maxToolOutputTokens", "Output tokens", 1024, 65536),
 )
+CATALOG_STARTUP = {"Use configuration": None, "At startup": False, "On first use": True}
 
 # Shared semantic roles, not per-widget color overrides.
 PANEL_PALETTES = {
@@ -134,12 +137,13 @@ def inventory_status(row):
 PAGE_INSET, SECTION_GAP, CARD_INSET, SIDEBAR_WIDTH, SIDEBAR_INSET = 24, 16, 16, 224, 12
 PAGE_TITLES = {
     "Workspace": ("Engineering workspace", "Local bridge and resource management"),
-    "Integrations": ("MCP integrations", "Inspect external servers for the selected bridge profile."),
+    "Profiles": ("Bridge connections", "Each connection can back a separate ChatGPT plugin. Click its name to open its workspace."),
+    "Integrations": ("Attached tools", "MCP integrations share their parent bridge's ChatGPT plugin and tunnel. They are not separate connections."),
     "Performance": ("Performance", "Tune the next launch without rewriting your server configuration."),
     "Memory": ("Memory & conversation archive", "Inspect local archive health and connect your browser companion."),
     "Storage": ("Storage & maintenance", "Inspect disk capacity and archive usage without deleting files."),
     "Diagnostics": ("Diagnostics", "Validate effective settings and test local recall."),
-    "Settings": ("Workspace settings", "Manage local paths, appearance and command access."),
+    "Settings": ("Settings", "Manage appearance and command access."),
 }
 
 
@@ -154,11 +158,15 @@ def format_bytes(value):
             return f"{value:.1f} {unit}"
 
 
-def make_overrides(profile, values, adaptive=True, telemetry=False):
+def make_overrides(profile, values, adaptive=True, telemetry=False, catalog_startup="Use configuration"):
     if profile not in (*PRESETS, "custom"):
         raise ValueError("Invalid profile")
     result = {"workloadProfile": profile, "adaptiveWorkers": bool(adaptive),
               "telemetry": bool(telemetry)}
+    if catalog_startup not in CATALOG_STARTUP:
+        raise ValueError("Invalid private MCP startup setting")
+    if (defer := CATALOG_STARTUP[catalog_startup]) is not None:
+        result["deferCatalogStartup"] = defer
     for key, label, low, high in FIELDS:
         n = int(values[key])
         if not low <= n <= high:
@@ -204,7 +212,7 @@ def parse_report(stdout):
                      "tunnelConfigured", "bearerConfigured", "executionMode",
                      "allowedCommands", "readOnlyRootCount", "profile", "scanSlots", "batchJobs",
                      "readJobs", "literalIndexFiles", "repositoryIndexMib",
-                     "adaptiveWorkers", "maxToolOutputTokens")
+                     "adaptiveWorkers", "deferCatalogStartup", "maxToolOutputTokens")
             return {k: value[k] for k in names if k in value}
     raise ValueError("Server did not return a valid configuration report")
 
@@ -423,8 +431,9 @@ def default_preferences(script):
     binary, project = default_workspace(script)
     return {"version": 1, "binary": str(binary), "project": str(project or ""),
             "config": os.environ.get("CODEX_FREE_CONFIG") or str(Path.home() / ".codex-free/codex.config.json"),
-            "appearance": "Light", "page": PAGES[0], "override": False,
+            "appearance": "Light", "page": "Profiles", "override": False,
             "profile": "balanced", "adaptive": True, "telemetry": False,
+            "catalog_startup": "Use configuration",
             "browser": "chrome", "extension_id": "", "development_port": "",
             "server_profiles": {},
             "values": dict(zip((f[0] for f in FIELDS), PRESETS["balanced"]))}
@@ -463,7 +472,8 @@ def validate_preferences(value, defaults):
         if not isinstance(item, str) or len(item) > 4096 or "\0" in item or "\n" in item or "\r" in item:
             raise ValueError("Invalid preference text")
     for key, choices in (("appearance", ("Light", "Dark")), ("page", PAGES),
-                         ("profile", (*PRESETS, "custom")), ("browser", ("chrome", "chromium", "edge"))):
+                         ("profile", (*PRESETS, "custom")), ("browser", ("chrome", "chromium", "edge")),
+                         ("catalog_startup", CATALOG_STARTUP)):
         if result[key] not in choices:
             raise ValueError("Invalid preference selection")
     for key in ("override", "adaptive", "telemetry"):
@@ -544,7 +554,7 @@ class PreferenceStore:
 
 def build_panel(root, preferences_path=None):
     import tkinter as tk
-    from tkinter import ttk, filedialog, messagebox, font
+    from tkinter import ttk, filedialog, messagebox, font, simpledialog
 
     defaults = default_preferences(__file__)
     store = PreferenceStore(preferences_path or Path.home() / ".codex-free/control-panel.json", defaults)
@@ -570,15 +580,20 @@ def build_panel(root, preferences_path=None):
     override = tk.BooleanVar(value=saved["override"])
     adaptive = tk.BooleanVar(value=saved["adaptive"])
     telemetry = tk.BooleanVar(value=saved["telemetry"])
+    catalog_startup = tk.StringVar(value=saved["catalog_startup"])
     browser = tk.StringVar(value=saved["browser"])
     extension_id = tk.StringVar(value=saved["extension_id"])
     development_port_setting = tk.StringVar(value=saved["development_port"])
     server_profiles = dict(saved["server_profiles"])
     server_profile_name = tk.StringVar()
+    selected_server_profile = None
+    switching_profile = False
+    workspace_fields = {key: saved[key] for key in SERVER_PROFILE_FIELDS}
+    selected_profile_label = tk.StringVar(value="Workspace")
     values = {key: tk.StringVar(value=str(saved["values"][key])) for key, *_ in FIELDS}
     variables = dict(binary=binary, project=project, config=config, appearance=appearance,
                      page=page_name, profile=profile, override=override, adaptive=adaptive,
-                     telemetry=telemetry, browser=browser, extension_id=extension_id,
+                     telemetry=telemetry, catalog_startup=catalog_startup, browser=browser, extension_id=extension_id,
                      development_port=development_port_setting)
     status = tk.StringVar(value="Validate the selected bridge before starting.")
     managed = ManagedBridges()
@@ -619,7 +634,31 @@ def build_panel(root, preferences_path=None):
     server_bar = ttk.Frame(content, style="Canvas.TFrame", padding=(PAGE_INSET, 12))
     server_bar.grid(row=0, column=0, sticky="ew")
     server_bar.columnconfigure(0, weight=1)
-    ttk.Label(server_bar, textvariable=managed_status, style="CanvasMuted.TLabel", wraplength=240).grid(row=0, column=0, sticky="w")
+    connection_picker = ttk.Combobox(server_bar, state="readonly", width=22,
+                                     values=("Default workspace", *(f"Saved: {name}" for name in sorted(server_profiles))))
+    connection_picker.current(0)
+    connection_picker.grid(row=0, column=0, sticky="w")
+    def choose_connection(_event=None):
+        # Use the index so a saved profile named Workspace is not confused
+        # with the original workspace.
+        index = connection_picker.current()
+        names = sorted(server_profiles)
+        if index == 0:
+            change_server_profile("workspace")
+        elif 0 < index <= len(names):
+            server_profile_name.set(names[index - 1])
+            change_server_profile("load")
+        refresh_connection_picker()
+    def refresh_connection_picker():
+        names = sorted(server_profiles)
+        choices = ("Default workspace", *(f"Saved: {name}" for name in names))
+        if tuple(connection_picker.cget("values")) != choices:
+            connection_picker.configure(values=choices)
+        index = names.index(selected_server_profile) + 1 if selected_server_profile in names else 0
+        if connection_picker.current() != index:
+            connection_picker.current(index)
+    connection_picker.bind("<<ComboboxSelected>>", choose_connection)
+    ttk.Label(server_bar, textvariable=managed_status, style="CanvasMuted.TLabel", wraplength=240).grid(row=1, column=0, sticky="w")
     server_actions = ttk.Frame(server_bar, style="Canvas.TFrame")
     server_actions.grid(row=0, column=1, sticky="e", padx=(10, 0))
     # One shared scroll viewport, not one canvas per page. Persistent chrome
@@ -726,6 +765,8 @@ def build_panel(root, preferences_path=None):
         if shown_page == name:
             return
         if shown_page is not None:
+            if shown_page == "Profiles":
+                tunnel_key.set("")
             pages[shown_page].grid_remove()
             nav[shown_page].configure(style="Nav.TButton")
             nav[shown_page].configure(image=design.icon(shown_page,"nav"))
@@ -740,9 +781,13 @@ def build_panel(root, preferences_path=None):
         schedule_fit()
         if name == "Workspace":
             refresh_events()
+        elif name == "Integrations":
+            root.after_idle(lambda: refresh_connections() if shown_page == "Integrations" and not closing and not integration_busy else None)
+        elif name == "Profiles":
+            root.after_idle(lambda: refresh_connections() if shown_page == "Profiles" and not closing and not integration_busy else None)
 
     for index, name in enumerate(PAGES, 1):
-        nav[name] = ttk.Button(sidebar, text=f"  {name}", compound="left", style="Nav.TButton",
+        nav[name] = ttk.Button(sidebar, text=f"  { {'Profiles': 'Connections', 'Integrations': 'Attached tools'}.get(name, name)}", compound="left", style="Nav.TButton",
                                command=lambda n=name: select_page(n))
         nav[name].pack(fill="x", pady=2)
         root.bind(f"<Alt-Key-{index}>", lambda event, n=name: select_page(n))
@@ -751,11 +796,16 @@ def build_panel(root, preferences_path=None):
     ttk.Label(sidebar, textvariable=managed_status, style="SideMuted.TLabel",
               wraplength=SIDEBAR_WIDTH - 2 * SIDEBAR_INSET).pack(anchor="w", pady=(0, 8))
 
-    def group(parent, row, title):
+    def group(parent, row, title, *, title_action=None, title_enabled=True):
         panel = ttk.Frame(parent, style="Card.TFrame", padding=CARD_INSET)
         panel.grid(row=row, column=0, sticky="ew", pady=(0, SECTION_GAP))
         panel.columnconfigure(1, weight=1)
-        ttk.Label(panel, text=title, style="Section.TLabel").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        if title_action is None:
+            heading = ttk.Label(panel, text=title, style="Section.TLabel")
+        else:
+            heading = ttk.Button(panel, text=title, style="ConnectionTitle.TButton",
+                                 command=title_action, state="normal" if title_enabled else "disabled")
+        heading.grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
         ttk.Frame(panel, height=4).grid(row=1, column=0, columnspan=3, sticky="ew")
         return panel
 
@@ -774,16 +824,16 @@ def build_panel(root, preferences_path=None):
     metric_pair(workspace, 2, ("Managed process", process_metric), ("Tools reported by bridge", tools_metric))
     overview = group(workspace, 3, "Selected workspace")
     ttk.Label(overview, textvariable=project, wraplength=510, justify="left").grid(row=2, column=0, columnspan=3, sticky="w")
-    ttk.Button(overview, text="Workspace settings", command=lambda: select_page("Settings")).grid(row=3, column=0, sticky="w", pady=(12, 0))
-    ttk.Button(overview, text="Roblox & MCP integrations", command=lambda: select_page("Integrations")).grid(row=3, column=1, columnspan=2, sticky="w", pady=(12, 0))
+    ttk.Button(overview, text="Workspace & profiles", command=lambda: select_page("Profiles")).grid(row=3, column=0, sticky="w", pady=(12, 0))
+    ttk.Button(overview, text="Manage attached tools", command=lambda: select_page("Integrations")).grid(row=3, column=1, columnspan=2, sticky="w", pady=(12, 0))
     running_profiles = tk.StringVar()
     running_profiles_label = ttk.Label(overview, textvariable=running_profiles, wraplength=510, justify="left")
     running_profiles_label.grid(row=4, column=0, columnspan=3, sticky="w", pady=(12, 0))
     running_profiles_label.grid_remove()
-    integration_selection = group(pages["Integrations"], 2, "Selected bridge profile")
+    integration_selection = group(pages["Integrations"], 2, "Parent connection")
     ttk.Label(integration_selection, textvariable=config, wraplength=510, justify="left").grid(
         row=2, column=0, columnspan=3, sticky="w")
-    ttk.Label(integration_selection, text="Saved server profile").grid(row=3, column=0, sticky="w", pady=(8, 0))
+    ttk.Label(integration_selection, textvariable=selected_profile_label).grid(row=3, column=0, sticky="w", pady=(8, 0))
     integration_profile_combo = ttk.Combobox(integration_selection, textvariable=server_profile_name,
                                             values=tuple(sorted(server_profiles)), state="readonly")
     integration_profile_combo.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(6, 0))
@@ -794,24 +844,75 @@ def build_panel(root, preferences_path=None):
     integration_load_button = ttk.Button(integration_selection, text="Load & inspect",
                                          command=load_integration_profile)
     integration_load_button.grid(row=4, column=2, sticky="w", padx=(8, 0), pady=(6, 0))
-    ttk.Label(integration_selection, text="Load a saved Roblox profile to inspect its configuration automatically. "
-              "Selecting a profile does not start or stop any server.", style="Muted.TLabel",
+    ttk.Label(integration_selection, text="All tools below belong to this connection. "
+              "Switching the parent does not start or stop any server.", style="Muted.TLabel",
               wraplength=510, justify="left").grid(row=5, column=0, columnspan=3, sticky="w", pady=(8, 0))
-    ttk.Button(integration_selection, text="Manage profiles", command=lambda: select_page("Settings")).grid(
-        row=6, column=0, columnspan=3, sticky="w", pady=(8, 0))
-    integration_group = group(pages["Integrations"], 3, "External MCP integrations")
+    manage_profiles_button = ttk.Button(integration_selection, text="Manage connections", command=lambda: select_page("Profiles"))
+    manage_profiles_button.grid(row=6, column=0, sticky="w", pady=(8, 0))
+    def load_workspace_and_inspect():
+        if not integration_busy and change_server_profile("workspace"):
+            inspect_integrations()
+    integration_workspace_button = ttk.Button(integration_selection, text="Select workspace & inspect",
+                                              command=load_workspace_and_inspect)
+    integration_workspace_button.grid(row=6, column=1, columnspan=2, sticky="e", pady=(8, 0))
+    integration_group = group(pages["Integrations"], 3, "Tools attached to the selected connection")
+    integration_overview_status = tk.StringVar(value="Inspect all local bridge connections to discover external MCP servers.")
+    # The optional overview lists possible parent bridges, not additional tools.
+    overview_group = group(pages["Integrations"], 6, "Other local bridge connections")
+    overview_visible = tk.BooleanVar(value=False)
+    overview_body = ttk.Frame(overview_group, style="Card.TFrame")
+    overview_body.columnconfigure(0, weight=1)
+    def toggle_overview():
+        if overview_visible.get():
+            overview_body.grid(row=3, column=0, columnspan=3, sticky="ew")
+            if not integration_busy:
+                refresh_connections()
+        else:
+            overview_body.grid_remove()
+        schedule_fit()
+    ttk.Checkbutton(overview_group, text="Show possible parent connections", variable=overview_visible,
+                    command=toggle_overview).grid(row=2, column=0, columnspan=3, sticky="w")
+    ttk.Label(overview_body, textvariable=integration_overview_status, style="Muted.TLabel",
+              wraplength=510, justify="left").grid(row=0, column=0, sticky="w")
+    integration_overview = ttk.Treeview(overview_body, columns=("connection", "count", "servers"), show="headings", height=4)
+    for column, label, width in (("connection", "Connection", 160), ("count", "External", 70), ("servers", "MCP servers", 230)):
+        integration_overview.heading(column, text=label)
+        integration_overview.column(column, width=width, minwidth=55, stretch=column != "count")
+    integration_overview.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+    overview_scroll = ttk.Scrollbar(overview_body, orient="vertical", command=integration_overview.yview)
+    overview_scroll.grid(row=1, column=1, sticky="ns", pady=(6, 0))
+    integration_overview.configure(yscrollcommand=overview_scroll.set)
+    integration_overview_signature = None
+    def render_integration_overview(rows, labels, workspace_path):
+        nonlocal integration_overview_signature
+        values = []
+        for row in rows:
+            name = connection_display_name(row, labels.get(row["path"]) or
+                                           ("Codex-Free-Plus" if row["path"] == workspace_path and not row["integrations"] else None))
+            summary = ", ".join(row["integrations"]) or "No external MCP servers"
+            if row["total"] > len(row["integrations"]):
+                summary += f' (+{row["total"] - len(row["integrations"])} more)'
+            values.append((name, str(row["total"]) if row["readable"] else "-", summary if row["readable"] else "Configuration unavailable"))
+        if values != integration_overview_signature:
+            integration_overview.delete(*integration_overview.get_children())
+            for value in values:
+                integration_overview.insert("", "end", values=value)
+            integration_overview_signature = values
+        integration_overview_status.set(f'{len(rows)} local configurations; {sum(row["total"] for row in rows)} configured external servers. Not a live connectivity check.')
+    integration_overview_button = ttk.Button(overview_body, text="Refresh connection list", command=lambda: refresh_connections())
+    integration_overview_button.grid(row=2, column=0, sticky="w", pady=8)
     integration_status = tk.StringVar(value="Inspect the selected configuration on demand.")
     ttk.Label(integration_group, textvariable=integration_status, style="Muted.TLabel",
-              wraplength=510, justify="left").grid(row=2, column=0, columnspan=3, sticky="w")
+              wraplength=510, justify="left").grid(row=8, column=0, columnspan=3, sticky="w")
     integration_rows = ttk.Treeview(integration_group, columns=("name", "state", "transport", "mode"),
                                     show="headings", height=7)
     for column, label, width in (("name", "Integration", 146), ("state", "State", 86),
                                  ("transport", "Transport", 86), ("mode", "Exposure", 88)):
         integration_rows.heading(column, text=label)
         integration_rows.column(column, width=width, minwidth=65, stretch=True)
-    integration_rows.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+    integration_rows.grid(row=10, column=0, columnspan=3, sticky="ew", pady=(8, 0))
     integration_scroll = ttk.Scrollbar(integration_group, orient="vertical", command=integration_rows.yview)
-    integration_scroll.grid(row=4, column=3, sticky="ns", pady=(8, 0))
+    integration_scroll.grid(row=10, column=3, sticky="ns", pady=(8, 0))
     integration_rows.configure(yscrollcommand=integration_scroll.set)
     integration_generation = 0
     integration_busy = False
@@ -821,6 +922,24 @@ def build_panel(root, preferences_path=None):
         integration_generation += 1
         integration_rows.delete(*integration_rows.get_children())
         integration_status.set("Configuration changed. Inspect again.")
+
+    def display_integrations(report):
+        integration_rows.delete(*integration_rows.get_children())
+        if report["issue"] is not None:
+            integration_status.set("Could not inspect the selected integration configuration.")
+            return
+        names = report.get("names", [])
+        editor_combo.configure(values=tuple(name for name in names if name is not None))
+        for entry in report["rows"]:
+            name = names[entry["index"] - 1] if entry["index"] <= len(names) else None
+            label = name or entry.get("preset") or f'Entry {entry["index"]}'
+            enabled = entry["enabled"]
+            state = "Invalid" if entry["issue"] or enabled is None else "Enabled" if enabled else "Disabled"
+            integration_rows.insert("", "end", values=(label, state, entry["transport"], entry["exposure"]),
+                                    tags=("editable",) if name else ())
+        integration_status.set("No explicit MCP entries in this configuration. Select the bridge profile that owns the integration."
+                               if report["total"] == 0 else
+                               f'Showing {len(report["rows"])} of {report["total"]} configured entries. Live connectivity is not checked.')
 
     def inspect_integrations():
         nonlocal integration_busy, integration_timer
@@ -834,7 +953,7 @@ def build_panel(root, preferences_path=None):
         results = queue.Queue(maxsize=1)
         def worker():
             try:
-                report = mcp_inventory(selected)
+                report = mcp_inventory(selected, local_names=True)
             except (OSError, ValueError, RuntimeError):
                 report = {"issue": True}
             results.put(report)
@@ -851,36 +970,185 @@ def build_panel(root, preferences_path=None):
             refresh_server_controls()
             if generation != integration_generation:
                 return
-            integration_rows.delete(*integration_rows.get_children())
-            if report["issue"] is not None:
-                integration_status.set("Could not inspect the selected integration configuration.")
-                return
-            for entry in report["rows"]:
-                label = entry.get("preset") or f'Entry {entry["index"]}'
-                enabled = entry["enabled"]
-                state = "Invalid" if entry["issue"] or enabled is None else "Enabled" if enabled else "Disabled"
-                integration_rows.insert("", "end", values=(label, state, entry["transport"], entry["exposure"]))
-            integration_status.set(f'Showing {len(report["rows"])} of {report["total"]} configured entries. Live connectivity is not checked.')
+            display_integrations(report)
         threading.Thread(target=worker, daemon=True).start()
         integration_timer = root.after(100, poll)
 
-    integration_button = ttk.Button(integration_group, text="Inspect configurations", command=inspect_integrations)
-    integration_button.grid(row=3, column=0, sticky="w", pady=(8, 0))
+    integration_button = ttk.Button(integration_group, text="Refresh attached tools", command=inspect_integrations)
+    integration_button.grid(row=9, column=0, sticky="w", pady=(8, 0))
     traces.append((config, config.trace_add("write", invalidate_integrations)))
-    roblox_group = group(pages["Integrations"], 4, "Roblox Studio")
-    ttk.Label(roblox_group, text="Open Roblox Studio and enable its MCP server on the host. "
-              "The Roblox_Studio configuration entry identifies the known preset. "
-              "Use the StudioMCP executable for your installed Studio version. "
-              "Restart the relevant bridge after configuration changes.",
+    roblox_group = group(pages["Integrations"], 4, "Add an attached tool")
+    ttk.Label(roblox_group, text="Choose a local executable, a remote HTTP endpoint, or an application-specific preset. "
+              "Enter a name for custom servers. Existing ChatGPT plugins are not automatically imported; select their bridge configuration. "
+              "For Roblox, enable Studio as MCP server on the native host.",
               wraplength=510, justify="left").grid(row=2, column=0, columnspan=3, sticky="w")
-    ttk.Button(roblox_group, text="Workspace settings", command=lambda: select_page("Settings")).grid(
+    ttk.Button(roblox_group, text="Connections", command=lambda: select_page("Profiles")).grid(
         row=3, column=0, sticky="w", pady=(8, 0))
+    editor_group = group(pages["Integrations"], 5, "Edit an attached tool")
+    editor_name = tk.StringVar()
+    editor_status = tk.StringVar(value="Enter a new name or list existing entries, then load the form.")
+    editor_fields = {key: tk.StringVar() for key in MCP_EDITOR_FIELDS}
+    editor_fields["transport"].set("stdio")
+    editor_fields["mode"].set("direct")
+    editor_fields["disabled"].set("false")
+    editor_loaded = None
+    ttk.Label(editor_group, text="Integration name").grid(row=2, column=0, sticky="w")
+    editor_combo = ttk.Combobox(editor_group, textvariable=editor_name)
+    editor_combo.grid(row=2, column=1, columnspan=2, sticky="ew", pady=4)
+    editor_controls = [editor_combo]
+    editor_buttons = {}
+    def editor_request(action, preset=False):
+        nonlocal integration_busy, integration_timer, editor_loaded
+        if integration_busy or operation_busy or closing:
+            return
+        selected, name, generation = config.get(), editor_name.get(), integration_generation
+        request = {"action": action, "name": name}
+        if preset:
+            request["preset"] = preset
+        if action in ("save", "remove"):
+            if not editor_loaded or editor_loaded[:2] != (selected, name):
+                editor_status.set("Load this entry before saving or removing it.")
+                return
+            request["revision"] = editor_loaded[2]
+            if action == "save":
+                request["fields"] = {key: var.get() for key, var in editor_fields.items()}
+            if len(json.dumps(request, ensure_ascii=False).encode("utf-8")) > 1024:
+                editor_status.set("Form exceeds the 1 KiB editor request limit; use the configuration file for large entries.")
+                return
+            if not messagebox.askyesno("Apply MCP change?", "Change this selected configuration? Only trust servers you intend to run. A backup is retained. Restart this bridge and refresh client tools afterward. No server is started now.", parent=root):
+                return
+        integration_busy = True
+        integration_button.state(["disabled"])
+        refresh_server_controls()
+        for widget in editor_controls:
+            widget.state(["disabled"])
+        editor_status.set("Reading local configuration…" if action in ("list", "load") else "Saving local configuration…")
+        results = queue.Queue(maxsize=1)
+        def worker():
+            try:
+                results.put(mcp_editor(selected, request))
+            except (OSError, ValueError, RuntimeError, TypeError, AttributeError):
+                results.put(None)
+        def poll_editor():
+            nonlocal integration_busy, integration_timer, editor_loaded
+            integration_timer = None
+            try:
+                result = results.get_nowait()
+            except queue.Empty:
+                integration_timer = root.after(50, poll_editor)
+                return
+            integration_busy = False
+            integration_button.state(["!disabled"])
+            for widget in editor_controls:
+                widget.state(["!disabled"])
+            refresh_server_controls()
+            if generation != integration_generation or selected != config.get():
+                editor_loaded = None
+                return
+            if result is None:
+                editor_loaded = None
+                editor_status.set("Operation failed. Check the fields, permissions and selected file, or reload after a change.")
+            elif action == "list":
+                editor_combo.configure(values=result["names"])
+                editor_status.set(f'{len(result["names"])} of {result["total"]} explicit entries. Select a name and load it.')
+            elif action == "load":
+                for key, value in result["fields"].items():
+                    editor_fields[key].set(value)
+                editor_loaded = (selected, name, result["revision"])
+                editor_status.set(("Existing entry loaded. " if result["exists"] else "New entry ready. ") + ("Additional protected settings will be preserved. " if result["protected"] else "") + "Review fields, then save.")
+            else:
+                editor_loaded = None
+                editor_status.set("No changes. No restart or backup needed." if result.get("unchanged") else
+                                  "Saved with backup. Restart the selected bridge and refresh client tools when ready.")
+                editor_combo.configure(values=())
+                display_integrations(result["inventory"])
+        threading.Thread(target=worker, daemon=True).start()
+        integration_timer = root.after(50, poll_editor)
+
+    def roblox_preset():
+        if platform.system() == "Linux":
+            editor_status.set("Roblox Studio runs on the Windows/macOS host. Select its native bridge, not WSL/Linux.")
+            return
+        editor_name.set("Roblox_Studio")
+        editor_request("load", preset=True)
+
+    setup_choice = tk.StringVar(value="Custom local (stdio)")
+    setup_picker = ttk.Combobox(roblox_group, textvariable=setup_choice, state="readonly",
+                               values=("Custom local (stdio)", "Custom remote (HTTP)", "Roblox Studio",
+                                       "GitHub (read-only HTTP)", "Playwright (isolated browser)"))
+    setup_picker.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+    def load_setup():
+        choice = setup_choice.get()
+        if choice == "Roblox Studio":
+            roblox_preset()
+        elif choice == "GitHub (read-only HTTP)":
+            editor_name.set("GitHub")
+            editor_request("load", preset="github")
+        elif choice == "Playwright (isolated browser)":
+            editor_name.set("Playwright")
+            editor_request("load", preset="playwright")
+        else:
+            editor_request("load", preset="http" if choice == "Custom remote (HTTP)" else False)
+    ttk.Button(roblox_group, text="Load setup", command=load_setup).grid(
+        row=4, column=2, sticky="w", padx=(8, 0), pady=(8, 0))
+    ttk.Label(roblox_group, text="GitHub and Playwright are disabled draft templates until explicitly enabled. Set up dependencies and credential references before launching.",
+              style="Muted.TLabel", wraplength=510, justify="left").grid(row=5, column=0, columnspan=3, sticky="w", pady=6)
+
+    def edit_selected_integration(_event=None):
+        selection = integration_rows.selection()
+        if selection and "editable" in integration_rows.item(selection[0], "tags") and not integration_busy:
+            editor_name.set(integration_rows.item(selection[0], "values")[0])
+            editor_request("load")
+
+    integration_rows.bind("<Double-1>", edit_selected_integration)
+    integration_rows.bind("<Return>", edit_selected_integration)
+    ttk.Button(integration_group, text="Edit selected", command=edit_selected_integration).grid(
+        row=3, column=1, sticky="w", padx=(8, 0), pady=(8, 0))
+
+    for column, (label, callback) in enumerate((("List entries", lambda: editor_request("list")),
+                                                 ("Load / new", lambda: editor_request("load")),
+                                                 ("Roblox preset", roblox_preset))):
+        widget = ttk.Button(editor_group, text=label, command=callback)
+        widget.grid(row=3, column=column, sticky="w", pady=6)
+        editor_controls.append(widget)
+        editor_buttons[label] = widget
+    editor_labels = (("transport", "Transport", ("stdio", "http")), ("command", "Executable", None),
+                     ("args", "Arguments (JSON array)", None), ("cwd", "Working directory", None),
+                     ("url", "HTTP endpoint", None), ("bearerTokenEnvVar", "Token environment variable", None),
+                     ("mode", "Exposure", ("direct", "gateway", "catalog")),
+                     ("disabled", "Disabled", ("false", "true")), ("tools", "Allowed tools (JSON array)", None),
+                     ("startupTimeoutSec", "Startup timeout (s)", None), ("toolTimeoutSec", "Tool timeout (s)", None))
+    for row, (key, label, choices) in enumerate(editor_labels, 4):
+        ttk.Label(editor_group, text=label).grid(row=row, column=0, sticky="w", pady=3)
+        widget = (ttk.Combobox(editor_group, textvariable=editor_fields[key], values=choices, state="readonly") if choices
+                  else ttk.Entry(editor_group, textvariable=editor_fields[key]))
+        widget.grid(row=row, column=1, columnspan=2, sticky="ew", pady=3)
+        editor_controls.append(widget)
+    ttk.Label(editor_group, text="Local details only. Do not enter literal passwords or tokens. Existing environment/header settings are preserved. Leave optional fields blank for defaults. No connection is launched by saving.",
+              style="Muted.TLabel", wraplength=510, justify="left").grid(row=15, column=0, columnspan=3, sticky="w", pady=8)
+    for column, (label, action) in enumerate((("Review & save", "save"), ("Remove entry", "remove"))):
+        widget = ttk.Button(editor_group, text=label, command=lambda a=action: editor_request(a))
+        widget.grid(row=16, column=column, sticky="w", pady=4)
+        editor_controls.append(widget)
+        editor_buttons[label] = widget
+    ttk.Label(editor_group, textvariable=editor_status, wraplength=510, justify="left").grid(row=17, column=0, columnspan=3, sticky="w", pady=6)
+    def reset_editor(*_):
+        nonlocal editor_loaded
+        editor_loaded = None
+        editor_name.set("")
+        editor_combo.configure(values=())
+        for var in editor_fields.values():
+            var.set("")
+        editor_status.set("Configuration changed. Load an entry from this profile.")
+    traces.append((config, config.trace_add("write", reset_editor)))
     settings = pages["Settings"]
     appearance_group = group(settings, 2, "Appearance")
     ttk.Label(appearance_group, text="Theme").grid(row=2, column=0, sticky="w")
     ttk.Combobox(appearance_group, width=17, values=("Light", "Dark"),
                  textvariable=appearance, state="readonly").grid(row=2, column=1, sticky="w", padx=12)
-    locations = group(settings, 3, "Bridge configuration")
+    ttk.Button(appearance_group, text="Manage workspace and profiles", command=lambda: select_page("Profiles")).grid(
+        row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
+    locations = group(pages["Profiles"], 3, "Bridge configuration")
     for row, (label, var, directory) in enumerate(
         (("Server binary", binary, False), ("Workspace", project, True), ("Configuration", config, False)), 2
     ):
@@ -909,6 +1177,340 @@ def build_panel(root, preferences_path=None):
         profile_buttons.append(button)
     ttk.Label(locations, text="Load a profile to control its server. Other managed profiles keep running. Each needs a separate configuration, listener and tunnel.",
               style="Muted.TLabel", wraplength=510, justify="left").grid(row=10,column=0,columnspan=3,sticky="w",pady=(4,8))
+    ttk.Label(locations, textvariable=selected_profile_label).grid(row=11, column=0, sticky="w")
+    workspace_button = ttk.Button(locations, text="Select workspace", command=lambda: change_server_profile("workspace"))
+    workspace_button.grid(row=11, column=1, sticky="w")
+    ttk.Label(locations, text="Workspace preferences save automatically. To update a named profile, use Save current profile.",
+              style="Muted.TLabel", wraplength=510, justify="left").grid(row=12, column=0, columnspan=3, sticky="w", pady=(8, 0))
+    tunnel_group = group(pages["Profiles"], 4, "Native tunnel setup")
+    advanced_visible = tk.BooleanVar(value=False)
+    def toggle_connection_settings():
+        if advanced_visible.get():
+            locations.grid()
+            tunnel_group.grid()
+        else:
+            locations.grid_remove()
+            tunnel_group.grid_remove()
+            tunnel_key.set("")
+        schedule_fit()
+    ttk.Checkbutton(pages["Profiles"], text="Show advanced connection settings",
+                    variable=advanced_visible, command=toggle_connection_settings).grid(
+        row=2, column=0, sticky="w", pady=(0, SECTION_GAP))
+    locations.grid_remove()
+    tunnel_group.grid_remove()
+    tunnel_id, tunnel_key, tunnel_ref = (tk.StringVar() for _ in range(3))
+    tunnel_legacy = tk.BooleanVar(value=False)
+    tunnel_status = tk.StringVar(value="Load the selected configuration before setup.")
+    tunnel_loaded = None
+    ttk.Label(tunnel_group, textvariable=selected_profile_label, style="Section.TLabel").grid(row=2, column=0, columnspan=2, sticky="w")
+    ttk.Label(tunnel_group, textvariable=config, style="Muted.TLabel", wraplength=510, justify="left").grid(row=3, column=0, columnspan=3, sticky="w")
+    ttk.Separator(tunnel_group).grid(row=4, column=0, columnspan=3, sticky="ew", pady=9)
+    ttk.Label(tunnel_group, text="1. Tunnel", style="Section.TLabel").grid(row=5, column=0, columnspan=3, sticky="w")
+    ttk.Label(tunnel_group, text="Tunnel ID", style="Muted.TLabel").grid(row=7, column=0, columnspan=3, sticky="w", pady=(6, 2))
+    ttk.Entry(tunnel_group, textvariable=tunnel_id).grid(row=8, column=0, columnspan=3, sticky="ew")
+    ttk.Separator(tunnel_group).grid(row=9, column=0, columnspan=3, sticky="ew", pady=9)
+    ttk.Label(tunnel_group, text="2. Runtime authentication", style="Section.TLabel").grid(row=10, column=0, columnspan=3, sticky="w")
+    ttk.Label(tunnel_group, text="Use a runtime key with Tunnels Read + Use. Do not paste credentials into ChatGPT.",
+              style="Muted.TLabel", wraplength=510, justify="left").grid(row=11, column=0, columnspan=3, sticky="w")
+    for row, (label, var) in ((13, ("New runtime API key (optional)", tunnel_key)), (15, ("Credential reference", tunnel_ref))):
+        ttk.Label(tunnel_group, text=label, style="Muted.TLabel").grid(row=row, column=0, columnspan=3, sticky="w", pady=(6, 2))
+        ttk.Entry(tunnel_group, textvariable=var, show="*" if var is tunnel_key else "").grid(
+            row=row+1, column=0, columnspan=3, sticky="ew")
+    ttk.Label(tunnel_group, text="Leave the new key blank to reuse env:NAME / file:absolute-path. Existing keys stay hidden.",
+              style="Muted.TLabel", wraplength=510, justify="left").grid(row=17, column=0, columnspan=3, sticky="w")
+    ttk.Checkbutton(tunnel_group, text="Replace legacy HTTP API key authentication with native tunnel",
+                    variable=tunnel_legacy).grid(row=18, column=0, columnspan=3, sticky="w", pady=6)
+    ttk.Separator(tunnel_group).grid(row=19, column=0, columnspan=3, sticky="ew", pady=9)
+    ttk.Label(tunnel_group, text="3. Review and connect", style="Section.TLabel").grid(row=20, column=0, columnspan=3, sticky="w")
+    def clear_tunnel(*_):
+        nonlocal tunnel_loaded
+        tunnel_loaded = None
+        tunnel_id.set(""); tunnel_key.set(""); tunnel_ref.set(""); tunnel_legacy.set(False)
+        tunnel_status.set("Configuration changed. Load its tunnel settings.")
+    traces.append((config, config.trace_add("write", clear_tunnel)))
+
+    def tunnel_request(action):
+        nonlocal tunnel_loaded, integration_busy, integration_timer
+        if integration_busy or operation_busy or closing:
+            return
+        selected, generation = config.get(), integration_generation
+        request = {"action": action}
+        if action == "tunnel-save":
+            if not tunnel_loaded or tunnel_loaded[0] != selected:
+                tunnel_status.set("Load the selected configuration before saving.")
+                return
+            request.update(revision=tunnel_loaded[1], tunnelId=tunnel_id.get(), apiKeyRef=tunnel_ref.get(),
+                           key=tunnel_key.get(), removeLegacy=tunnel_legacy.get())
+            if len(json.dumps(request, ensure_ascii=False).encode("utf-8")) > 1024:
+                tunnel_status.set("Setup exceeds the 1 KiB input limit. Use a shorter reference or Terminal quickstart.")
+                return
+            if not messagebox.askyesno("Save native tunnel configuration?",
+                    "Store a new key in a separate private local file or reuse a reference? Existing credential files are not replaced. Changes take effect after restarting this bridge; no server will be started or stopped.", parent=root):
+                return
+        tunnel_key.set("")
+        integration_busy = True
+        integration_button.state(["disabled"])
+        for widget in tunnel_buttons:
+            widget.state(["disabled"])
+        refresh_server_controls()
+        tunnel_status.set("Working with local tunnel settings...")
+        results = queue.Queue(maxsize=1)
+        def worker():
+            try:
+                results.put(mcp_editor(selected, request))
+            except (OSError, ValueError, RuntimeError, TypeError, AttributeError, subprocess.SubprocessError):
+                results.put(None)
+        def poll_tunnel():
+            nonlocal tunnel_loaded, integration_busy, integration_timer
+            integration_timer = None
+            try:
+                result = results.get_nowait()
+            except queue.Empty:
+                integration_timer = root.after(50, poll_tunnel)
+                return
+            integration_busy = False
+            integration_button.state(["!disabled"])
+            for widget in tunnel_buttons:
+                widget.state(["!disabled"])
+            refresh_server_controls()
+            if generation != integration_generation or selected != config.get():
+                return
+            if result is None:
+                tunnel_loaded = None
+                tunnel_status.set("Setup failed. Check the path, tunnel ID, key/reference and legacy authentication option; reload before retrying.")
+            elif action == "tunnel-load":
+                fields = result["fields"]
+                tunnel_loaded = (selected, result["revision"])
+                tunnel_id.set(fields["tunnelId"]); tunnel_ref.set(fields["apiKeyRef"]); tunnel_legacy.set(False)
+                tunnel_status.set("Legacy HTTP authentication detected. Explicitly approve conversion." if fields["legacy"] == "true"
+                                  else "Settings loaded. Enter a new key or reuse a credential reference.")
+            else:
+                tunnel_loaded = None
+                tunnel_ref.set(""); tunnel_legacy.set(False)
+                invalidate_integrations()
+                tunnel_status.set("Saved locally. Load to view the credential reference. Restart only this bridge when ready.")
+                refresh_connections()
+        threading.Thread(target=worker, daemon=True).start()
+        integration_timer = root.after(50, poll_tunnel)
+    tunnel_buttons = []
+    for column, (label, action) in enumerate((("Load tunnel settings", "tunnel-load"), ("Review & save tunnel", "tunnel-save"))):
+        button = ttk.Button(tunnel_group, text=label, command=lambda a=action: tunnel_request(a))
+        button.grid(row=2 if action == "tunnel-load" else 22, column=2 if action == "tunnel-load" else 0, sticky="e" if action == "tunnel-load" else "w", pady=6)
+        tunnel_buttons.append(button)
+    ttk.Label(tunnel_group, textvariable=tunnel_status, style="Muted.TLabel", wraplength=510, justify="left").grid(
+        row=21, column=0, columnspan=3, sticky="w")
+    def open_setup_page(url):
+        import webbrowser
+        webbrowser.open(url)
+    for row, column, label, url in (
+            (6, 0, "Create or manage tunnel", "https://platform.openai.com/settings/organization/tunnels"),
+            (12, 0, "Create runtime key", "https://platform.openai.com/settings/organization/api-keys"),
+            (22, 2, "ChatGPT plugins", "https://chatgpt.com/plugins")):
+        ttk.Button(tunnel_group, text=label, command=lambda u=url: open_setup_page(u)).grid(
+            row=row, column=column, sticky="w", pady=6)
+    ttk.Label(tunnel_group, text="Saving does not restart a bridge. Terminal quickstart is available in Settings.",
+              style="Muted.TLabel", wraplength=510, justify="left").grid(row=23, column=0, columnspan=3, sticky="w")
+    connections_group = ttk.Frame(pages["Profiles"], style="Canvas.TFrame")
+    connections_group.grid(row=1, column=0, sticky="ew", pady=(0, SECTION_GAP))
+    connections_group.columnconfigure(0, weight=1)
+    connections_status = tk.StringVar(value="Refresh to discover standard local configurations.")
+    ttk.Label(connections_group, textvariable=connections_status, style="Muted.TLabel", wraplength=510,
+              justify="left").grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 10))
+    connections_cards = ttk.Frame(connections_group, style="Canvas.TFrame")
+    connections_cards.grid(row=2, column=0, columnspan=3, sticky="ew")
+    connections_cards.columnconfigure(0, weight=1)
+    connection_rows = []
+    rendered_connections = None
+    connection_widgets = {}
+    def reveal_connection_key(row):
+        if not messagebox.askyesno("Reveal runtime API key?", "The key will be visible in a local dialog until you close it. Do not share or capture it.", parent=root):
+            return
+        try:
+            key = local_connection_key(row["path"], row["tunnel"])
+        except (OSError, ValueError, RuntimeError, TypeError, AttributeError):
+            messagebox.showwarning("Credential unavailable", "The credential is unavailable to this application, has changed, or is not in a private local file. Refresh or use its original credential source.", parent=root)
+            return
+        dialog = tk.Toplevel(root)
+        dialog.title("Runtime API key")
+        dialog.transient(root)
+        dialog.grab_set()
+        ttk.Label(dialog, text="Runtime API key (local only)", padding=12).pack(anchor="w")
+        value = tk.StringVar(value=key)
+        field = ttk.Entry(dialog, textvariable=value, state="readonly", width=60)
+        field.pack(fill="x", padx=12)
+        def hide():
+            value.set("")
+            dialog.destroy()
+        ttk.Button(dialog, text="Hide key", command=hide).pack(pady=12)
+        dialog.protocol("WM_DELETE_WINDOW", hide)
+        dialog.bind("<Escape>", lambda _: hide())
+        root.wait_window(dialog)
+
+    def render_connections(rows, labels, workspace_path):
+        nonlocal rendered_connections
+        signature = (rows, labels, workspace_path)
+        if signature == rendered_connections:
+            render_integration_overview(rows, labels, workspace_path)
+            return
+        # Keep unaffected cards (including expanded details) when one connection changes.
+        remaining = {row["path"] for row in rows}
+        for path in connection_widgets.keys() - remaining:
+            connection_widgets.pop(path)[2].destroy()
+        for index, row in enumerate(rows):
+            name = connection_display_name(row, labels.get(row["path"]) or
+                                           ("Codex-Free-Plus" if row["path"] == workspace_path and not row["integrations"] else None))
+            registered = row["path"] in labels or row["path"] == workspace_path
+            action = "Manage attached tools" if registered else "Import"
+            content = (row, name, action)
+            previous = connection_widgets.get(row["path"])
+            if previous is not None:
+                old_content, old_index, card = previous
+                if old_content == content:
+                    if old_index != index:
+                        card.grid_configure(row=index)
+                        connection_widgets[row["path"]] = (content, index, card)
+                    continue
+                card.destroy()
+            card = group(connections_cards, index, name, title_action=lambda r=row: use_connection(r),
+                         title_enabled=row["readable"])
+            ttk.Label(card, text="Bridge connection · " + ("Open workspace" if registered else "Import to manage")
+                      if row["readable"] else "Configuration unavailable",
+                      style="Muted.TLabel").grid(row=2, column=0, sticky="w")
+            ttk.Button(card, text=action, command=lambda r=row: use_connection(r, tools=True),
+                       state="normal" if row["readable"] else "disabled").grid(row=2, column=2, sticky="e")
+            ttk.Label(card, text="Tunnel ID", style="Muted.TLabel").grid(row=3, column=0, columnspan=3, sticky="w", pady=(10, 2))
+            tunnel_entry = ttk.Entry(card, width=40)
+            tunnel_entry.insert(0, row["tunnel"] or "Not configured")
+            tunnel_entry.state(["readonly"])
+            tunnel_entry.grid(row=4, column=0, columnspan=3, sticky="ew")
+            ttk.Separator(card).grid(row=5, column=0, columnspan=3, sticky="ew", pady=9)
+            ttk.Label(card, text="Runtime API key", style="Muted.TLabel").grid(row=6, column=0, columnspan=3, sticky="w")
+            ttk.Label(card, text="••••••••••••••••••••" if row["credential"] else "Not configured").grid(row=7, column=0, columnspan=2, sticky="w")
+            if row["credential"]:
+                ttk.Button(card, text="Reveal key", command=lambda r=row: reveal_connection_key(r)).grid(row=7, column=2, sticky="e")
+            ttk.Separator(card).grid(row=8, column=0, columnspan=3, sticky="ew", pady=9)
+            ttk.Label(card, text=f'Attached tools ({row["total"]})', style="Section.TLabel").grid(row=9, column=0, columnspan=3, sticky="w")
+            integrations = ", ".join(row["integrations"]) or "No explicit MCP integrations"
+            if row["total"] > len(row["integrations"]):
+                integrations += f' (+{row["total"] - len(row["integrations"])} more)'
+            ttk.Label(card, text=integrations, wraplength=510, justify="left").grid(row=10, column=0, columnspan=3, sticky="w", padx=(16, 0))
+            details = ttk.Label(card, text=row["path"], style="Muted.TLabel", wraplength=510, justify="left")
+            def toggle(widget=details):
+                if widget.winfo_manager():
+                    widget.grid_remove()
+                else:
+                    widget.grid(row=12, column=0, columnspan=3, sticky="w")
+            ttk.Button(card, text="Configuration details", command=toggle).grid(row=11, column=0, columnspan=3, sticky="w", pady=(8, 0))
+            connection_widgets[row["path"]] = (content, index, card)
+        rendered_connections = signature
+        render_integration_overview(rows, labels, workspace_path)
+        schedule_fit()
+    def refresh_connections():
+        nonlocal integration_busy, integration_timer, connection_rows
+        if integration_busy or operation_busy or closing:
+            return
+        workspace_path = config.get() if selected_server_profile is None else workspace_fields["config"]
+        known = [workspace_path, config.get(), *(p["config"] for p in server_profiles.values())]
+        labels = {v["config"]: k for k, v in server_profiles.items()}
+        selected, generation = config.get(), integration_generation
+        combined = shown_page == "Integrations" and Path(selected).is_absolute()
+        integration_busy = True
+        integration_button.state(["disabled"])
+        integration_overview_button.state(["disabled"])
+        connections_refresh.state(["disabled"])
+        refresh_server_controls()
+        connections_status.set("Inspecting local configuration files...")
+        integration_overview_status.set("Inspecting local configuration files...")
+        results = queue.Queue(maxsize=1)
+        def worker():
+            try:
+                results.put(connection_inspection(known, selected) if combined else
+                            {"connections": connection_inventory(known), "inventory": None})
+            except (OSError, ValueError, RuntimeError):
+                results.put(None)
+        def poll():
+            nonlocal integration_busy, integration_timer, connection_rows
+            integration_timer = None
+            try:
+                report = results.get_nowait()
+            except queue.Empty:
+                integration_timer = root.after(50, poll)
+                return
+            integration_busy = False
+            integration_button.state(["!disabled"])
+            integration_overview_button.state(["!disabled"])
+            connections_refresh.state(["!disabled"])
+            refresh_server_controls()
+            if report is None:
+                connections_status.set("Local configuration inspection failed.")
+                integration_overview_status.set("Local configuration inspection failed. Previously inspected rows may be stale.")
+                return
+            rows = report["connections"]
+            connection_rows = rows
+            render_connections(rows, labels, workspace_path)
+            connections_status.set(f"{len(rows)} local configurations found. This is not a live tunnel connectivity test.")
+            if shown_page == "Integrations":
+                if combined and selected == config.get() and generation == integration_generation:
+                    display_integrations(report["inventory"])
+                else:
+                    inspect_integrations()
+        threading.Thread(target=worker, daemon=True).start()
+        integration_timer = root.after(50, poll)
+    def import_connection(path=None):
+        nonlocal server_profiles
+        if integration_busy or operation_busy or closing or store.error:
+            return
+        path = path or filedialog.askopenfilename(parent=root, initialdir=str(Path.home() / ".codex-free"),
+                                                  title="Choose existing bridge configuration")
+        if not path:
+            return
+        workspace_path = config.get() if selected_server_profile is None else workspace_fields["config"]
+        if path == workspace_path or any(item["config"] == path for item in server_profiles.values()):
+            connections_status.set("This configuration is already registered.")
+            return
+        workspace = filedialog.askdirectory(parent=root, title="Choose the workspace this connection may access")
+        if not workspace:
+            return
+        name = simpledialog.askstring("Name connection", "Import a reference only. No server will start.",
+                                      initialvalue=connection_display_name(next((r for r in connection_rows if r["path"] == path), {"path": path, "integrations": []})), parent=root)
+        if not name:
+            return
+        try:
+            if name in server_profiles or not Path(path).is_file():
+                raise ValueError("Duplicate or unavailable")
+            checked = validate_server_profiles({**server_profiles, name: {
+                "binary": binary.get(), "project": workspace, "config": path, "development_port": ""}})
+            validate_preferences({**snapshot(), "server_profiles": checked}, store.defaults)
+        except (ValueError, TypeError, OSError):
+            connections_status.set("Use a unique name, existing config and absolute paths.")
+            return
+        server_profiles = checked
+        server_profile_combo.configure(values=tuple(sorted(server_profiles)))
+        integration_profile_combo.configure(values=tuple(sorted(server_profiles)))
+        refresh_connection_picker()
+        schedule_save()
+        refresh_connections()
+    def use_connection(row, *, tools=False):
+        if integration_busy or operation_busy or closing or not row["readable"]:
+            return
+        destination = "Integrations" if tools else "Workspace"
+        for name, value in server_profiles.items():
+            if value["config"] == row["path"]:
+                server_profile_name.set(name)
+                if change_server_profile("load"):
+                    select_page(destination)
+                return
+        workspace_path = config.get() if selected_server_profile is None else workspace_fields["config"]
+        if row["path"] == workspace_path:
+            if change_server_profile("workspace"):
+                select_page(destination)
+        elif row["readable"]:
+            import_connection(row["path"])
+    connections_refresh = ttk.Button(connections_group, text="Refresh connections", command=refresh_connections)
+    connections_refresh.grid(row=0, column=0, sticky="w", pady=6)
+    ttk.Button(connections_group, text="Import configuration", command=import_connection).grid(row=0, column=2, sticky="e", pady=6)
+    ttk.Label(connections_group, text="Attached tools share their bridge's tunnel. Other machines and WSL have separate connection lists.",
+              style="Muted.TLabel", wraplength=510, justify="left").grid(row=3, column=0, columnspan=3, sticky="w")
     launch = group(settings, 4, "First-time setup & command access")
     ttk.Label(launch, text="Start Server validates and launches the selected bridge. Close or stop an independently launched server before starting here.",
               style="Muted.TLabel", wraplength=540, justify="left").grid(row=2, column=0, columnspan=3, sticky="w", pady=(0, 12))
@@ -938,6 +1540,9 @@ def build_panel(root, preferences_path=None):
             if changed:
                 schedule_save()
     combo.bind("<<ComboboxSelected>>", preset)
+    ttk.Label(tuning, text="Private MCP connections").grid(row=4, column=0, sticky="w", pady=(8, 0))
+    ttk.Combobox(tuning, values=tuple(CATALOG_STARTUP), textvariable=catalog_startup,
+                 state="readonly", width=20).grid(row=4, column=1, sticky="w", padx=12, pady=(8, 0))
 
     advanced = group(performance, 3, "Resource limits")
     fields = ttk.Frame(advanced)
@@ -1146,6 +1751,7 @@ def build_panel(root, preferences_path=None):
         style.configure("Metric.TLabel", font=(family, 20, "bold"))
         style.configure("CanvasMuted.TLabel", background=canvas, foreground=muted)
         style.configure("Section.TLabel", font=(family, 12, "bold"))
+        style.configure("ConnectionTitle.TButton", font=(family, 12, "bold"), anchor="w")
         style.configure("Muted.TLabel", foreground=muted)
         style.configure("Sidebar.TFrame", background=rail)
         style.configure("Brand.TLabel", background=rail, font=(family, 11, "bold"))
@@ -1230,12 +1836,15 @@ def build_panel(root, preferences_path=None):
     save_timer = None
     save_results = queue.Queue(maxsize=1)
     def snapshot():
-        return {"version": 1, **{key: var.get() for key, var in variables.items()},
+        selected = {key: var.get() for key, var in variables.items()}
+        if selected_server_profile is not None:
+            selected.update(workspace_fields)
+        return {"version": 1, **selected,
                 "server_profiles": dict(server_profiles),
                 "values": {key: var.get() for key, var in values.items()}}
 
     def change_server_profile(action):
-        nonlocal server_profiles, external_listener
+        nonlocal server_profiles, external_listener, selected_server_profile, workspace_fields, switching_profile
         name = server_profile_name.get().strip()
         if action == "copy":
             if name not in server_profiles:
@@ -1251,12 +1860,28 @@ def build_panel(root, preferences_path=None):
         if operation_busy or closing or store.error:
             save_status.set("Finish the current local operation first.")
             return
-        if action == "load":
-            if name not in server_profiles:
+        if action in ("load", "workspace"):
+            if action == "load" and name not in server_profiles:
                 save_status.set("Select an existing server profile.")
                 return
-            for key, value in server_profiles[name].items():
-                variables[key].set(value)
+            if action == "workspace" and selected_server_profile is None:
+                return True
+            if selected_server_profile is None:
+                workspace_fields = {key: variables[key].get() for key in SERVER_PROFILE_FIELDS}
+            target = workspace_fields if action == "workspace" else server_profiles[name]
+            selected_server_profile = None if action == "workspace" else name
+            selected_profile_label.set(selected_server_profile or "Workspace")
+            # The profile's fields form one selection. Avoid transient port
+            # checks, control refreshes and autosave timers per field.
+            switching_profile = True
+            try:
+                for key, value in target.items():
+                    if variables[key].get() != value:
+                        variables[key].set(value)
+            finally:
+                switching_profile = False
+            select_managed_profile(refresh=False)
+            server_profile_name.set(selected_server_profile or "")
             if manager.available():
                 manager.reset_inactive_summary()
             external_listener = False
@@ -1293,6 +1918,8 @@ def build_panel(root, preferences_path=None):
             save_status.set("Invalid profile: use a name, absolute paths, valid port and available profile capacity.")
             return
         server_profiles = checked
+        if action == "remove" and selected_server_profile == name:
+            change_server_profile("workspace")
         server_profile_combo.configure(values=tuple(sorted(server_profiles)))
         integration_profile_combo.configure(values=tuple(sorted(server_profiles)))
         server_profile_name.set(name if action == "save" else "")
@@ -1387,7 +2014,7 @@ def build_panel(root, preferences_path=None):
             if current == previous:
                 return
             previous = current
-            if not applying_preset:
+            if not applying_preset and not switching_profile:
                 schedule_save()
         return variable.trace_add("write", changed)
 
@@ -1453,7 +2080,8 @@ def build_panel(root, preferences_path=None):
         return bridge_arguments(selected, current_overrides(), mode, development_port_setting.get())
 
     def current_overrides():
-        return (make_overrides(profile.get(), {k:v.get() for k,v in values.items()}, adaptive.get(), telemetry.get())
+        return (make_overrides(profile.get(), {k:v.get() for k,v in values.items()}, adaptive.get(), telemetry.get(),
+                               catalog_startup.get())
                 if override.get() else None)
 
     def refresh_server_controls():
@@ -1489,6 +2117,7 @@ def build_panel(root, preferences_path=None):
                     bool(server_profiles), can_cancel, can_stop_all, integration_busy)
         if last_control_state != controls:
             last_control_state = controls
+            connection_picker.configure(state="disabled" if closing or operation_busy or integration_busy else "readonly")
             for button, disabled in ((start_button, active or external_listener or operation_busy or closing),
                                      (stop_button, not active or stopping),
                                      (restart_button, not active or stopping or operation_busy or closing or restarting is not None),
@@ -1503,8 +2132,11 @@ def build_panel(root, preferences_path=None):
             for index, button in enumerate(profile_buttons):
                 button.state(["disabled" if closing or (index != 2 and operation_busy) else "!disabled"])
             integration_load_button.state(["disabled" if closing or operation_busy or integration_busy or not server_profiles else "!disabled"])
+            integration_workspace_button.state(["disabled" if closing or operation_busy or integration_busy else "!disabled"])
+            workspace_button.state(["disabled" if closing or operation_busy else "!disabled"])
         if shown_page == "Workspace":
             refresh_events()
+        refresh_connection_picker()
 
     def check_listener():
         # One bounded worker at a time. No process enumeration or credential
@@ -2180,14 +2812,14 @@ def build_panel(root, preferences_path=None):
     validate_button.pack(side="left", padx=(0, 8))
     ttk.Button(launch_buttons, text="Copy Quickstart", command=lambda: copy("quickstart")).pack(side="left", padx=(0, 8))
     ttk.Button(launch_buttons, text="Copy Start", command=lambda: copy("serve")).pack(side="left")
-    start_button = ttk.Button(server_actions, text="Start development", command=start_server, style="Toolbar.Accent.TButton")
+    start_button = ttk.Button(server_actions, text="Start", command=start_server, style="Toolbar.Accent.TButton")
     start_button.pack(side="left", padx=(0, 6))
     stop_button = ttk.Button(server_actions, text="Stop", command=stop_server, style="Toolbar.TButton")
     stop_button.pack(side="left", padx=(0, 6))
     restart_button = ttk.Button(server_actions, text="Restart", command=lambda: stop_server(True), style="Toolbar.TButton")
     restart_button.pack(side="left")
     batch_actions = ttk.Frame(locations)
-    batch_actions.grid(row=11, column=0, columnspan=3, sticky="w")
+    batch_actions.grid(row=13, column=0, columnspan=3, sticky="w")
     start_all_button = ttk.Button(batch_actions, text="Start all saved profiles", command=start_all_profiles)
     cancel_all_button = ttk.Button(batch_actions, text="Cancel queued launches", command=cancel_launch_batch)
     stop_all_button = ttk.Button(batch_actions, text="Stop all managed", command=stop_all_servers)
@@ -2234,14 +2866,17 @@ def build_panel(root, preferences_path=None):
     storage_button.grid(row=3, column=0, columnspan=3, sticky="w")
     operations = (validate_button, memory_button, register_button, probe_button, storage_button)
 
-    def select_managed_profile(*_):
+    def select_managed_profile(*_, refresh=True):
         nonlocal manager, external_listener, last_event_revision, last_events
+        if switching_profile:
+            return
         if managed.select(config.get()):
             manager = managed.selected
             last_event_revision = -1
             last_events = ()
         external_listener = False
-        refresh_server_controls()
+        if refresh:
+            refresh_server_controls()
 
     for variable in (config, development_port_setting):
         traces.append((variable, variable.trace_add("write", select_managed_profile)))
@@ -2254,8 +2889,14 @@ def build_panel(root, preferences_path=None):
             "start_all_button": start_all_button, "cancel_all_button": cancel_all_button, "stop_all_button": stop_all_button,
             "status": status, "managed_status": managed_status, "command_button": command_button,
             "running_profiles": running_profiles,
+            "connection_picker": connection_picker, "choose_connection": choose_connection,
+            "advanced_visible": advanced_visible,
+            "toggle_connection_settings": toggle_connection_settings,
+            "connection_settings": locations, "tunnel_settings": tunnel_group,
             "bulk_install_button": bulk_install_button,
             "server_profile_name": server_profile_name, "profile_buttons": profile_buttons,
+            "workspace_button": workspace_button, "integration_workspace_button": integration_workspace_button,
+            "manage_profiles_button": manage_profiles_button,
             "tool_setup_menu": setup_choices,
             "page_canvas": page_canvas, "page_host": page_host, "storage_button": storage_button,
             "horizontal_scroll": horizontal_scroll,
@@ -2267,8 +2908,16 @@ def build_panel(root, preferences_path=None):
             "review_actions": review_actions, "console_text": console_text, "console": console,
             "inventory_table": inventory_table,
             "integration_button": integration_button, "integration_rows": integration_rows,
+            "integration_overview": integration_overview, "integration_overview_button": integration_overview_button,
+            "editor_name": editor_name, "editor_fields": editor_fields, "editor_buttons": editor_buttons,
+            "editor_status": editor_status, "editor_combo": editor_combo,
             "integration_profile_combo": integration_profile_combo, "integration_load_button": integration_load_button,
             "integration_status": integration_status,
+            "tunnel_id": tunnel_id, "tunnel_key": tunnel_key, "tunnel_ref": tunnel_ref,
+            "tunnel_legacy": tunnel_legacy, "tunnel_buttons": tunnel_buttons, "tunnel_status": tunnel_status,
+            "connections_cards": connections_cards, "connections_refresh": connections_refresh,
+            "render_connections": render_connections,
+            "connections_status": connections_status,
             "setup_card": launch,
             "copy_install_button": copy_install_button, "copy_console": copy_console}
 

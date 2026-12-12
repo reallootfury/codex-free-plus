@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use axum::{Router, extract::State, response::Json, routing::get};
+use axum::{Router, extract::State, response::Json, routing::get, serve::ListenerExt};
 use rmcp::{
     ErrorData as McpError, ServerHandler,
     model::{
@@ -468,6 +468,20 @@ impl ServerHandler for CodexHandler {
         // the audit begin/finish pairing below rather than short-circuiting.
         let tool_index = self.tools.by_name.get(name.as_str()).copied();
         let tool = tool_index.map(|i| &self.tools.tools[i]);
+        let started = Instant::now();
+        let authorization_error = self.conversation_auth_error(&name, conversation.as_ref());
+        let budget_config = inspection_config(&self.config, &name, &args);
+        let preparation = if authorization_error.is_none() && budget_config.is_ok()
+            && let Some(prepare) = tool.and_then(|tool| tool.prepare_call(&args))
+        {
+            tokio::select! {
+                biased;
+                _ = context.ct.cancelled() => Err("cancelled by downstream client".to_string()),
+                result = prepare => result,
+            }
+        } else {
+            Ok(())
+        };
         let call_identity = tool
             .map(|tool| tool.call_identity(&args))
             .unwrap_or_else(|| ToolCallIdentity::native(name.clone()));
@@ -525,14 +539,12 @@ impl ServerHandler for CodexHandler {
             );
         }
 
-        let started = Instant::now();
-        let budget_config=inspection_config(&self.config,&name,&args);
         let response_config=budget_config.as_ref().map(|v|v.as_ref()).unwrap_or(self.config.as_ref());
-        let mut result = if let Some(error) =
-            self.conversation_auth_error(&name, conversation.as_ref())
-        {
+        let mut result = if let Some(error) = authorization_error {
             error
         } else if let Err(error)=&budget_config {
+            ToolResult::error(error)
+        } else if let Err(error) = preparation {
             ToolResult::error(error)
         } else {
             // A ChatGPT conversation gets its own exec-session view (#12); generic MCP
@@ -722,6 +734,18 @@ fn transport_session_manager(config: &AppConfig) -> LocalSessionManager {
         manager.session_config.keep_alive = Some(Duration::from_secs(180));
     }
     manager
+}
+
+// Small JSON and SSE writes should not wait behind unacknowledged TCP data.
+// Apply this to accepted sockets for both direct and native-tunnel transport.
+fn low_latency_listener(
+    listener: tokio::net::TcpListener,
+) -> impl axum::serve::Listener<Io = tokio::net::TcpStream, Addr = std::net::SocketAddr> {
+    listener.tap_io(|stream| {
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::debug!("could not enable TCP_NODELAY: {error}");
+        }
+    })
 }
 
 pub async fn start_http_server(mut config: AppConfig) -> anyhow::Result<()> {
@@ -940,7 +964,7 @@ pub async fn start_http_server(mut config: AppConfig) -> anyhow::Result<()> {
     if !native_tunnel {
         println!("\nAdd to ChatGPT > Plugins > New Plugin:");
         println!("  Server URL: https://<your-tunnel>/mcp\n");
-        axum::serve(listener, app).await?;
+        axum::serve(low_latency_listener(listener), app).await?;
         return Ok(());
     }
 
@@ -980,7 +1004,7 @@ async fn run_with_openai_tunnel(
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let mut shutdown_tx = Some(shutdown_tx);
     let mut server_task = tokio::spawn(async move {
-        axum::serve(listener, app)
+        axum::serve(low_latency_listener(listener), app)
             .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
             })
@@ -1258,6 +1282,20 @@ mod tests {
     use tracing_subscriber::{Layer, Registry};
 
     use super::*;
+
+    #[tokio::test]
+    async fn accepted_http_connections_disable_nagle() {
+        use axum::serve::Listener;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut listener = low_latency_listener(listener);
+        let (_client, (accepted, _peer)) = tokio::join!(
+            tokio::net::TcpStream::connect(address),
+            listener.accept(),
+        );
+        _client.unwrap();
+        assert!(accepted.nodelay().unwrap());
+    }
 
     #[test]
     fn lightweight_transport_reduces_event_retention_only_for_selected_profile() {

@@ -546,6 +546,7 @@ struct PerformanceOverrides {
     lsp_idle_max: Option<usize>,
     lsp_idle_seconds: Option<u64>,
     adaptive_workers: Option<bool>,
+    defer_catalog_startup: Option<bool>,
     telemetry: Option<bool>,
     max_tool_output_tokens: Option<u64>,
 }
@@ -565,7 +566,8 @@ fn apply_performance_overrides(
         })* };
     }
     apply!(workload_profile, batch_jobs, read_jobs, literal_index_files,
-        repository_index_mib, repository_index_mmap_mib, lsp_idle_max, lsp_idle_seconds, adaptive_workers, telemetry);
+        repository_index_mib, repository_index_mmap_mib, lsp_idle_max, lsp_idle_seconds,
+        adaptive_workers, defer_catalog_startup, telemetry);
     if let Some(slots) = values.scan_slots { perf.scan_slots = Some(slots); }
     if let Some(tokens) = values.max_tool_output_tokens {
         if !(1024..=65536).contains(&tokens) {
@@ -2611,14 +2613,15 @@ command = "dev-server"
         let original=r#"{"performance":{"scanSlots":8},"output":{"maxToolOutputTokens":65536,"toolDefaultTokens":{"grep":32768}}}"#;
         std::fs::write(&path,original).unwrap();
         let mut args=cli(root.path(),&path);
-        args.performance_overrides=Some(r#"{"workloadProfile":"lightweight","scanSlots":12,"batchJobs":8,"maxToolOutputTokens":8192}"#.into());
+        args.performance_overrides=Some(r#"{"workloadProfile":"lightweight","scanSlots":12,"batchJobs":8,"maxToolOutputTokens":8192,"deferCatalogStartup":true}"#.into());
         let cfg=load_config(args).unwrap();
         assert_eq!(cfg.scan_scheduler.slots(),4);
         assert_eq!(cfg.performance.batch_jobs,2);
+        assert!(cfg.performance.defer_catalog_startup);
         assert_eq!(cfg.output.max_tool_output_tokens,Some(8192));
         assert_eq!(cfg.output.tool_default_tokens["grep"],8192);
         assert_eq!(std::fs::read_to_string(&path).unwrap(),original);
-        for invalid in [r#"{"scanSlots":0}"#,r#"{"maxToolOutputTokens":65537}"#,r#"{"apiKey":"secret"}"#,r#"{"batchJobs":"eight"}"#] {
+        for invalid in [r#"{"scanSlots":0}"#,r#"{"maxToolOutputTokens":65537}"#,r#"{"apiKey":"secret"}"#,r#"{"batchJobs":"eight"}"#,r#"{"deferCatalogStartup":"true"}"#] {
             let mut args=cli(root.path(),&path);
             args.performance_overrides=Some(invalid.into());
             assert!(load_config(args).is_err());

@@ -312,6 +312,9 @@ test("validated text classification and packed validation agree with UTF-8 refer
     assert.equal(p.validMessage(plain),valid);
     assert.equal(p.validMessage(packed),valid);
     if(valid){
+      const tier=bytes>1048576?"extended":bytes>524288?"large":"ordinary";
+      assert.equal(p.messageTier(plain,p.messageWireSize(plain)),tier);
+      assert.equal(p.messageTier(packed,p.messageWireSize(packed)),tier);
       assert.equal(p.largeMessage(plain),bytes>524288);
       assert.equal(p.largeMessage(packed),bytes>524288);
       assert.equal(p.extendedMessage(plain),bytes>1048576);
@@ -2375,6 +2378,7 @@ test("a new stream interrupting confirmed assistant delivery reports uncertain c
 
 test("a mounted or edited virtual row is collected without revisiting its loaded prefix", async (t) => {
   let receive, changed, finishBuffered;
+  let duringDigest;
   let holdNext = false;
   let reads = 0;
   let now = 0;
@@ -2396,7 +2400,13 @@ test("a mounted or edited virtual row is collected without revisiting its loaded
     location: {href: url},
     performance: {now: () => now},
     NodeFilter: {SHOW_ELEMENT: 1},
-    crypto: {subtle: {digest: async (_, data) => createHash("sha256").update(data).digest()}},
+    crypto: {subtle: {digest: async (_, data) => {
+      const hash = createHash("sha256").update(data).digest();
+      const update = duringDigest;
+      duringDigest = undefined;
+      update?.();
+      return hash;
+    }}},
     MutationObserver: class { constructor(callback) { changed = callback; } observe() {} disconnect() {} },
     setInterval() { return 1; }, clearInterval() {}, clearTimeout(timer) { if(typeof timer==="object"&&timer)timer.cancelled=true; },
     setTimeout(fn, delay) { if(delay>=60000){const timer={fn,delay};deliveryTimers.push(timer);return timer;}timers.push({fn, delay}); return 1; },
@@ -2581,6 +2591,37 @@ test("a mounted or edited virtual row is collected without revisiting its loaded
   assert.equal(walkedScopes.length,decorationWalks,"ordinary decorative changes need no subtree walk");
   assert.equal(decorativeQueries,1,"coalesce repeated negative CSS anchor checks");
   t.diagnostic("recovered CSS-only reveals without walking the acknowledged prefix");
+
+  const overlap = {wrapper:true, nodeType:1};
+  const overlappingRows = Array.from({length:8}, (_, i) => ({
+    ...mounted, id:`10000000-0000-4000-a000-00000000031${i}`, text:`Stable overlapping row ${i}`,
+    parentElement:overlap
+  }));
+  overlap.contains = node => node === overlap || overlappingRows.includes(node);
+  overlap.firstElementChild = overlappingRows[0];
+  overlap.querySelector = () => overlappingRows[0];
+  rows.push(overlap,...overlappingRows);
+  changed([{type:"childList",target:root,addedNodes:[overlap]}]);
+  await drain();
+  const sameTaskFrom = reads;
+  const overlapFrom = captures.length;
+  const subtreeChange = {type:"attributes",attributeName:"class",target:overlap};
+  changed([subtreeChange,...overlappingRows.map(target=>({type:"characterData",target}))]);
+  await drain();
+  t.diagnostic(`overlapping stable subtree and direct mutations caused ${reads - sameTaskFrom} rendered reads for eight rows`);
+  assert.equal(reads - sameTaskFrom,8);
+  assert.equal(captures.length,overlapFrom);
+
+  const editedOverlap = overlappingRows[0];
+  editedOverlap.text="Pre-digest revision of overlapping row";
+  duringDigest = () => { editedOverlap.text="Revised while digest was pending"; };
+  const yieldedFrom = reads;
+  changed([subtreeChange,{type:"characterData",target:editedOverlap}]);
+  await step();
+  assert.equal(reads - yieldedFrom,9,"a digest await must allow a fresh read of the same row");
+  assert.equal(captures.length,overlapFrom,"the edit still needs delayed confirmation");
+  await drain();
+  assert.deepEqual(captures.slice(overlapFrom).map(({text})=>text),[editedOverlap.text]);
 
   const recycled = {...mounted, id: "10000000-0000-4000-a000-000000000258", text: "Survives a virtual remount"};
   rows.push(recycled);
@@ -2852,19 +2893,20 @@ for (const {mode,overflowBytes,retry,revoked,keepMounted} of [
   });
 }
 
-test("collector overlaps bounded stability waits for a large loaded conversation", async (t) => {
-  let receive, now = 0;
+for (const repeated of [false, true]) test(`collector overlaps bounded stability waits (repeated text: ${repeated})`, async (t) => {
+  let receive, now = 0, digests = 0;
   const timers = [];
   const deliveries = [];
   const observed = new Map();
   const rows = Array.from({length: 64}, (_, i) => ({
     id: `20000000-0000-4000-a000-${String(i).padStart(12, "0")}`,
-    role: "user", text: `Stable loaded row ${i}`,
+    role: repeated && (i & 4) ? "assistant" : "user",
+    text: `Stable loaded row ${repeated ? i % 4 : i}`,
   }));
   const root = {contains: (node) => node === root || rows.includes(node)};
   const context = runtime({
     location: {href: url}, performance: {now: () => now}, NodeFilter: {SHOW_ELEMENT: 1},
-    crypto: {subtle: {digest: async (_, data) => createHash("sha256").update(data).digest()}},
+    crypto: {subtle: {digest: async (_, data) => { digests++; return createHash("sha256").update(data).digest(); }}},
     MutationObserver: class { observe() {} disconnect() {} },
     setInterval() { return 1; }, clearInterval() {},
     setTimeout(fn, delay) { const timer = {fn, at: now + delay}; timers.push(timer); return timer; },
@@ -2902,14 +2944,61 @@ test("collector overlaps bounded stability waits for a large loaded conversation
   }
   assert.equal(timers.length, 0);
   assert.deepEqual(deliveries.map(({messages}) => messages.length), [16, 16, 16, 16]);
-  assert.deepEqual(deliveries.flatMap(({messages}) => messages.map(({text}) => text)), rows.map(({text}) => text));
+  const captured = deliveries.flatMap(({messages}) => messages);
+  assert.deepEqual(captured.map(({text}) => text), rows.map(({text}) => text));
+  assert.deepEqual(captured.map(({message_id}) => message_id), rows.map(({id,role,text}) =>
+    id + "-" + createHash("sha256").update(JSON.stringify([role,text])).digest("hex")));
   for (const times of observed.values()) {
     assert.equal(times.length, 2);
     assert.ok(times[1] - times[0] >= 1500, `candidate was confirmed after ${times[1] - times[0]} ms`);
   }
   const submittedAt = deliveries.at(-1).at;
   t.diagnostic(`last of 64 rows submitted at ${submittedAt} ms on the fixture clock`);
+  t.diagnostic(`64 independent revisions, ${digests} content digests, ${observed.size * 2} rendered reads`);
+  assert.equal(digests, repeated ? 8 : 64);
   assert.ok(submittedAt <= 1600, `last of 64 rows submitted at ${submittedAt} ms`);
+});
+
+test("a confirmed wide text is classified once before fitting the unchanged frame", async (t) => {
+  let receive,now=0;
+  const timers=[],frames=[];
+  const text="界".repeat(290_000);
+  const row={id,role:"assistant",text};
+  const root={contains:node=>node===root||node===row};
+  const context=runtime({location:{href:url},performance:{now:()=>now},NodeFilter:{SHOW_ELEMENT:1},
+    payloadUnits:text.length,bodyCharReads:0,
+    crypto:{subtle:{digest:async(_,data)=>createHash("sha256").update(data).digest()}},
+    MutationObserver:class{observe(){}disconnect(){}},setInterval:()=>1,clearInterval(){},clearTimeout(){},
+    setTimeout(fn,delay){timers.push({fn,delay});return timers.length;},
+    document:{body:{},querySelector:selector=>selector==="main"?root:null,createTreeWalker(){
+      let done=false;return {currentNode:root,nextNode(){if(done)return null;done=true;return this.currentNode=row;}};
+    }},
+    chrome:{runtime:{id:"extension-id",onMessage:{addListener:fn=>receive=fn},sendMessage:async message=>{
+      if(message.type==="capture")frames.push(message.messages);return true;
+    }}}
+  });
+  vm.runInContext(`{
+    const charCodeAt = String.prototype.charCodeAt;
+    String.prototype.charCodeAt = function(index) {
+      if (this.length === payloadUnits) bodyCharReads++;
+      return charCodeAt.call(this,index);
+    };
+  }`,context);
+  context.codexFreeCaptureProtocol={...context.codexFreeCaptureProtocol,visibleMessage:node=>({...node,element:node})};
+  vm.runInContext(source("collector.js"),context);
+  receive({type:"startCapture",conversation:id},{id:"extension-id"},ack=>assert.equal(ack,true));
+  for(let i=0;timers.length&&i<16;i++){
+    const timer=timers.shift();now+=timer.delay;timer.fn();
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  assert.equal(timers.length,0);
+  assert.equal(frames.length,1);
+  assert.equal(frames[0].length,1);
+  const message=frames[0][0];
+  assert.equal(message.text,text);
+  assert.equal(message.message_id,id+"-"+createHash("sha256").update(JSON.stringify([row.role,text])).digest("hex"));
+  t.diagnostic(`${context.bodyCharReads} scalar text-unit reads to size and fit one ${Buffer.byteLength(text)}-byte message`);
+  assert.ok(context.bodyCharReads<=407145,"fitting must reuse the classified UTF-8 threshold");
 });
 
 for(const mode of ["packed","extended"])test(`collector preserves compatible delivery when helper lacks ${mode} support and rechecks after upgrade`,async()=>{

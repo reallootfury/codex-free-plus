@@ -13,12 +13,14 @@ import json
 import os
 from pathlib import Path, PureWindowsPath
 import platform
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import uuid
+from urllib.parse import urlsplit
 
 
 COMMON = (
@@ -46,7 +48,28 @@ MCP_INVENTORY_LIMIT = 128
 # Ordered groups: a package is requested once even when several commands
 # share it. Profiles are cumulative and intentionally omit heavyweight SDKs,
 # global npm/pip installs, and packages from arbitrary project manifests.
-PROFILES = ("essential", "build", "performance")
+PROFILES = ("essential", "build", "performance", "roblox", "web", "all")
+ROBLOX_COMMANDS = ("git", "python3", "node", "npm", "rg", "rojo", "wally", "lune",
+                   "selene", "stylua", "luau", "luau-analyze", "darklua", "blender",
+                   "rokit", "luau-lsp", "ffmpeg", "ffprobe", "magick", "git-lfs",
+                   "assimp", "gltf-transform", "basisu", "sox", "soxi", "opusenc",
+                   "opusdec", "fonttools", "pyftsubset", "optipng", "jpegoptim",
+                   "gifsicle", "potrace", "resvg", "fswatch", "watchexec",
+                   "pngquant", "oxipng", "vips", "cwebp", "dwebp")
+WEB_COMMANDS = ("git", "python3", "node", "npm", "npx", "bun", "rg", "jq", "uv",
+                "ruff", "pytest", "typescript-language-server", "pyright-langserver")
+SPECIALIZED = {"roblox": ROBLOX_COMMANDS, "web": WEB_COMMANDS}
+
+
+def command_catalog(system):
+    return tuple(dict.fromkeys(COMMON + NATIVE[system] + ROBLOX_COMMANDS + WEB_COMMANDS))
+
+
+def profile_candidates(system, profile):
+    if profile == "all":
+        return command_catalog(system)
+    return SPECIALIZED.get(profile, COMMON + NATIVE[system])
+
 PACKAGES = {
     "brew": (
         (0, ("git",), "git"), (0, ("python3",), "python"),
@@ -61,6 +84,10 @@ PACKAGES = {
         (2, ("fd",), "fd"), (2, ("ruff",), "ruff"),
         (2, ("meson",), "meson"), (2, ("cargo-deny",), "cargo-deny"),
         (2, ("cargo-flamegraph",), "cargo-flamegraph"), (2, ("swift-format",), "swift-format"),
+        (3, ("rojo",), "rojo"), (3, ("wally",), "wally"),
+        (3, ("lune",), "lune"), (3, ("selene",), "selene"),
+        (3, ("stylua",), "stylua"), (3, ("luau", "luau-analyze"), "luau"),
+        (3, ("darklua",), "darklua"),
     ),
     "apt-get": (
         (0, ("git",), "git"), (0, ("python3",), "python3"),
@@ -212,10 +239,11 @@ def provision_plan(system, profile, which=None, elevated=False, *, selected=None
         available = native
     manager, path = available[0] if available else (None, None)
     groups = PACKAGES.get(manager, ())
-    catalog = set(COMMON + NATIVE[system])
+    catalog = set(profile_candidates(system, profile))
+    level_limit = 3 if profile in ("roblox", "all") else 2 if profile == "web" else PROFILES.index(profile)
     requested = [(tuple(name for name in commands if name in catalog), package)
                  for level, commands, package in groups
-                 if level <= PROFILES.index(profile) and catalog.intersection(commands)]
+                 if level <= level_limit and catalog.intersection(commands)]
     selection = None
     if selected is not None:
         if (not isinstance(selected, (list, tuple)) or not selected or len(selected) > len(COMMON) or
@@ -228,7 +256,7 @@ def provision_plan(system, profile, which=None, elevated=False, *, selected=None
         requested = [(tuple(name for name in commands if name in wanted), package)
                      for commands, package in requested if wanted.intersection(commands)]
         selection = list(dict.fromkeys(name for commands, _ in requested for name in commands))
-    inventory = report(system, [], which, candidates=selection)
+    inventory = report(system, [], which, candidates=selection if selection is not None else profile_candidates(system, profile))
     found = set(inventory["installed_candidates"])
     packages = list(dict.fromkeys(package for commands, package in requested
                                   if any(name not in found for name in commands)))
@@ -446,9 +474,9 @@ def report(system, allowed, which=None, *, candidates=None):
             any(not isinstance(item, str) or not item or len(item) > 256
                 for item in allowed)):
         raise ValueError("Expected a bounded JSON array of command names")
-    catalog = COMMON + NATIVE[system]
+    catalog = command_catalog(system)
     if candidates is None:
-        candidates = catalog
+        candidates = COMMON + NATIVE[system]
     else:
         wanted = set(candidates)
         if wanted.difference(catalog):
@@ -540,14 +568,66 @@ def reviewed_inventory_rows(result, plan=None):
     return rows
 
 
-def command_review(path, system, profile, which=None, *, selected=None):
+def command_review(path, system, profile, which=None, *, selected=None, copy_from=None):
     # One short-lived snapshot. Never reuse discovery across installs or
     # approval boundaries; no credentials or configuration hashes returned.
     lookup = lru_cache(maxsize=128)(which if which is not None else local_lookup())
-    result = merge_config(path, system, which=lookup)
+    candidates = profile_candidates(system, profile)
+    if copy_from is not None:
+        candidates = tuple(dict.fromkeys((*candidates, *copied_command_candidates(copy_from, system))))
+    result = merge_config(path, system, which=lookup, candidates=candidates)
     full = provision_plan(system, profile, lookup)
     plan = full if selected is None else provision_plan(system, profile, lookup, selected=selected)
     return {"rows": reviewed_inventory_rows(result, full), "plan": plan}
+
+
+def copied_command_candidates(path, system):
+    """Only known command names, never credentials or other profile settings."""
+    path = Path(os.path.abspath(path))
+    if path.resolve(strict=True) != path:
+        raise ValueError("Configuration path must not traverse links")
+    raw, info = config_read(path)
+    if os.name != "nt" and info.st_uid != os.getuid():
+        raise ValueError("Configuration must belong to the local operator")
+    config = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
+    if not isinstance(config, dict):
+        raise ValueError("Expected a configuration object")
+    allowed = config.get("allowedCommands", list(DEFAULT_ALLOWED))
+    # Reuse the bounded allowlist validation without probing PATH.
+    report(system, allowed, which=lambda _: None, candidates=())
+    return tuple(name for name in command_catalog(system) if name in set(allowed))
+
+
+def permission_editor(path, system, request, which=None):
+    """Local manager's two-stage, selection-bound permission review.
+
+    The manager must obtain a local operator confirmation before apply.
+    This is not a bridge tool, and does not start or stop any process.
+    """
+    if not isinstance(request, dict):
+        raise ValueError("Expected a permission review object")
+    action = request.get("action")
+    keys = {"action", "commands"} | ({"revision"} if action == "apply" else set())
+    if action not in ("review", "apply") or set(request) != keys:
+        raise ValueError("Invalid permission review request")
+    commands = request.get("commands")
+    if (not isinstance(commands, list) or not 1 <= len(commands) <= 64
+            or any(not isinstance(name, str) for name in commands)
+            or len(set(commands)) != len(commands)
+            or not set(commands).issubset(command_catalog(system))):
+        raise ValueError("Select recognized command names")
+    candidates = tuple(name for name in command_catalog(system) if name in commands)
+    if action == "review":
+        result = merge_config(path, system, which=which, review=True, candidates=candidates)
+        if set(result["suggested_additions"]) != set(candidates):
+            raise ValueError("Command availability or access changed; review again")
+        return {"revision": result["review_token"][0], "commands": list(candidates)}
+    revision = request.get("revision")
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision):
+        raise ValueError("Invalid review revision")
+    result = merge_config(path, system, apply=True, which=which, candidates=candidates,
+                          expected=(revision, candidates))
+    return {"saved": result["policy_changed"], "commands": result["suggested_additions"]}
 
 
 def config_read(path):
@@ -652,7 +732,7 @@ def mcp_inventory_row(index, spec):
             "tool_timeout": tool_timeout, "issue": issue}
 
 
-def mcp_inventory(path):
+def mcp_inventory(path, *, local_names=False):
     """Summarize explicit MCP settings without emitting connection details or probing servers."""
     result = {"rows": [], "total": 0, "truncated": False, "issue": None}
     try:
@@ -668,6 +748,11 @@ def mcp_inventory(path):
     except (OSError, RuntimeError, ValueError):
         result["issue"] = "The selected configuration could not be read."
         return result
+    return mcp_inventory_from_config(config, local_names=local_names)
+
+
+def mcp_inventory_from_config(config, *, local_names=False):
+    result = {"rows": [], "total": 0, "truncated": False, "issue": None}
     servers = config.get("mcpServers")
     if servers is None:
         return result
@@ -683,6 +768,12 @@ def mcp_inventory(path):
         result["rows"].append(row)
     result["total"] = len(servers)
     result["truncated"] = len(servers) > MCP_INVENTORY_LIMIT
+    if local_names:
+        # Names are private local UI data, not ordinary diagnostic output.
+        # Preserve row alignment even for malformed or oversized names.
+        result["names"] = [name if len(name.encode("utf-8", errors="replace")) <= 128
+                           and name and not any(ord(c) < 32 or 0xD800 <= ord(c) <= 0xDFFF for c in name)
+                           else None for name in islice(servers, MCP_INVENTORY_LIMIT)]
     return result
 
 
@@ -696,6 +787,431 @@ def replace_windows(path, replacement, backup):
     replace.restype = wintypes.BOOL
     if not replace(str(path), str(replacement), str(backup), 0, None, None):
         raise OSError("Windows replacement failed; inspect the original and backup before retrying")
+
+
+MCP_EDITOR_FIELDS = ("transport", "command", "args", "cwd", "url", "bearerTokenEnvVar",
+                     "mode", "disabled", "tools", "startupTimeoutSec", "toolTimeoutSec")
+
+
+def mcp_editor_fields(spec, exists):
+    fields = {key: "" for key in MCP_EDITOR_FIELDS}
+    fields.update(transport=mcp_transport(spec)[0] if exists else "stdio",
+                  mode=spec.get("mode") or "direct",
+                  disabled="true" if spec.get("disabled") else "false")
+    for key in ("command", "cwd", "url", "bearerTokenEnvVar"):
+        if isinstance(spec.get(key), str):
+            fields[key] = spec[key]
+    for key in ("args", "tools", "startupTimeoutSec", "toolTimeoutSec"):
+        if key in spec and spec[key] is not None:
+            fields[key] = json.dumps(spec[key], ensure_ascii=False, separators=(",", ":"))
+    return fields
+
+
+def mcp_editor(path, request):
+    """Local GUI-only editor. Never launch commands or contact endpoints.
+
+    The ordinary inventory remains redacted. Details returned here belong
+    only in local form controls, never logs, diagnostics or shared memory.
+    Unedited fields (including existing secrets) are preserved.
+    """
+    if request.get("action") in ("tunnel-load", "tunnel-save"):
+        return tunnel_editor(path, request)
+    path = Path(os.path.abspath(path))
+    if path.resolve(strict=True) != path:
+        raise ValueError("Select a regular configuration file, not a link")
+    raw, info = config_read(path)
+    if os.name != "nt" and info.st_uid != os.getuid():
+        raise ValueError("Configuration must belong to the local operator")
+    config = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
+    if not isinstance(config, dict):
+        raise ValueError("Expected a configuration object")
+    servers = config.get("mcpServers", {})
+    if not isinstance(servers, dict):
+        raise ValueError("Invalid MCP configuration map")
+    action = request.get("action")
+    if action == "inspect":
+        return mcp_inventory_from_config(config, local_names=True)
+    if action == "list":
+        report = mcp_inventory_from_config(config, local_names=True)
+        return {"names": [name for name in report.get("names", []) if name is not None], "total": len(servers)}
+    revision = hashlib.sha256(raw).hexdigest()
+    name = request.get("name", "")
+    if not isinstance(name, str) or not name or len(name) > 128 or any(ord(c) < 32 for c in name):
+        raise ValueError("Enter a valid integration name")
+    exists = name in servers
+    if not exists and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+        raise ValueError("Use letters, digits, underscores or hyphens for new names")
+    old = servers.get(name, {})
+    if not isinstance(old, dict):
+        raise ValueError("Existing entry needs manual repair")
+    if action == "load":
+        fields = mcp_editor_fields(old, exists)
+        if not exists and request.get("preset") == "http":
+            fields["transport"] = "http"
+        if not exists and request.get("preset") == "github":
+            fields.update(transport="http", url="https://api.githubcopilot.com/mcp/readonly",
+                          bearerTokenEnvVar="GITHUB_PERSONAL_ACCESS_TOKEN", mode="catalog", disabled="true")
+        if not exists and request.get("preset") == "playwright":
+            arguments = ["@playwright/mcp@latest", "--isolated"]
+            if platform.system() == "Windows":
+                fields.update(command="cmd.exe", args=json.dumps(["/c", "npx", *arguments]))
+            else:
+                fields.update(command="npx", args=json.dumps(arguments))
+            fields.update(mode="catalog", disabled="true")
+        if not exists and name == "Roblox_Studio" and request.get("preset") is True:
+            system = platform.system()
+            if system == "Darwin":
+                candidates = [Path("/Applications/RobloxStudio.app/Contents/MacOS/StudioMCP"),
+                              Path.home() / "Applications/RobloxStudio.app/Contents/MacOS/StudioMCP"]
+                fields["command"] = next((p for p in candidates if p.is_file()), candidates[0]).as_posix()
+            elif system == "Windows":
+                fields["command"] = "cmd.exe"
+                fields["args"] = json.dumps(["/c", r"%LOCALAPPDATA%\Roblox\mcp.bat"])
+            else:
+                raise ValueError("Roblox Studio preset requires a macOS or Windows host")
+        return {"fields": fields, "revision": revision, "exists": exists,
+                "protected": any(key in old for key in ("env", "httpHeaders", "envHttpHeaders", "disabledTools"))}
+    if action not in ("save", "remove") or request.get("revision") != revision:
+        raise ValueError("Configuration changed; load the entry again before saving")
+    if action == "remove":
+        if not exists:
+            raise ValueError("Entry no longer exists")
+        del servers[name]
+    else:
+        fields = request.get("fields")
+        if not isinstance(fields, dict) or set(fields) != set(MCP_EDITOR_FIELDS) or any(not isinstance(v, str) for v in fields.values()):
+            raise ValueError("Invalid editor fields")
+        transport = fields["transport"]
+        if transport not in ("stdio", "http") or (exists and transport != mcp_transport(old)[0]):
+            raise ValueError("Use a new entry to change transport")
+        if fields["mode"] not in ("direct", "gateway", "catalog") or fields["disabled"] not in ("true", "false"):
+            raise ValueError("Invalid exposure or enabled setting")
+        spec = dict(old)
+        for key in MCP_EDITOR_FIELDS:
+            spec.pop(key, None)
+        spec.update(type=transport, mode=fields["mode"], disabled=fields["disabled"] == "true")
+        if transport == "stdio":
+            if not fields["command"].strip() or fields["url"] or fields["bearerTokenEnvVar"]:
+                raise ValueError("Stdio requires a command and no HTTP fields")
+            spec["command"] = fields["command"].strip()
+            if fields["cwd"]:
+                spec["cwd"] = fields["cwd"]
+        else:
+            url = urlsplit(fields["url"])
+            if url.scheme not in ("https", "http") or not url.hostname or url.username or url.password or url.fragment or fields["command"] or fields["args"] or fields["cwd"]:
+                raise ValueError("HTTP requires a valid endpoint and no stdio fields")
+            if url.scheme == "http" and url.hostname not in ("localhost", "127.0.0.1", "::1"):
+                raise ValueError("Use HTTPS for remote endpoints")
+            spec["url"] = fields["url"]
+            if fields["bearerTokenEnvVar"]:
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", fields["bearerTokenEnvVar"]):
+                    raise ValueError("Enter an environment variable name, not a token")
+                if any(k.lower() == "authorization" for key in ("httpHeaders", "envHttpHeaders") for k in spec.get(key, {})):
+                    raise ValueError("Existing Authorization header conflicts with bearer token")
+                spec["bearerTokenEnvVar"] = fields["bearerTokenEnvVar"]
+        for key in ("args", "tools"):
+            if fields[key]:
+                value = json.loads(fields[key])
+                if not string_list(value):
+                    raise ValueError("Arguments and tool filters must be JSON string arrays")
+                spec[key] = value
+        for key in ("startupTimeoutSec", "toolTimeoutSec"):
+            if fields[key]:
+                value = json.loads(fields[key])
+                if mcp_timeout_status(value) != "configured":
+                    raise ValueError("Enter a nonnegative timeout in seconds")
+                spec[key] = value
+        if exists:
+            # Keep absent or inferred settings absent unless the operator
+            # actually changed that field. In particular, making an implicit
+            # exposure mode explicit can change imported overlay behavior.
+            original_fields = mcp_editor_fields(old, True)
+            for field in MCP_EDITOR_FIELDS:
+                if fields[field] == original_fields[field]:
+                    key = "type" if field == "transport" else field
+                    if key in old:
+                        spec[key] = old[key]
+                    else:
+                        spec.pop(key, None)
+        if mcp_inventory_row(1, spec)["issue"]:
+            raise ValueError("Integration settings are inconsistent")
+        if exists and spec == old:
+            return {"saved": True, "unchanged": True, "restart_required": False,
+                    "inventory": mcp_inventory_from_config(config, local_names=True)}
+        if not exists and len(servers) >= MCP_INVENTORY_LIMIT:
+            raise ValueError("Integration limit reached")
+        servers[name] = spec
+    config["mcpServers"] = servers
+    inventory = mcp_inventory_from_config(config, local_names=True)
+    write_local_config(path, config, raw, info, "mcp-editor")
+    return {"saved": True, "restart_required": True, "inventory": inventory}
+
+
+def write_local_config(path, config, raw, info, label):
+    """Bounded local replacement, preserving ACLs and detecting stale edits."""
+    encoded = (json.dumps(config, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    if len(encoded) > CONFIG_LIMIT:
+        raise ValueError("Configuration exceeds the size limit")
+    backup = path.with_name(path.name + ".pre-" + label + "." + uuid.uuid4().hex + ".bak")
+    fd, temp_name = tempfile.mkstemp(prefix="." + label + "-", suffix=".tmp", dir=path.parent)
+    temp = Path(temp_name)
+    replacing = False
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            if os.name != "nt":
+                os.fchmod(stream.fileno(), stat.S_IMODE(info.st_mode) if info else 0o600)
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if info is None:
+            # Atomic create without replacing a file created concurrently.
+            os.link(temp, path)
+            return
+        current, current_info = config_read(path)
+        if current != raw or (current_info.st_dev, current_info.st_ino) != (info.st_dev, info.st_ino):
+            raise ValueError("Configuration changed during save")
+        replacing = True
+        if os.name == "nt":
+            replace_windows(path, temp, backup)
+        else:
+            os.link(path, backup)
+            os.replace(temp, path)
+        replacing = False
+    finally:
+        if not (os.name == "nt" and replacing):
+            temp.unlink(missing_ok=True)
+
+
+def restrict_windows_key(path):
+    """Restrict an EMPTY new file before writing any secret."""
+    system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    options = dict(check=True, capture_output=True, timeout=15,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    result = subprocess.run([str(system / "whoami.exe"), "/user", "/fo", "csv", "/nh"], **options)
+    matches = re.findall(rb"S-1-[0-9]+(?:-[0-9]+)+", result.stdout)
+    if len(matches) != 1:
+        raise ValueError("Could not identify the local Windows account")
+    sid = matches[0].decode("ascii")
+    subprocess.run([str(system / "icacls.exe"), str(path), "/inheritance:r",
+                    "/grant:r", "*" + sid + ":(F)"], **options)
+
+
+def create_tunnel_key(key):
+    """Create a new credential, never rotate an existing profile's key."""
+    if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,512}", key):
+        raise ValueError("Invalid runtime key")
+    directory = Path.home().resolve() / ".codex-free/openai-tunnel/credentials"
+    if directory.resolve() != directory:
+        raise ValueError("Credential directory must not traverse links")
+    directory.mkdir(parents=True, exist_ok=True)
+    if directory.resolve(strict=True) != directory:
+        raise ValueError("Credential directory must not traverse links")
+    if os.name != "nt" and directory.stat().st_uid != os.getuid():
+        raise ValueError("Credential directory must belong to the operator")
+    fd, filename = tempfile.mkstemp(prefix="gui-", suffix=".key", dir=directory)
+    path = Path(filename)
+    try:
+        if os.name == "nt":
+            os.close(fd)
+            fd = None
+            restrict_windows_key(path)
+            fd = os.open(path, os.O_WRONLY | os.O_BINARY)
+        else:
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            fd = None
+            stream.write(key.encode("ascii") + b"\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        return path
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        path.unlink(missing_ok=True)
+        raise
+
+
+def tunnel_editor(path, request):
+    """Local form only: API key input is never returned, logged or stored in config."""
+    path = Path(os.path.abspath(path))
+    if path.resolve() != path:
+        raise ValueError("Configuration must not traverse links")
+    try:
+        raw, info = config_read(path)
+    except FileNotFoundError:
+        raw, info = b"", None
+    if info is not None and os.name != "nt" and info.st_uid != os.getuid():
+        raise ValueError("Configuration must belong to the operator")
+    config = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant) if info else {}
+    if not isinstance(config, dict):
+        raise ValueError("Expected a configuration object")
+    tunnel = config.get("openaiTunnel", {})
+    if not isinstance(tunnel, dict):
+        raise ValueError("Invalid existing tunnel settings")
+    revision = hashlib.sha256(raw).hexdigest() if info else "missing"
+    if request["action"] == "tunnel-load":
+        identifier = tunnel.get("tunnelId", "")
+        ref = tunnel.get("apiKeyRef", "env:CONTROL_PLANE_API_KEY" if identifier else "")
+        return {"revision": revision, "fields": {
+            "tunnelId": identifier if isinstance(identifier, str) and re.fullmatch(r"tunnel_[a-z0-9]{32}", identifier) else "",
+            "apiKeyRef": ref if isinstance(ref, str) and ref.startswith(("file:", "env:")) else "",
+            "legacy": "true" if config.get("apiKey") is not None else "false"}}
+    if request.get("revision") != revision:
+        raise ValueError("Configuration changed; reload before saving")
+    identifier, ref, key = (request.get(k, "") for k in ("tunnelId", "apiKeyRef", "key"))
+    if not isinstance(identifier, str) or not re.fullmatch(r"tunnel_[a-z0-9]{32}", identifier):
+        raise ValueError("Invalid tunnel identifier")
+    if config.get("apiKey") is not None and request.get("removeLegacy") is not True:
+        raise ValueError("Legacy HTTP API key conflicts with native tunnel; explicitly approve conversion")
+    if not isinstance(ref, str) or not isinstance(key, str):
+        raise ValueError("Invalid credential input")
+    if not key and not (re.fullmatch(r"env:[A-Za-z_][A-Za-z0-9_]*", ref) or
+                        (ref.startswith("file:") and Path(ref[5:]).is_absolute())):
+        raise ValueError("Enter a runtime key or a valid env:NAME / file:absolute-path reference")
+    if info is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.parent.resolve(strict=True) != path.parent:
+            raise ValueError("Configuration directory must not traverse links")
+    credential = None
+    try:
+        if key:
+            credential = create_tunnel_key(key)
+            ref = "file:" + str(credential)
+        tunnel.update(tunnelId=identifier, apiKeyRef=ref)
+        config["openaiTunnel"] = tunnel
+        config.pop("apiKey", None)
+        write_local_config(path, config, raw, info, "tunnel-setup")
+    except BaseException:
+        # A replacement error may be ambiguous (especially on Windows).
+        # Keep a private, uniquely named credential rather than deleting a
+        # key that the newly committed config might already reference.
+        raise
+    return {"saved": True, "restart_required": True}
+
+
+def connection_inventory(paths, *, discover=True):
+    """One bounded read per local config; never return API keys or references."""
+    return _connection_inspection(paths, discover=discover)["connections"]
+
+
+def connection_inspection(paths, selected, *, discover=True):
+    """Reuse the selected configuration read for its local MCP detail report."""
+    if not isinstance(selected, str) or not Path(selected).is_absolute():
+        raise ValueError("Select an absolute configuration path")
+    return _connection_inspection(paths, discover=discover, selected=os.path.abspath(selected))
+
+
+def _connection_inspection(paths, *, discover, selected=None):
+    if not isinstance(paths, (list, tuple)) or len(paths) > 18:
+        raise ValueError("Too many connection paths")
+    known = dict.fromkeys(os.path.abspath(p) for p in paths if isinstance(p, str) and Path(p).is_absolute())
+    if selected is not None and selected not in known:
+        raise ValueError("Selected path must be an explicit connection")
+    inventory = None
+    if selected is not None:
+        inventory = {"rows": [], "total": 0, "truncated": False,
+                     "issue": "The selected configuration could not be read."}
+    candidates = dict.fromkeys(known)
+    if discover:
+        directory = Path.home().resolve() / ".codex-free"
+        if directory.resolve() == directory:
+            # The native macOS manager uses this standard nested configuration.
+            # Do not recursively scan arbitrary settings or credential directories.
+            candidates.setdefault(str(directory / "plus-local" / "mac-settings.json"), None)
+            try:
+                with os.scandir(directory) as entries:
+                    found = sorted((e.path for e in islice(entries, 128)
+                                    if e.name.lower().endswith(".json") and "config" in e.name.lower()
+                                    and e.is_file(follow_symlinks=False)))[:32]
+                candidates.update(dict.fromkeys(found))
+            except OSError:
+                pass
+    rows = []
+    for filename in candidates:
+        path = Path(filename)
+        row = {"path": filename, "tunnel": "", "credential": False,
+               "integrations": [], "total": 0, "readable": False}
+        try:
+            if path.resolve(strict=True) != path:
+                raise ValueError("Linked config")
+            raw, info = config_read(path)
+            if os.name != "nt" and info.st_uid != os.getuid():
+                raise ValueError("Config belongs to another user")
+            config = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
+            if not isinstance(config, dict):
+                raise ValueError("Invalid config")
+            row["readable"] = True
+            if filename == selected:
+                inventory = mcp_inventory_from_config(config, local_names=True)
+            tunnel = config.get("openaiTunnel")
+            if isinstance(tunnel, dict):
+                identifier = tunnel.get("tunnelId")
+                if isinstance(identifier, str) and re.fullmatch(r"tunnel_[a-z0-9]{32}", identifier):
+                    row["tunnel"] = identifier
+                    ref = tunnel.get("apiKeyRef", "env:CONTROL_PLANE_API_KEY")
+                    row["credential"] = isinstance(ref, str) and ref.startswith(("file:", "env:"))
+            servers = config.get("mcpServers")
+            if isinstance(servers, dict):
+                row["total"] = len(servers)
+                row["integrations"] = [name for name in islice(servers, 8)
+                                       if name.isprintable() and len(name.encode("utf-8", errors="replace")) <= 128
+                                       and not any(0xD800 <= ord(c) <= 0xDFFF for c in name)]
+        except (OSError, ValueError, RuntimeError, TypeError, RecursionError):
+            pass
+        if filename in known or row["tunnel"] or row["total"]:
+            rows.append(row)
+    return {"connections": rows, "inventory": inventory}
+
+
+def connection_display_name(row, registered_name=None):
+    if registered_name:
+        return registered_name
+    if row["integrations"]:
+        return row["integrations"][0].replace("_", " ")
+    stem = Path(row["path"]).stem
+    if stem.lower() in ("codex", "codex.config", "config", "mac-settings"):
+        return "Codex-Free-Plus"
+    return re.sub(r"[._-]config$", "", stem, flags=re.I) or stem
+
+
+def local_connection_key(path, expected_tunnel):
+    """For explicit local desktop reveal only. Never call from the inventory or CLI."""
+    path = Path(os.path.abspath(path))
+    if path.resolve(strict=True) != path:
+        raise ValueError("Linked configuration")
+    raw, info = config_read(path)
+    if os.name != "nt" and info.st_uid != os.getuid():
+        raise ValueError("Configuration belongs to another user")
+    config = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
+    tunnel = config.get("openaiTunnel", {})
+    if not expected_tunnel or tunnel.get("tunnelId") != expected_tunnel:
+        raise ValueError("Connection changed; refresh first")
+    ref = tunnel.get("apiKeyRef", "env:CONTROL_PLANE_API_KEY")
+    if isinstance(ref, str) and re.fullmatch(r"env:[A-Za-z_][A-Za-z0-9_]*", ref):
+        key = os.environ.get(ref[4:], "")
+    elif isinstance(ref, str) and ref.startswith("file:"):
+        credential = Path(ref[5:])
+        if not credential.is_absolute() or credential.resolve(strict=True) != credential:
+            raise ValueError("Credential must be an absolute nonlinked file")
+        original = credential.lstat()
+        if not stat.S_ISREG(original.st_mode) or getattr(original, "st_file_attributes", 0) & 0x400:
+            raise ValueError("Invalid credential file")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(credential, flags), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 65536 or (info.st_dev, info.st_ino) != (original.st_dev, original.st_ino):
+                raise ValueError("Invalid credential file")
+            if os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+                raise ValueError("Credential must be private")
+            raw_key = stream.read(65537)
+            if len(raw_key) > 65536:
+                raise ValueError("Credential exceeds size limit")
+            key = raw_key.decode("utf-8").strip()
+    else:
+        raise ValueError("Unsupported credential reference")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,65536}", key):
+        raise ValueError("Credential unavailable or invalid")
+    return key
 
 
 def merge_config(path, system, apply=False, which=None, *, review=False, expected=None, candidates=None):
@@ -772,11 +1288,66 @@ def main():
     parser.add_argument("--summary", action="store_true", help="Print the human-readable readiness inventory (read-only)")
     parser.add_argument("--inventory", action="store_true", help="Print catalog-only GUI rows (read-only, requires --config)")
     parser.add_argument("--mcp-inventory", action="store_true", help="Print explicit MCP settings metadata (read-only, requires --config)")
+    parser.add_argument("--mcp-editor", action="store_true", help="Local GUI editor request on stdin (requires --config)")
+    parser.add_argument("--permission-editor", action="store_true", help="Local manager's reviewed permission request on stdin (requires --config)")
+    parser.add_argument("--copy-permissions-from", help="Include recognized command names from another config in a read-only profile review")
+    parser.add_argument("--connection-inventory", nargs="+", help="Inspect explicitly selected and standard local connection configs")
+    parser.add_argument("--inspect-selected", help="Include local MCP details for one explicit connection in the inventory")
     parser.add_argument("--review-profile", choices=PROFILES, help="Review inventory and install plan together (read-only, requires --config)")
     parser.add_argument("--provision", choices=PROFILES, help="Preview missing packages for an optional development profile")
     parser.add_argument("--tool", action="append", help="Limit provisioning to a mapped command; repeat for multiple tools")
     parser.add_argument("--install", action="store_true", help="Install the reviewed provisioning plan from a local interactive terminal")
     args = parser.parse_args()
+    if args.copy_permissions_from and not args.review_profile:
+        parser.error("--copy-permissions-from requires --review-profile")
+    if args.permission_editor:
+        if not args.config or any((args.apply, args.summary, args.inventory, args.mcp_inventory,
+                args.mcp_editor, args.connection_inventory, args.inspect_selected, args.review_profile,
+                args.provision, args.tool, args.install, args.copy_permissions_from)):
+            parser.error("--permission-editor is a separate local manager operation")
+        try:
+            raw = sys.stdin.buffer.read(1025)
+            if len(raw) > 1024:
+                raise ValueError("Permission request too large")
+            result = permission_editor(args.config, platform.system(),
+                json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant))
+        except (OSError, ValueError, RuntimeError, TypeError, AttributeError):
+            result = {"error": "Permission review failed. Check the selected file, installed commands and configuration revision."}
+        print(json.dumps(result, separators=(",", ":")))
+        return
+    if args.connection_inventory is not None:
+        if any((args.config, args.allowed_stdin, args.apply, args.summary, args.inventory, args.mcp_inventory,
+                args.mcp_editor, args.review_profile, args.provision, args.tool, args.install)):
+            parser.error("--connection-inventory is a separate local read-only operation")
+        if args.inspect_selected is not None:
+            try:
+                result = connection_inspection(args.connection_inventory, args.inspect_selected)
+            except ValueError as error:
+                parser.error(str(error))
+            encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+            # The native manager retains at most 64 KiB from a helper. Keep the
+            # connection overview usable and allow separate detailed inspection.
+            if len(encoded.encode("utf-8")) >= 65_536:
+                result["inventory"] = None
+                encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+            print(encoded)
+        else:
+            print(json.dumps(connection_inventory(args.connection_inventory), ensure_ascii=False, separators=(",", ":")))
+        return
+    if args.inspect_selected is not None:
+        parser.error("--inspect-selected requires --connection-inventory")
+    if args.mcp_editor:
+        if not args.config or any((args.apply, args.summary, args.inventory, args.mcp_inventory, args.review_profile, args.provision, args.tool, args.install)):
+            parser.error("--mcp-editor is a separate local operation")
+        try:
+            raw = sys.stdin.buffer.read(1025)
+            if len(raw) > 1024:
+                raise ValueError("Editor request too large")
+            result = mcp_editor(args.config, json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant))
+        except (OSError, ValueError, RuntimeError, TypeError, AttributeError, subprocess.SubprocessError):
+            result = {"error": "Editor operation failed. Check fields, configuration permissions or reload after an external change."}
+        print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+        return
     if args.mcp_inventory:
         if not args.config or any((args.apply, args.summary, args.inventory, args.review_profile,
                                    args.provision, args.tool, args.install)):
@@ -802,7 +1373,7 @@ def main():
     try:
         if args.review_profile:
             print(json.dumps(command_review(args.config, platform.system(), args.review_profile,
-                                            selected=args.tool), separators=(",", ":")))
+                                            selected=args.tool, copy_from=args.copy_permissions_from), separators=(",", ":")))
             return
         if args.provision:
             system = platform.system()

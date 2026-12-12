@@ -625,9 +625,12 @@ unsupported content variants use the existing JSON-text fallback. RMCP request
 handles preserve configured timeouts and emit cancellation. Downstream request
 cancellation is also forwarded to the upstream request and returns promptly.
 
-The catalogue is a startup snapshot. Dynamic `tools/list_changed` notifications
-are not used to mutate the downstream fixed surface; restart the process to
-rematerialize an upstream catalogue.
+The private catalogue is an immutable snapshot for each bridge process.
+`performance.deferCatalogStartup` postpones the private peers and index until
+the first private catalogue request. Concurrent callers share the initial
+discovery, which stays within the configured bounded upstream window. The
+startup registry still includes direct and gateway peers. A bridge restart
+rebuilds inventory after changes to the upstream tool list.
 
 ### 7.3 Direct compatibility mode (`"mode": "direct"`)
 

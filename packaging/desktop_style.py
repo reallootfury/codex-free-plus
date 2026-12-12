@@ -10,6 +10,9 @@ from functools import lru_cache
 ICONS = {
     "Workspace": (((2, 3), (14, 3), (14, 13), (2, 13), (2, 3)),
                   ((4, 6), (6, 8), (4, 10)), ((8, 10), (11, 10))),
+    "Profiles": (((2, 2), (14, 2), (14, 7), (2, 7), (2, 2)),
+                 ((2, 9), (14, 9), (14, 14), (2, 14), (2, 9)),
+                 ((4, 4), (5, 4)), ((4, 11), (5, 11))),
     "Integrations": (((3, 6), (6, 3), (10, 3), (10, 6), (13, 6), (13, 10), (10, 13),
                       (6, 13), (6, 10), (3, 10), (3, 6)), ((6, 6), (10, 10))),
     "Performance": (((2, 12), (2, 8), (4, 4), (8, 2), (12, 4), (14, 8), (14, 12)),
@@ -88,19 +91,25 @@ def rounded_data(size, radius, fill, outline, background=None):
 def icon_mask(name, size):
     # Rasterize only each stroke's padded bounding box. Four bits record
     # the union of the four coverage samples; overlaps cannot darken a pixel.
-    scale = 16/size
     coverage = bytearray(size*size)
-    samples = ((.25,.25),(.75,.25),(.25,.75),(.75,.75))
-    stroke = .72
+    samples = ((4,4),(12,4),(4,12),(12,12))
+    # Coordinates are scaled by size; the radius is exactly 18/25.
+    radius_sq = 324 * size * size
+    denominator = 400
     for path in ICONS[name]:
         for (ax,ay),(bx,by) in zip(path,path[1:]):
             dx,dy=bx-ax,by-ay
-            inv=1/(dx*dx+dy*dy)
-            x0=max(0,math.floor((min(ax,bx)-stroke)/scale)-1)
-            x1=min(size,math.ceil((max(ax,bx)+stroke)/scale)+1)
-            y0=max(0,math.floor((min(ay,by)-stroke)/scale)-1)
-            y1=min(size,math.ceil((max(ay,by)+stroke)/scale)+1)
+            length_sq=dx*dx+dy*dy
+            end_dot=length_sq*size
+            line_radius_sq=radius_sq*length_sq
+            ax_scaled,ay_scaled=ax*size,ay*size
+            bx_scaled,by_scaled=dx*size,dy*size
+            x0=max(0,((25*min(ax,bx)-18)*size)//denominator-1)
+            x1=min(size,-(-((25*max(ax,bx)+18)*size)//denominator)+1)
+            y0=max(0,((25*min(ay,by)-18)*size)//denominator-1)
+            y1=min(size,-(-((25*max(ay,by)+18)*size)//denominator)+1)
             for py in range(y0,y1):
+                row_y=16*py-ay_scaled
                 for px in range(x0,x1):
                     index=py*size+px
                     bits=coverage[index]
@@ -110,9 +119,17 @@ def icon_mask(name, size):
                         bit=1<<k
                         if bits&bit:
                             continue
-                        x,y=(px+sx)*scale-ax,(py+sy)*scale-ay
-                        t=max(0,min(1,(x*dx+y*dy)*inv))
-                        if (x-t*dx)**2+(y-t*dy)**2 <= stroke**2:
+                        x,y=16*px+sx-ax_scaled,row_y+sy
+                        dot=x*dx+y*dy
+                        if dot<=0:
+                            hit=625*(x*x+y*y)<=radius_sq
+                        elif dot>=end_dot:
+                            u,v=x-bx_scaled,y-by_scaled
+                            hit=625*(u*u+v*v)<=radius_sq
+                        else:
+                            cross=x*dy-y*dx
+                            hit=625*cross*cross<=line_radius_sq
+                        if hit:
                             bits|=bit
                     coverage[index]=bits
     alpha=bytes(round(255/4*i.bit_count()) for i in range(16))

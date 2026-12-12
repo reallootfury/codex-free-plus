@@ -1,0 +1,113 @@
+id|category|question|answer|stale
+id-01|exact_identifier|What did QZR-173 and VkBind-41 identify in the device reset investigation?|QZR-173 and VkBind-41 identified the staging-buffer reuse regression on device reset.|
+id-02|exact_identifier|Why was RET-2089 resolved under BRCH-502?|RET-2089 and BRCH-502 recorded the fallback path for an empty branch-reference cache.|
+id-03|exact_identifier|What is the decision in VRAM-4803?|VRAM-4803 moved the transient atlas out of the persistent texture heap.|
+id-04|exact_identifier|Which check passed for CCACHE-762 and OBJ-324?|CCACHE-762 and OBJ-324 passed clean-to-warm object cache parity on arm64.|
+id-05|exact_identifier|What fixed QRY-2217 for the index profiler?|QRY-2217 fixed the query profiler by excluding the setup transaction from the timed region.|
+id-06|exact_identifier|What stopped the warning in ASSET-2148 and TEX-811?|ASSET-2148 and TEX-811 eliminated the texture warning by preserving the diffuse fallback.|
+id-07|exact_identifier|What was validated for RING-6012?|RING-6012 validated that a reused upload slot waits for its own fence.|
+id-08|exact_identifier|Find the deployment disposition for GLYPH-843 and FONT-176.|GLYPH-843 and FONT-176 stayed staged while fallback font metrics were evaluated.|
+id-09|exact_identifier|Where did the NV-2915 regression occur?|NV-2915 reproduced only when the shader permutation cache was already populated.|
+id-10|exact_identifier|What changed for PERF-2701 and SAMPLE-553?|PERF-2701 and SAMPLE-553 added matched before-and-after frame captures to compare frame pacing.|
+path-01|path_symbol|What responsibility belongs to src/render/atlas.rs and reset_epoch?|src/render/atlas.rs calls reset_epoch only after all old atlas references retire.|
+path-02|path_symbol|Find the reason we edited tools/request_report.py.|tools/request_report.py now streams each response summary to avoid retaining an entire transcript.|
+path-03|path_symbol|Which invariant does apply_manifest_delta preserve in src/assets/catalog.rs?|apply_manifest_delta in src/assets/catalog.rs preserves aliases for assets referenced by existing scenes.|
+path-04|path_symbol|What did test_scroll_boundary check?|test_scroll_boundary checks that a changing viewport receives another scan before scrolling.|
+path-05|path_symbol|Why does parse_pipeline_flags live in src/compiler/options.rs?|parse_pipeline_flags in src/compiler/options.rs shares validation between CLI and editor compilation.|
+path-06|path_symbol|What's the purpose of src/db/checkpoints.rs in the current design?|src/db/checkpoints.rs saves the task head and its immutable revision in one transaction.|
+path-07|path_symbol|Locate the workflow that checks normalized bundle members in ci/archive_verify.yml.|ci/archive_verify.yml checks normalized bundle members before the unsigned archive is staged.|
+path-08|path_symbol|What contract does retain_frame_tail guarantee?|retain_frame_tail keeps the final delimiter and preserves the input cursor after a truncated frame.|
+path-09|path_symbol|What moved out of src/input/key_repeat.rs?|src/input/key_repeat.rs moved repeat timing to the application event clock.|
+path-10|path_symbol|Why was reconcile_snapshot changed in src/project/session.rs?|reconcile_snapshot in src/project/session.rs rejects a reusable snapshot after the workspace identity changes.|
+metric-01|measurement|What was the steady frame duration after the tiled-lighting change?|Steady frame duration after tiled lighting was 11.6 ms at the matched scene position.|
+metric-02|measurement|What median did the narrowed directory inventory reach on the warm fixture?|The narrowed warm directory inventory reached a 4.2 ms median with an unchanged file set.|
+metric-03|measurement|How much memory did the geometry walker retain after an asset reload?|The geometry walker retained 18 MiB after the asset reload and release of the obsolete scene.|
+metric-04|measurement|What was the verified PNG decode speedup for the warmed sprite pack?|The warmed sprite-pack PNG decode improved from 7.3 ms to 5.1 ms on the same fixture.|
+metric-05|measurement|What upload throughput did the bounded mesh transfer sustain?|The bounded mesh transfer sustained 320 MiB per second during the capture.|
+metric-06|measurement|What p95 did the warmed multi-project startup measure?|The warmed multi-project startup measured a p95 of 27.4 ms across 60 launches.|
+metric-07|measurement|How many visible chunks did the canvas stitching benchmark validate?|The canvas stitching benchmark validated 96 visible chunks with matching reference pixels.|
+metric-08|measurement|What was the median log-filter time with the compiled matcher reused?|The reused compiled matcher brought median log-filter time down to 3.7 milliseconds.|
+metric-09|measurement|How large was the generated scene index on disk after compacting?|The compacted generated scene index occupied 6.8 MiB on disk.|
+metric-10|measurement|What budget did the benchmark allocator use for deferred thumbnails?|The benchmark allocator reserved a 24 MiB budget for deferred thumbnail creation.|
+design-01|architecture|Why did we choose copy-on-write for duplicate scene snapshots?|Copy-on-write lets duplicate scene snapshots share immutable geometry and isolate material edits.|
+design-02|architecture|Why are GPU resource retirement and upload admission separate queues?|Separate retirement and upload admission queues keep long GPU fences from blocking fresh bounded uploads.|
+design-03|architecture|Which events may update the resource scanner heartbeat?|Only successful reconciliation advances the resource scanner heartbeat; a failed filesystem probe preserves the old timestamp.|
+design-04|architecture|What protects task dependency graph updates from concurrent writers?|A single SQLite write transaction protects task dependency graph updates from concurrent writers.|
+design-05|architecture|Why keep audio waveform metadata in a sidecar?|The waveform sidecar holds cheap audio metadata so opening the editor does not decode every track.|
+design-06|architecture|Why do checkpoint heads carry stable task identifiers?|Stable task identifiers let checkpoint heads survive display-name changes without merging unrelated work.|
+design-07|architecture|What do we store in the input-layout hash?|The input-layout hash includes vertex lane formats and strides but excludes draw-command values.|
+design-08|architecture|How does the renderer preserve crop rectangles between window scales?|The renderer stores crop rectangles in logical coordinates and converts once at presentation.|
+design-09|architecture|Which system controls the batch thumbnail retry timer?|The bounded job queue controls the batch thumbnail retry timer and honors cancellation between attempts.|
+design-10|architecture|Why does the local artifact organizer validate manifests before copying files?|The organizer validates manifests first to reject conflicting names before copying any local artifact.|
+reject-01|rejected_approach|Why was the single atlas mutex rejected for background sprite uploads?|The single atlas mutex was rejected because sprite uploads held it while decoding and stalled the render thread.|
+reject-02|rejected_approach|Why did we reject using GPU timestamps as the authoritative task clock?|GPU timestamps were unsuitable as the authoritative task clock because their epoch changes across device restart.|
+reject-03|rejected_approach|Why did the geometry batching experiment reject unlimited aggregation?|Unlimited geometry aggregation kept meshes resident past teardown and caused excessive peak memory.|
+reject-04|rejected_approach|Why did we drop the global string interner for short-lived proof labels?|The global string interner retained short-lived proof labels after the owning requests finished.|
+reject-05|rejected_approach|What broke the shader warmup strategy that started every permutation at launch?|Starting every shader permutation during warmup contended with scene loading and delayed interaction.|
+reject-06|rejected_approach|Why didn't we keep the JSON scanner that split at every newline?|Splitting the JSON scanner at every newline broke exact offsets when a nested error message was formatted across lines.|
+reject-07|rejected_approach|Why was sorting frame members by capture timestamp ruled out?|Capture timestamps can interleave across batches, so sorting frame members that way lost verified source sequence.|
+reject-08|rejected_approach|What rejected the broad file cache invalidation on every save?|Broad file cache invalidation after every save repeated work for dependencies with unchanged inputs.|
+reject-09|rejected_approach|What was the problem with shortening all worktree names to the same fixed prefix?|Fixed worktree prefixes collided for projects with similar names and hid the actual source boundary.|
+reject-10|rejected_approach|Why did we abandon disabling text validation for large imports?|Disabling text validation for large imports let invalid boundaries break exact chunk recovery.|
+corr-01|user_correction|Which bind port should the local preview daemon use after the user correction?|The current preview daemon bind port is 4318 following the user correction.|Initial preview daemon bind port was 4320.
+corr-02|user_correction|What final font family did the operator choose for the editor sidebar?|The editor sidebar uses Atkinson Hyperlegible after the operator correction.|The editor sidebar initially used Inter.
+corr-03|user_correction|Which compression codec should the scene backup use after the storage review?|The scene backup uses Zstandard at level three after the storage review.|The scene backup uses gzip at level seven.
+corr-04|user_correction|What is the current render capture resolution now that the monitor was corrected?|The current render capture resolution is 2560 by 1440 after the monitor correction.|The render capture resolution is 1920 by 1080.
+corr-05|user_correction|Which startup mode should the test runner use after the package correction?|The test runner now uses offline mode with a preseeded fixture registry.|The test runner should use online mode with the fixture registry.
+corr-06|user_correction|What is the supported minimum tile border for the compressed texture format?|The supported compressed texture tile border is eight pixels after the correction.|The supported compressed texture tile border is four pixels.
+corr-07|user_correction|Which working branch owns the subtitle import after the user correction?|The subtitle import work belongs on the caption-parser branch after the user correction.|The subtitle import work belongs on the localization-draft branch.
+corr-08|user_correction|Which code path owns the disk quota check after the design correction?|The archive admission transaction owns the disk quota check after the design correction.|The browser service worker owns the disk quota check.
+corr-09|user_correction|What default worker count did we keep after the contention review?|The default worker count is two after the contention review.|The default worker count is eight after the contention review.
+corr-10|user_correction|Which render backend is approved for new smoke tests after the correction?|The approved render backend for new smoke tests is Metal with the reference shader set.|The approved render backend for new smoke tests is Vulkan with the reference shader set.
+open-01|unfinished_work|What needs verification before the shader-bundle rollout is ready?|The shader-bundle rollout still requires a cold startup trace on the target laptop before approval.|
+open-02|unfinished_work|What remains for the device reconnect work?|Device reconnect still needs a sustained unplug-and-replug test with partial uploads in flight.|
+open-03|unfinished_work|Which piece of the local export parser is unfinished?|The local export parser still needs coverage for wrapped archive indexes with multiple conversation branches.|
+open-04|unfinished_work|What was left open in the profiling dashboard project?|The profiling dashboard still needs a fallback when no walltime baseline is available.|
+open-05|unfinished_work|What's pending before claiming reliable cross-machine asset synchronization?|Cross-machine asset synchronization still needs a divergent-update conflict fixture with an intact copy on each device.|
+open-06|unfinished_work|Which separately packaged command still needs an uninstall smoke?|The editor diagnostics installer still needs an uninstall smoke for its registered desktop shortcut.|
+open-07|unfinished_work|What follow-up remains for the frame animation cache migration?|The frame animation cache migration still needs a rollback from the new index to the old read path.|
+open-08|unfinished_work|What blocks enabling the experimental attachment inspector by default?|The attachment inspector still needs a large malformed-file fixture proving it stays within the cap.|
+open-09|unfinished_work|Which retried operation needs a cancellation test before we ship?|The retried graph rebuild needs a cancellation test while a dirty revision is already staged.|
+open-10|unfinished_work|What was the open question about cold image startup?|Cold image startup still needs a same-hardware comparison of lazy decoding and eager prefetch.|
+platform-01|platform_handoff|What did the Linux maintainer verify about the Debian installer handoff?|The Linux maintainer verified that the Debian installer exposes the expected command after a fresh extraction.|
+platform-02|platform_handoff|What macOS packaging setting was handed to the release engineer?|The macOS packaging handoff specifies hardened runtime signing with a separate helper identity check.|
+platform-03|platform_handoff|Which Windows compatibility case remained after testing archived paths?|The Windows handoff retained an unresolved case for archived paths containing a trailing dot.|
+platform-04|platform_handoff|Why was the WSL process smoke kept separate from native Windows?|The WSL process smoke exercises Linux signal handling; the native Windows build uses its own shutdown adapter.|
+platform-05|platform_handoff|What dependency did the Linux arm64 build leave to the system installer?|The Linux arm64 build leaves the system's desktop integration package to the installer.|
+platform-06|platform_handoff|Where did the BSD reporter isolate the socket startup problem?|The BSD reporter isolated socket startup to a stale local address left by the previous test harness.|
+platform-07|platform_handoff|Which filesystem semantics mattered in the Windows import handoff?|The Windows import handoff compares names case-insensitively before deciding whether an artifact would overwrite another.|
+platform-08|platform_handoff|What is the cross-platform rule for opening per-profile browser helpers?|The per-profile browser helper uses only the path registered for the same browser profile on each platform.|
+platform-09|platform_handoff|What condition was demonstrated for the Linux runtime loader test?|The Linux runtime loader test starts the binary without the development toolchain on its search path.|
+platform-10|platform_handoff|Which macOS proof is still needed after checking the distribution metadata?|The macOS handoff still needs a user-level launch from the signed distribution image on a clean account.|
+buried-01|buried_evidence|What snapped the particle lifetime reset into the right frame?|A separate particle lifetime reset flag deferred retirement until the next frame submission.|
+buried-02|buried_evidence|Which serial source produced the duplicated acknowledgement?|The duplicated acknowledgement came from reusing the sequence token for two independent source windows.|
+buried-03|buried_evidence|What did the texture combiner do with the alpha channel?|The texture combiner preserved premultiplied alpha through the intermediate pass.|
+buried-04|buried_evidence|How did the symbol navigation repair verify declaration offsets?|The symbol navigation repair verified declaration offsets against a separately parsed UTF-16 line map.|
+buried-05|buried_evidence|What caused the encoded scene path to stop round-tripping?|An encoded scene path stopped round-tripping because the normalizer folded a literal slash in a label.|
+buried-06|buried_evidence|What protected numbered compiler diagnostics from clip truncation?|Numbered compiler diagnostics retain the column marker before applying the surrounding clip width.|
+buried-07|buried_evidence|What check determined whether the sprite database transaction was reused?|The sprite database transaction was reused only if both the schema generation and table identity matched.|
+buried-08|buried_evidence|How did the undo group close when selection ended?|The undo group closes when selection ends, flushing edits before reading the newest checkpoint.|
+buried-09|buried_evidence|Which filter removed stale atlas entries without losing live references?|The atlas filter discarded stale entries only after their final live geometry references expired.|
+buried-10|buried_evidence|What changed about warning priority for the overlay font scanner?|The overlay font scanner now emits missing-glyph warnings before processing substitute measurements.|
+para-01|paraphrase|Why did distant surfaces appear to flicker when they overlapped?|Insufficient depth precision made nearly coplanar polygons alternate visibility.|
+para-02|paraphrase|Why did the program stop appearing responsive during visual updates?|The render loop synchronously waited for asset decoding instead of consuming ready work.|
+para-03|paraphrase|How did we keep old output available when the machine stopped halfway through saving?|The writer flushes the temporary contents and atomically renames the completed file.|
+para-04|paraphrase|Which change stopped two producers from stepping on each other's submissions?|A mutex held across queue admission serialized concurrent writers.|
+para-05|paraphrase|Why was the document cursor wrong after an emoji?|The tokenizer counted bytes where the editor protocol expected UTF-16 code units.|
+para-06|paraphrase|Why did the restarted processor repeat operations it already completed?|The saved replay cursor had been written before the durable commit finished.|
+para-07|paraphrase|Which lightweight change reduced the space held by a large response during processing?|Streaming fixed-size chunks kept the resident working set below the previous buffer allocation.|
+para-08|paraphrase|Why did the same job finish much later on rare requests?|The rare tail involved synchronous filesystem refreshes triggered by cache eviction.|
+para-09|paraphrase|Why did the preview use an old list after inputs had changed?|The inventory cache key omitted the directory modification stamp.|
+para-10|paraphrase|What made the reconnect attempts spread out rather than line up?|The retry loop used a jittered exponential delay after each failed connection.|
+neg-01|negative|What did QZR-173 and VkBind-419 identify?||
+neg-02|negative|Locate the findings for PERF-2701 and SAMPLE-5539.||
+neg-03|negative|What changed in src/render/atlas.rs.bak?||
+neg-04|negative|Which facts does reconcile_snapshot_internal preserve?||
+neg-05|negative|Find the decision made for VRAM-4899.||
+neg-06|negative|Where was the GLYPH-844 and FONT-176 deployment filed?||
+neg-07|negative|What slab diameter did the physical microscope calibration require?||
+neg-08|negative|Which battery chemistry was selected for the prototype rover?||
+neg-09|negative|Who performed the magnetic resonance scan of the transport bracket?||
+neg-10|negative|What was the final count of bicycle brake pads recycled in the lab?||
+neg-11|negative|Which rainforest species was selected for the arboretum survey?||
+neg-12|negative|How many rehearsal tickets were issued for the chamber orchestra?||

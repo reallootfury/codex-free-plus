@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use rmcp::model::{Icon, MetaObject, ToolAnnotations};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -109,6 +110,11 @@ pub trait Tool: Send + Sync {
     /// the downstream proxy or gateway function.
     fn call_identity(&self, _args: &Value) -> ToolCallIdentity {
         ToolCallIdentity::native(self.name())
+    }
+
+    /// Resolve deferred inventory before an authorized call's identity is logged.
+    fn prepare_call<'a>(&'a self, _args: &Value) -> Option<BoxFuture<'a, Result<(), String>>> {
+        None
     }
 
     /// Optional JSON Schema object for the structured result. Tools that set one

@@ -136,10 +136,79 @@ Optional cross-platform control panel (requires Python 3 with Tk installed):
 On Linux, run `./launch_control_panel.sh` or `python3 control_panel.py`.
 On Windows, double-click `launch_control_panel.cmd`. The launcher checks the
 Python launcher first, then the Python command, for a working Tk interpreter.
-The panel follows the macOS manager's six-page navigation: Workspace,
-Performance, Memory, Storage, Diagnostics and Settings. The Workspace dashboard
+The panel follows the macOS manager's eight-page navigation: Workspace,
+Connections, Integrations, Performance, Memory, Storage, Diagnostics and Settings. The Workspace dashboard
 contains managed process status, reported tool count and session events.
 Settings contains appearance, paths, first-time setup and command access.
+Choose a saved connection in the top toolbar and click **Start**. Stop and
+Restart apply to the selected connection; other managed connections can keep
+running. On macOS, saved connections also have Start/Stop buttons on the
+**Connections** page. If a connection is not saved, import its existing
+configuration first. Expand **Advanced connection settings** (macOS) or
+**Show advanced connection settings** (Windows/Linux) for paths, ports,
+profile management and tunnel setup. These forms start collapsed.
+Open **Connections** to inspect saved profiles and bounded local discovery of
+configuration-named JSON files in the standard ~/.codex-free directory. On
+macOS, expand **Discover or import connections** to see the inventory. The
+connection cards show a saved profile name or the MCP name, the complete tunnel
+identifier and explicit MCP integration names, not runtime connectivity. The
+runtime key stays masked until the operator chooses Reveal key and confirms;
+only the local dialog reads the referenced credential, and closing it hides
+the key. Environment references require the variable to be available to the
+application. Import other existing configuration files by choosing
+their workspace and a unique display name; this does not start a server.
+Other operating systems (including WSL) have independent local inventories.
+
+Under **Native tunnel setup**, load the selected configuration (or a new
+configuration path), enter the tunnel identifier and a restricted runtime API
+key, or reuse an existing env:NAME or file:absolute-path reference. The key
+field is masked and cleared when leaving the page or submitting. A new key is
+stored in a distinct credential file outside the project under
+~/.codex-free/openai-tunnel/credentials; Unix files use 0600 and Windows uses a
+restricted local-account ACL before writing the key. The JSON stores only the
+reference. Existing keys are never overwritten or included in inventory output. Converting
+legacy HTTP apiKey authentication requires explicit approval. If a save fails
+after creating a credential, the private file may remain for recovery. Use
+Terminal quickstart if the GUI cannot complete setup. A restricted key needs
+Tunnels Read + Use; create the tunnel and key in Platform and complete ChatGPT
+connector registration in the browser. The GUI does not create remote tunnels.
+
+Open **Integrations** and select the bridge profile that should own an external
+MCP server. The local list shows configured names, transport, exposure and
+enabled state. Edit an existing entry directly, or enter a new name in the
+editor and choose **Load / new**. Fill in the executable, JSON arguments and
+working directory for stdio, or the HTTP endpoint and optional token
+environment-variable name for HTTP. Select the exposure mode and optional tool
+filters and timeouts. Existing protected environment and header values are
+preserved; do not enter literal credentials in the form.
+
+Under **MCP setup**, select a custom local or HTTP server, or a documented
+application template. GitHub uses its read-only remote endpoint with an
+environment-backed PAT; Playwright uses npx and isolated browser mode. Both
+are disabled drafts by default and require independent dependency and
+credential setup before enabling. No package is installed by loading a template.
+For Roblox Studio, enable Studio as an MCP server in Studio's Assistant
+settings, then choose the Roblox preset on the native macOS or Windows bridge.
+The preset fills in the host-specific launch command. On WSL/Linux, use the
+native host bridge for Studio rather than trying to run the macOS or Windows
+preset directly. Review the populated fields and choose **Review & save**.
+The manager retains a configuration backup when it makes a change. No server
+is launched or contacted by the editor. Restart only the affected bridge and
+refresh the client tool inventory when ready. The list is configuration state,
+not a live connectivity indicator. Ordinary diagnostic inventory remains
+redacted; names and editable details are shown only in the local interface.
+
+Save independent configurations under **Saved server profiles**. Each running
+profile owns its process and keeps running while another profile is selected.
+Use separate effective ports and tunnel IDs for concurrent profiles. Stop
+and restart target the selected owned process. The manager validates each
+launch, and an occupied port remains advisory until a fresh socket check.
+Close the manager to request graceful shutdown of the processes it launched.
+
+The macOS integration report additionally shows tool filter counts and timeout
+settings. Inspection is bounded, on demand, and reads local configuration
+metadata only. It does not launch an external MCP server or verify connectivity.
+
 The portable GUI uses original line icons, rounded button surfaces and native
 flat cards and scrollbars, with explicit focus, hover, pressed and disabled
 states. Large stretched image elements were removed after profiling WSLg
@@ -601,6 +670,15 @@ release creates a new tag without replacing an existing tag; all publish
 requests verify the draft's attachment inventory and the tested tag
 before marking the release public. Do not push to a release branch unless
 you intend to publish it. Ordinary development branches do not publish.
+
+Each native job uses the release executable for synthetic catalogue searches,
+uniform and skewed upstream startup, deferred catalogue first use, and an
+engineering recall check against a fresh synthetic archive. The
+`performance-smoke-*` artifacts retain one catalogue or startup observation
+per workload with its binary hash and runner environment. The recall report
+identifies the fixture and records exact-match, stale-evidence, and
+conversation isolation checks. Compare
+multiple trials on the same hardware for a performance claim.
 
 The Windows setup EXE is built from the exact checked portable ZIP by
 Inno Setup 6, using the runner's installed compiler. It is per-user,

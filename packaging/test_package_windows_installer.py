@@ -1,6 +1,10 @@
 import hashlib
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
+import textwrap
 import unittest
 import zipfile
 
@@ -64,8 +68,42 @@ class WindowsInstallerTests(unittest.TestCase):
         for section in ("[Registry]", "[UninstallDelete]", "[UninstallRun]"):
             self.assertNotIn(section, script)
         workflow = (ROOT / ".github/workflows/plus-release.yml").read_text()
-        self.assertIn("codex-free-plus-windows-x86_64-setup.exe", workflow)
-        self.assertIn('sha256sum --strict --check "$file.sha256"', workflow)
+        self.assertIn("merge-multiple: false", workflow)
+        self.assertIn(f"codex-free-plus-windows-2025-X64/{ARCHIVE}", workflow)
+        self.assertIn("codex-free-plus-windows-2025-X64/codex-free-plus-windows-x86_64-setup.exe", workflow)
+
+    @unittest.skipUnless(os.name != "nt" and all(shutil.which(name) for name in ("bash", "sha256sum", "cmp")),
+                         "Draft checksum fixture requires the Unix release shell and checksum utilities")
+    def test_draft_rejects_checksum_redirected_to_another_asset(self):
+        workflow = (ROOT / ".github/workflows/plus-release.yml").read_text()
+        _, start, body = workflow.partition("          expected=(\n")
+        verification, stop, _ = body.partition('          if [[ "$EVENT_NAME" == push ]]; then\n')
+        self.assertTrue(start and stop)
+        script = textwrap.dedent(start + verification)
+        paths = verification.split("          )\n", 1)[0].split()
+        self.assertEqual(len(paths), 12)
+        assets = {}
+        for path in paths:
+            asset = self.root / path
+            asset.parent.mkdir(exist_ok=True)
+            asset.write_bytes(path.encode())
+            checksum = asset.with_name(asset.name + ".sha256")
+            digest = hashlib.sha256(asset.read_bytes()).hexdigest()
+            checksum.write_bytes(f"{digest}  {asset.name}\n".encode("ascii"))
+            assets[asset.name] = asset, checksum
+
+        def verify():
+            return subprocess.run(["bash", "-eu", "-o", "pipefail", "-c", script], cwd=self.root,
+                                  capture_output=True, text=True, timeout=5)
+
+        valid = verify()
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+        setup, receipt = assets["codex-free-plus-windows-x86_64-setup.exe"]
+        setup.write_bytes(b"damaged setup")
+        receipt.write_bytes(assets[ARCHIVE][1].read_bytes())
+        redirected = verify()
+        self.assertNotEqual(redirected.returncode, 0)
+        self.assertIn(f"SHA-256 receipt mismatch: codex-free-plus-windows-2025-X64/{setup.name}", redirected.stderr)
 
     def test_release_inputs_reject_missing_or_linked_payload(self):
         source = self.root / "approved.exe"

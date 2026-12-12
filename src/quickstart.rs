@@ -81,6 +81,7 @@ pub fn run(args: QuickstartArgs) -> anyhow::Result<QuickstartOutcome> {
         &mut input,
         &mut output,
         prompt_hidden_password,
+        check_quickstart_port,
     )
 }
 
@@ -185,6 +186,7 @@ fn run_with_io<R, W, F>(
     input: &mut R,
     output: &mut W,
     read_secret: F,
+    check_port: impl FnOnce(u16) -> anyhow::Result<()>,
 ) -> anyhow::Result<QuickstartOutcome>
 where
     R: BufRead,
@@ -205,7 +207,7 @@ where
         }
         // A preflight, not a reservation. No credential changes on a known
         // conflict; final serving bind remains authoritative.
-        check_quickstart_port(port)?;
+        check_port(port)?;
         file_config.insert("port".into(), Value::from(port));
     }
     if file_config
@@ -941,6 +943,16 @@ mod tests {
         input: &str,
         secrets: &[&str],
     ) -> (anyhow::Result<QuickstartOutcome>, String) {
+        run_test_wizard_with_port_check(args, environment, input, secrets, |_| Ok(()))
+    }
+
+    fn run_test_wizard_with_port_check(
+        args: QuickstartArgs,
+        environment: QuickstartEnvironment,
+        input: &str,
+        secrets: &[&str],
+        check_port: impl FnOnce(u16) -> anyhow::Result<()>,
+    ) -> (anyhow::Result<QuickstartOutcome>, String) {
         let mut input = Cursor::new(input.as_bytes());
         let mut output = Vec::new();
         let mut secrets: VecDeque<String> = secrets.iter().map(|value| value.to_string()).collect();
@@ -956,6 +968,7 @@ mod tests {
                     io::Error::new(io::ErrorKind::UnexpectedEof, "no test secret remains")
                 })
             },
+            check_port,
         );
         (result, String::from_utf8(output).unwrap())
     }
@@ -1061,7 +1074,13 @@ mod tests {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let mut request = args(config.clone(), &project);
         request.port = Some(listener.local_addr().unwrap().port());
-        let (result, output) = run_test_wizard(request, environment(&root, &project), "", &[]);
+        let (result, output) = run_test_wizard_with_port_check(
+            request,
+            environment(&root, &project),
+            "",
+            &[],
+            check_quickstart_port,
+        );
         assert!(result.unwrap_err().to_string().contains("unavailable"));
         assert!(output.is_empty());
         assert_eq!(fs::read(&config).unwrap(), original);
@@ -1078,14 +1097,9 @@ mod tests {
         let input = format!("\n\n\n\n{TUNNEL_ID}\nn\n");
 
         let mut request = args(config_path.clone(), &project);
-        let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let port = 43210;
         request.port = Some(port);
-        let (result, output) = run_test_wizard(
-            request,
-            environment,
-            &input,
-            &[RUNTIME_KEY],
-        );
+        let (result, output) = run_test_wizard(request, environment, &input, &[RUNTIME_KEY]);
         let outcome = result.unwrap();
         assert!(!outcome.start_server);
         assert_eq!(outcome.work_dir, fs::canonicalize(&project).unwrap());

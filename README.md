@@ -1330,7 +1330,7 @@ Forwarded calls preserve upstream text blocks, images, structured content, the t
 
 The generic dispatcher cannot reproduce the selected upstream tool's host-level approval semantics in ChatGPT because its downstream annotations are fixed before `source` and `tool` are known. `mcp_call_tool` therefore advertises conservative potentially-destructive/open-world hints. The agent can inspect the selected tool's exact annotations through `mcp_get_tool`, but the connector host still approves the generic dispatcher as one capability. Use direct mode when per-tool connector annotations and approval boundaries are required.
 
-The private catalogue is a startup snapshot. Dynamic upstream `tools/list_changed` notifications are not projected into the fixed surface; restart Codex Free to rematerialize a changed catalogue.
+By default, Codex Free discovers the private catalogue during startup. Set `"performance": {"deferCatalogStartup": true}` or choose **Performance → Private MCP connections → On first use** in the desktop manager's launch overrides to defer that work. Native tools are available before private discovery. The first catalogue request waits for discovery, and later requests reuse the same connections and index. Direct and gateway servers still register during startup. Restart the bridge to refresh the snapshot after an upstream changes its tool list.
 
 ### Direct mode
 

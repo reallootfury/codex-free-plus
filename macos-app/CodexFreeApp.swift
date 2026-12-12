@@ -13,9 +13,14 @@ final class BridgeController: ObservableObject {
             settingsMessage = "Workspace preferences changed."
             transcriptAccess = .configured
             invalidateMemory()
-            commandReview = ""; commandInventory = []; commandPlan = nil
+            resetCommandReview()
             mcpInventory = nil; mcpConfigurationGeneration = UUID()
             mcpStatus = "Inspect the selected configuration on demand."
+            mcpEditorName = ""; mcpEditorNames = []; mcpEditorFields = [:]; mcpEditorRevision = nil
+            mcpEditorStatus = "Configuration changed. Load an entry from this profile."
+            tunnelID = ""; tunnelKey = ""; tunnelReference = ""; tunnelRevision = nil
+            tunnelRemoveLegacy = false
+            tunnelStatus = "Configuration changed. Load its tunnel settings."
         }
     }
     @Published var executable: String { didSet { if executable != oldValue { settingsMessage = "Workspace preferences changed."; transcriptAccess = .configured; invalidateMemory() } } }
@@ -38,14 +43,169 @@ final class BridgeController: ObservableObject {
     @Published private(set) var commandReviewBusy = false
     @Published private(set) var commandInventory = [CommandInventoryRow]()
     @Published private(set) var commandPlan: BrewProvisionPlan?
+    @Published var commandTarget = "" { didSet { if oldValue != commandTarget { resetCommandReview() } } }
+    @Published var commandCategory = "all" { didSet { if oldValue != commandCategory { resetCommandReview() } } }
+    @Published var commandCopySource = "" { didSet { if oldValue != commandCopySource { resetCommandReview() } } }
+    @Published var selectedCommands = Set<String>()
+    private var commandReviewGeneration = UUID()
+    var commandConfiguration: String { commandTarget.isEmpty ? configuration : commandTarget }
+    private func resetCommandReview() {
+        commandReviewGeneration = UUID()
+        commandReview = ""; commandInventory = []; commandPlan = nil
+        selectedCommands.removeAll()
+    }
+    var commandConnectionOptions: [(path: String, label: String)] {
+        var result: [(String, String)] = [(configuration, "Current: " + (selectedProfile ?? URL(fileURLWithPath: configuration).lastPathComponent))]
+        var seen: Set<String> = [configuration]
+        for entry in localConnections where entry.readable {
+            if seen.insert(entry.path).inserted {
+                result.append((entry.path, connectionLabel(entry)))
+            }
+        }
+        for profile in savedProfiles {
+            let path = paths.restoreSavedPath(profile.configuration)
+            if seen.insert(path).inserted { result.append((path, profile.name)) }
+        }
+        if !commandTarget.isEmpty, seen.insert(commandTarget).inserted {
+            result.append((commandTarget, URL(fileURLWithPath: commandTarget).lastPathComponent))
+        }
+        return result
+    }
+    func chooseCommandConfiguration() {
+        guard !commandReviewBusy, !maintenanceBusy else { return }
+        let picker = NSOpenPanel()
+        picker.canChooseFiles = true; picker.canChooseDirectories = false
+        picker.allowsMultipleSelection = false
+        picker.directoryURL = paths.home.appendingPathComponent(".codex-free")
+        if picker.runModal() == .OK, let url = picker.url { commandTarget = url.path }
+    }
+    var commandPermissionBlocker: String? {
+        if commandReviewBusy || maintenanceBusy || pendingStart != nil || startingAll {
+            return "Finish the current operation first."
+        }
+        let target = commandConfiguration
+        if runs.slots.contains(where: { runs[$0]?.selection.configuration == target }) {
+            return "Stop the target server before changing its command permissions."
+        }
+        return nil
+    }
+    private func commandTargetHasListener(_ target: String) -> Bool {
+        let binaries = [executable] + savedProfiles.map { paths.restoreSavedPath($0.executable) }
+        return externalBridgeConfigurationActivity(target, executables: binaries) != .stopped
+    }
+    private struct CommandPermissionResponse: Decodable {
+        var revision: String?
+        var commands: [String]?
+        var saved: Bool?
+        var error: String?
+    }
+    func approveSelectedCommands() {
+        if let blocker = commandPermissionBlocker { commandReview = blocker; return }
+        let selected = commandConfiguration, generation = commandReviewGeneration
+        let names = commandInventory.filter { $0.canGrant && selectedCommands.contains($0.command) }.map(\.command)
+        guard !names.isEmpty, names.count <= 64,
+              selected.hasPrefix("/"),
+              let helper = Bundle.main.url(forResource: "development_tools", withExtension: "py") else {
+            commandReview = "Review and select installed commands first (up to 64)."
+            return
+        }
+        guard !commandTargetHasListener(selected) else {
+            commandReview = "The target server is running or another bridge's configuration cannot be verified. Stop the relevant bridge and review again."
+            return
+        }
+        let env = paths.environment(base: ProcessInfo.processInfo.environment), home = paths.home
+        let args = ["python3", "-I", "-B", helper.path, "--config", selected, "--permission-editor"]
+        guard let request = try? JSONSerialization.data(withJSONObject: ["action": "review", "commands": names]) else { return }
+        commandReviewBusy = true
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                guard let run = try? runUtility("/usr/bin/env", arguments: args, cwd: home, environment: env, input: request),
+                      run.status == 0 else { return nil as CommandPermissionResponse? }
+                return try? JSONDecoder().decode(CommandPermissionResponse.self, from: Data(run.text.utf8))
+            }.value
+            defer { commandReviewBusy = false }
+            guard commandConfiguration == selected, generation == commandReviewGeneration else { return }
+            guard let revision = result?.revision, let reviewed = result?.commands,
+                  Set(reviewed) == Set(names), reviewed.count == names.count else {
+                commandReview = "Permission review changed or failed. Refresh the inventory and select again."
+                return
+            }
+            let alert = NSAlert()
+            alert.messageText = "Approve selected command permissions?"
+            alert.informativeText = "Target: " + selected + "\n\n" + reviewed.joined(separator: ", ") +
+                "\n\nConfirm that this server is stopped, including independently launched instances. Only these names will be added. Other settings stay unchanged and an original backup is retained."
+            alert.addButton(withTitle: "Approve")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn,
+                  commandConfiguration == selected, generation == commandReviewGeneration,
+                  !maintenanceBusy, pendingStart == nil, !startingAll,
+                  !runs.slots.contains(where: { runs[$0]?.selection.configuration == selected }),
+                  !commandTargetHasListener(selected),
+                  let payload = try? JSONSerialization.data(withJSONObject: ["action": "apply", "commands": reviewed, "revision": revision]) else {
+                commandReview = "No permissions changed."
+                return
+            }
+            let saved = await Task.detached(priority: .utility) {
+                guard let run = try? runUtility("/usr/bin/env", arguments: args, cwd: home, environment: env, input: payload),
+                      run.status == 0,
+                      let result = try? JSONDecoder().decode(CommandPermissionResponse.self, from: Data(run.text.utf8)) else { return false }
+                return result.saved == true && result.commands == reviewed
+            }.value
+            resetCommandReview()
+            commandReview = saved ? "Approved \(reviewed.count) commands for the selected configuration. Backup retained. Start the target server when ready." :
+                "Permission update was not confirmed. Review the target configuration before retrying."
+        }
+    }
     @Published private(set) var mcpInventory: MCPInventory?
     @Published private(set) var mcpStatus = "Inspect the selected configuration on demand."
     @Published private(set) var mcpInspection: UUID?
+    @Published var mcpEditorName = ""
+    @Published var mcpEditorFields: [String: String] = [:]
+    @Published private(set) var mcpEditorNames: [String] = []
+    @Published private(set) var mcpEditorStatus = "Enter a new name or list existing entries, then load the form."
+    private var mcpEditorRevision: String?
+    private var mcpEditorLoadedName = ""
+    private var mcpEditorLoadedConfig = ""
+    private struct MCPFormResponse: Decodable {
+        var names: [String]?
+        var total: Int?
+        var fields: [String: String]?
+        var revision: String?
+        var exists: Bool?
+        var protected: Bool?
+        var saved: Bool?
+        var unchanged: Bool?
+        var error: String?
+        var inventory: MCPInventory?
+    }
     private var mcpConfigurationGeneration = UUID()
+    @Published var tunnelID = ""
+    @Published var tunnelKey = ""
+    @Published var tunnelReference = ""
+    @Published var tunnelRemoveLegacy = false
+    @Published private(set) var tunnelStatus = "Load the selected configuration before setup."
+    private var tunnelRevision: String?
+    struct LocalConnection: Decodable, Identifiable, Equatable {
+        let path: String
+        let tunnel: String
+        let credential: Bool
+        let integrations: [String]
+        let total: Int
+        let readable: Bool
+        var id: String { path }
+        var integrationSummary: String {
+            let summary = integrations.isEmpty ? "No explicit MCP integrations" : integrations.joined(separator: ", ")
+            let more = total > integrations.count ? " (+\(total - integrations.count) more)" : ""
+            return summary + more
+        }
+    }
+    @Published private(set) var localConnections = [LocalConnection]()
+    @Published private(set) var connectionsBusy = false
+    @Published private(set) var connectionsStatus = "Inspect local configuration files to discover connections."
     @Published private(set) var active = false
     @Published private(set) var externalListener = false
     @Published var developmentPort = UserDefaults.standard.string(forKey: "plusDevelopmentPort") ?? "" {
-        didSet { if portArguments(developmentPort) != nil { UserDefaults.standard.set(developmentPort, forKey: "plusDevelopmentPort") } }
+        didSet { if selectedProfile == nil, developmentPort != oldValue, portArguments(developmentPort) != nil { UserDefaults.standard.set(developmentPort, forKey: "plusDevelopmentPort") } }
     }
     @Published private(set) var status = "Stopped"
     @Published private(set) var toolCount: Int?
@@ -192,14 +352,11 @@ final class BridgeController: ObservableObject {
         developmentPort = value.port
         profileName = selectedProfile ?? ""
         report = nil
-        commandReview = ""
-        commandInventory = []
-        commandPlan = nil
+        resetCommandReview()
         externalListener = false
         syncSelectedRun()
         diagnosticMessage = active ? "Selected a running managed server." : "Profile changed; validate before starting."
         invalidateMemory()
-        persistPaths(executable: executable)
         settingsMessage = active ? "Running profile selected." : "Profile loaded. Validate or start when ready."
     }
 
@@ -256,6 +413,9 @@ final class BridgeController: ObservableObject {
     }
 
     private func persistPaths(executable binary: String) {
+        // Named profiles have their own storage; selecting or starting one
+        // must not replace the default workspace on the next app launch.
+        guard selectedProfile == nil else { return }
         let defaults = UserDefaults.standard
         defaults.set(project, forKey: "projectPath")
         defaults.set(configuration, forKey: "configurationPath")
@@ -266,6 +426,11 @@ final class BridgeController: ObservableObject {
 
     func saveSettings() {
         guard !active, !maintenanceBusy else { return }
+        if let name = selectedProfile {
+            profileName = name
+            saveProfile()
+            return
+        }
         guard [project, configuration, executable].allSatisfy({ $0.hasPrefix("/") && !$0.contains("\0") }) else {
             settingsMessage = "Enter absolute paths before saving."
             return
@@ -273,9 +438,220 @@ final class BridgeController: ObservableObject {
         persistPaths(executable: executable)
     }
 
-    func inspectIntegrations() {
-        guard mcpInspection == nil, configuration.hasPrefix("/"),
+    private var workspaceConfig: String { selectedProfile == nil ? configuration : workspaceSelection?.configuration ?? configuration }
+
+    func connectionLabel(_ entry: LocalConnection) -> String {
+        let names = savedProfiles.filter { $0.configuration == entry.path }.map(\.name)
+        if !names.isEmpty { return names.joined(separator: ", ") }
+        if let first = entry.integrations.first { return first.replacingOccurrences(of: "_", with: " ") }
+        if entry.path == workspaceConfig { return "Codex-Free-Plus" }
+        let stem = URL(fileURLWithPath: entry.path).deletingPathExtension().lastPathComponent
+        if ["codex", "codex.config", "config", "mac-settings"].contains(stem.lowercased()) { return "Codex-Free-Plus" }
+        return stem.replacingOccurrences(of: "[._-]config$", with: "", options: [.regularExpression, .caseInsensitive])
+    }
+
+    func isWorkspaceConnection(_ entry: LocalConnection) -> Bool { entry.path == workspaceConfig }
+
+    func revealConnectionKey(_ entry: LocalConnection) {
+        let confirm = NSAlert()
+        confirm.messageText = "Reveal runtime API key?"
+        confirm.informativeText = "The key for \(connectionLabel(entry)) will be visible in a local dialog until you close it. Do not share or capture it."
+        confirm.addButton(withTitle: "Reveal")
+        confirm.addButton(withTitle: "Cancel")
+        guard confirm.runModal() == .alertFirstButtonReturn else { return }
+        Task {
+            let key = await Task.detached(priority: .utility) {
+                localConnectionKey(entry.path, expectedTunnel: entry.tunnel)
+            }.value
+            let alert = NSAlert()
+            alert.messageText = connectionLabel(entry)
+            if let key {
+                alert.informativeText = "Runtime API key (local only)"
+                let field = NSTextField(string: key)
+                field.isEditable = false
+                field.isSelectable = true
+                field.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+                field.frame = NSRect(x: 0, y: 0, width: 440, height: 26)
+                alert.accessoryView = field
+                alert.addButton(withTitle: "Hide key")
+                _ = alert.runModal()
+                field.stringValue = ""
+                alert.accessoryView = nil
+            } else {
+                alert.informativeText = "The credential is unavailable to this application, has changed, or is not in a private local file. Refresh the connection or use its original credential source."
+                alert.addButton(withTitle: "Close")
+                _ = alert.runModal()
+            }
+        }
+    }
+
+    private struct ConnectionInspection: Decodable {
+        let connections: [LocalConnection]
+        let inventory: MCPInventory?
+    }
+
+    func refreshConnections(inspectSelected: Bool = false) {
+        guard !connectionsBusy,
               let helper = Bundle.main.url(forResource: "development_tools", withExtension: "py") else { return }
+        let candidates = [workspaceConfig, configuration] + savedProfiles.map(\.configuration)
+        let inputs = candidates.filter { $0.hasPrefix("/") }
+        guard !inputs.isEmpty else { return }
+        let env = paths.environment(base: ProcessInfo.processInfo.environment), home = paths.home
+        let selected = configuration, generation = mcpConfigurationGeneration
+        let combined = inspectSelected && mcpInspection == nil && inputs.contains(selected)
+        let request = UUID()
+        if combined {
+            mcpInspection = request
+            mcpStatus = "Inspecting selected profile…"
+        }
+        connectionsBusy = true
+        connectionsStatus = "Inspecting local configuration files…"
+        Task {
+            let report = await Task.detached(priority: .utility) {
+                let options = combined ? ["--inspect-selected", selected] : []
+                guard let result = try? runUtility("/usr/bin/env", arguments: ["python3", "-I", "-B", helper.path,
+                    "--connection-inventory"] + inputs + options, cwd: home, environment: env, retainedOutputLimit: 65_536),
+                      result.status == 0 else { return nil as ConnectionInspection? }
+                let decoder = JSONDecoder()
+                decoder.keyDecodingStrategy = .convertFromSnakeCase
+                let data = Data(result.text.utf8)
+                if combined { return try? decoder.decode(ConnectionInspection.self, from: data) }
+                return (try? decoder.decode([LocalConnection].self, from: data)).map {
+                    ConnectionInspection(connections: $0, inventory: nil)
+                }
+            }.value
+            connectionsBusy = false
+            if combined, mcpInspection == request {
+                mcpInspection = nil
+                if mcpConfigurationGeneration == generation {
+                    if let inventory = report?.inventory, inventory.isValid {
+                        displayMCPInventory(inventory)
+                    } else {
+                        inspectIntegrations()
+                    }
+                }
+            }
+            guard let rows = report?.connections else { connectionsStatus = "Inspection failed. Check selected paths."; return }
+            if localConnections != rows { localConnections = rows }
+            connectionsStatus = "\(rows.count) local configurations found. This is not a live tunnel connectivity test."
+        }
+    }
+
+    func importConnection(_ existing: String? = nil) {
+        guard !profileBusy, profileStoreReadable, savedProfiles.count < 16 else { return }
+        let path: String
+        if let existing { path = existing } else {
+            let picker = NSOpenPanel()
+            picker.canChooseFiles = true; picker.canChooseDirectories = false
+            picker.allowsMultipleSelection = false
+            picker.directoryURL = paths.home.appendingPathComponent(".codex-free")
+            guard picker.runModal() == .OK, let url = picker.url else { return }
+            path = url.path
+        }
+        guard FileManager.default.isReadableFile(atPath: path),
+              path != workspaceConfig, !savedProfiles.contains(where: { $0.configuration == path }) else {
+            settingsMessage = "This configuration is already registered or unreadable."
+            return
+        }
+        let picker = NSOpenPanel()
+        picker.canChooseFiles = false; picker.canChooseDirectories = true
+        picker.allowsMultipleSelection = false
+        picker.message = "Choose the workspace this connection may access."
+        guard picker.runModal() == .OK, let directory = picker.url else { return }
+        let alert = NSAlert()
+        alert.messageText = "Name this connection"
+        alert.informativeText = "Import a configuration reference only. No server will start."
+        let name = NSTextField(string: localConnections.first(where: { $0.path == path }).map(connectionLabel) ?? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent)
+        name.frame = NSRect(x: 0, y: 0, width: 300, height: 24)
+        alert.accessoryView = name
+        alert.addButton(withTitle: "Import")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let profile = SavedBridgeProfile(name: name.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            project: directory.path, configuration: path, executable: executable, port: "", capture: "")
+        guard profile.valid, !savedProfiles.contains(where: { $0.name == profile.name }),
+              storeProfiles(savedProfiles + [profile]) else {
+            settingsMessage = "Use a unique name and valid absolute paths."
+            return
+        }
+        settingsMessage = "Connection imported. Select it to inspect or edit integrations."
+        refreshConnections()
+    }
+
+    func editTunnel(_ action: String) {
+        guard mcpInspection == nil, !profileBusy, configuration.hasPrefix("/"),
+              let helper = Bundle.main.url(forResource: "development_tools", withExtension: "py") else {
+            tunnelStatus = "Choose a configuration and finish current operations."
+            return
+        }
+        let selected = configuration, generation = mcpConfigurationGeneration
+        var payload: [String: Any] = ["action": action]
+        if action == "tunnel-save" {
+            guard let revision = tunnelRevision else {
+                tunnelStatus = "Load the selected configuration before saving."
+                return
+            }
+            let alert = NSAlert()
+            alert.messageText = "Save native tunnel configuration?"
+            alert.informativeText = "The runtime key is stored in a separate private local file. Existing key files are not replaced. Configuration changes take effect after the affected bridge restarts. No server will be started or stopped."
+            alert.addButton(withTitle: "Save")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn, configuration == selected,
+                  mcpConfigurationGeneration == generation else { return }
+            payload["revision"] = revision
+            payload["tunnelId"] = tunnelID
+            payload["apiKeyRef"] = tunnelReference
+            payload["key"] = tunnelKey
+            payload["removeLegacy"] = tunnelRemoveLegacy
+        }
+        guard let input = try? JSONSerialization.data(withJSONObject: payload), input.count <= 1024 else {
+            tunnelStatus = "Setup exceeds the 1 KiB input limit. Use a shorter reference or Terminal quickstart."
+            return
+        }
+        tunnelKey = ""
+        let env = paths.environment(base: ProcessInfo.processInfo.environment), home = paths.home
+        let request = UUID()
+        mcpInspection = request
+        tunnelStatus = "Updating local tunnel settings…"
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                guard let output = try? runUtility("/usr/bin/env", arguments: ["python3", "-I", "-B", helper.path,
+                    "--config", selected, "--mcp-editor"], cwd: home, environment: env,
+                    input: input, retainedOutputLimit: 65_536), output.status == 0 else { return nil as MCPFormResponse? }
+                return try? JSONDecoder().decode(MCPFormResponse.self, from: Data(output.text.utf8))
+            }.value
+            guard mcpInspection == request else { return }
+            mcpInspection = nil
+            guard mcpConfigurationGeneration == generation else { return }
+            guard let result, result.error == nil else {
+                tunnelRevision = nil
+                tunnelStatus = "Setup failed. Check the selected path, tunnel ID, key/reference and legacy authentication option; reload before retrying."
+                return
+            }
+            if let fields = result.fields, let revision = result.revision {
+                tunnelRevision = revision
+                tunnelID = fields["tunnelId"] ?? ""
+                tunnelReference = fields["apiKeyRef"] ?? ""
+                tunnelRemoveLegacy = false
+                tunnelStatus = fields["legacy"] == "true" ? "Legacy HTTP authentication detected. Explicitly approve conversion to a native tunnel." : "Settings loaded. Enter a new key or reuse a credential reference."
+            } else if result.saved == true {
+                tunnelRevision = nil
+                tunnelReference = ""
+                tunnelRemoveLegacy = false
+                mcpInventory = nil; mcpEditorRevision = nil
+                tunnelStatus = "Saved locally. Load to view the credential reference. Restart only this bridge when ready."
+                refreshConnections()
+            }
+        }
+    }
+
+    func inspectIntegrations() {
+        guard mcpInspection == nil else { return }
+        guard configuration.hasPrefix("/"),
+              let helper = Bundle.main.url(forResource: "development_tools", withExtension: "py") else {
+            mcpStatus = "Select an absolute configuration path and verify the installed inspection helper."
+            return
+        }
         let selected = configuration
         let generation = mcpConfigurationGeneration
         let env = paths.environment(base: ProcessInfo.processInfo.environment)
@@ -286,19 +662,100 @@ final class BridgeController: ObservableObject {
         Task {
             let inventory = await Task.detached(priority: .utility) {
                 guard let result = try? runUtility("/usr/bin/env", arguments: ["python3", "-I", "-B", helper.path,
-                    "--config", selected, "--mcp-inventory"], cwd: home, environment: env,
+                    "--config", selected, "--mcp-editor"], cwd: home, environment: env,
+                    input: Data("{\"action\":\"inspect\"}".utf8),
                     retainedOutputLimit: 65_536), result.status == 0 else { return nil as MCPInventory? }
                 return MCPInventory.parse(result.text)
             }.value
             guard mcpInspection == request else { return }
             mcpInspection = nil
             guard mcpConfigurationGeneration == generation else { return }
-            mcpInventory = inventory
-            if let inventory, inventory.issue == nil {
-                mcpStatus = inventory.truncated ? "Showing \(inventory.rows.count) of \(inventory.total) entries." :
-                    "\(inventory.total) explicitly configured entries."
-            } else {
-                mcpStatus = "Could not inspect the selected integration configuration."
+            displayMCPInventory(inventory)
+        }
+    }
+
+    private func displayMCPInventory(_ inventory: MCPInventory?) {
+        mcpInventory = inventory
+        mcpEditorNames = inventory?.names?.compactMap { $0 } ?? []
+        if let inventory, inventory.issue == nil {
+            mcpStatus = inventory.truncated ? "Showing \(inventory.rows.count) of \(inventory.total) entries." :
+                (inventory.total == 0 ? "No explicit MCP entries in this configuration. Select the bridge profile that owns the integration." : "\(inventory.total) explicitly configured entries.")
+        } else {
+            mcpStatus = "Could not inspect the selected integration configuration."
+        }
+    }
+
+    func editIntegration(_ action: String, preset: Bool = false, http: Bool = false, template: String? = nil) {
+        guard mcpInspection == nil, !profileBusy, configuration.hasPrefix("/"),
+              let helper = Bundle.main.url(forResource: "development_tools", withExtension: "py") else {
+            mcpEditorStatus = "Choose a configuration and wait for current operations to finish."
+            return
+        }
+        if preset { mcpEditorName = "Roblox_Studio" }
+        if template == "github" { mcpEditorName = "GitHub" }
+        if template == "playwright" { mcpEditorName = "Playwright" }
+        let selected = configuration, name = mcpEditorName, generation = mcpConfigurationGeneration
+        var payload: [String: Any] = ["action": action, "name": name]
+        if preset { payload["preset"] = true }
+        if http { payload["preset"] = "http" }
+        if let template { payload["preset"] = template }
+        if action == "save" || action == "remove" {
+            guard let revision = mcpEditorRevision, name == mcpEditorLoadedName, selected == mcpEditorLoadedConfig else {
+                mcpEditorStatus = "Load this entry before saving or removing it."
+                return
+            }
+            payload["revision"] = revision
+            if action == "save" { payload["fields"] = mcpEditorFields }
+        }
+        guard let input = try? JSONSerialization.data(withJSONObject: payload), input.count <= 1024 else {
+            mcpEditorStatus = "Form exceeds the 1 KiB editor request limit; use the configuration file for large entries."
+            return
+        }
+        if action == "save" || action == "remove" {
+            let alert = NSAlert()
+            alert.messageText = "Apply MCP change?"
+            alert.informativeText = "Change this selected configuration? Only trust servers you intend to run. A backup is retained. Restart this bridge and refresh client tools afterward. No server is started now."
+            alert.addButton(withTitle: "Apply")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn, configuration == selected, mcpConfigurationGeneration == generation else { return }
+        }
+        let env = paths.environment(base: ProcessInfo.processInfo.environment), home = paths.home
+        let request = UUID()
+        mcpInspection = request
+        mcpEditorStatus = "Working with local configuration…"
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                guard let output = try? runUtility("/usr/bin/env", arguments: ["python3", "-I", "-B", helper.path,
+                    "--config", selected, "--mcp-editor"], cwd: home, environment: env,
+                    input: input, retainedOutputLimit: 65_536), output.status == 0 else { return nil as MCPFormResponse? }
+                let decoder = JSONDecoder()
+                decoder.keyDecodingStrategy = .convertFromSnakeCase
+                return try? decoder.decode(MCPFormResponse.self, from: Data(output.text.utf8))
+            }.value
+            guard mcpInspection == request else { return }
+            mcpInspection = nil
+            guard mcpConfigurationGeneration == generation else { return }
+            guard let result, result.error == nil else {
+                mcpEditorRevision = nil
+                mcpEditorStatus = "Operation failed. Check the fields, permissions and selected file, or reload after a change."
+                return
+            }
+            if let names = result.names {
+                mcpEditorNames = names
+                mcpEditorStatus = "\(names.count) of \(result.total ?? names.count) explicit entries. Select a name and load it."
+            } else if let fields = result.fields, let revision = result.revision {
+                mcpEditorFields = fields
+                mcpEditorRevision = revision
+                mcpEditorLoadedName = name; mcpEditorLoadedConfig = selected
+                mcpEditorStatus = (result.exists == true ? "Existing entry loaded. " : "New entry ready. ") +
+                    (result.protected == true ? "Additional protected settings will be preserved. " : "") + "Review fields, then save."
+            } else if result.saved == true {
+                mcpEditorRevision = nil
+                mcpEditorStatus = result.unchanged == true ? "No changes. No restart or backup needed." :
+                    "Saved with backup. Restart the selected bridge and refresh client tools when ready."
+                mcpEditorNames = result.inventory?.names?.compactMap { $0 } ?? []
+                mcpInventory = result.inventory
+                mcpStatus = "\(result.inventory?.total ?? 0) explicitly configured entries. Live connectivity is not checked."
             }
         }
     }
@@ -311,12 +768,14 @@ final class BridgeController: ObservableObject {
         var command = "python3 -I -B " + quote(helper.path) + " --provision " + quote(profile) + " --install"
         for tool in tools { command += " --tool " + quote(tool) }
         if reviewAccess {
-            guard !active, !externalListener, configuration.hasPrefix("/"), !configuration.contains("\0"),
-                  FileManager.default.isReadableFile(atPath: configuration) else {
+            let target = commandConfiguration
+            guard commandPermissionBlocker == nil, !commandTargetHasListener(target),
+                  target.hasPrefix("/"), !target.contains("\0"),
+                  FileManager.default.isReadableFile(atPath: target) else {
                 commandReview = "Stop the relevant bridge and choose an existing configuration first."
                 return
             }
-            command += " --config " + quote(configuration)
+            command += " --config " + quote(target)
         }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(command, forType: .string)
@@ -346,15 +805,15 @@ final class BridgeController: ObservableObject {
             commandReview = blocker
             return
         }
-        // A fresh complete performance-profile plan, not the last targeted row.
+        // A fresh complete category plan, not the last targeted row.
         // The exact packages still require native confirmation and revalidation.
-        reviewCommands(confirmBulk: true)
+        reviewCommands(profile: commandCategory, confirmBulk: true)
     }
 
     func reviewCommands(profile: String = "performance", tools: [String] = [], expected: BrewProvisionPlan? = nil,
                         confirmBulk: Bool = false) {
         guard !commandReviewBusy, !maintenanceBusy else { return }
-        let selected = configuration
+        let selected = commandConfiguration, generation = commandReviewGeneration
         guard selected.hasPrefix("/"), !selected.contains("\0"),
               FileManager.default.isReadableFile(atPath: selected) else {
             commandReview = "Choose a readable, existing configuration first."
@@ -369,18 +828,20 @@ final class BridgeController: ObservableObject {
         commandReviewBusy = true
         commandPlan = nil
         commandInventory = []
+        selectedCommands.removeAll()
         commandReview = "Inspecting the selected configuration and launch PATH…"
         let home = paths.home
         let toolArgs = tools.flatMap { ["--tool", $0] }
-        let reviewArgs = ["python3", "-I", "-B", helper.path, "--config", selected, "--review-profile", profile] + toolArgs
+        let copyArgs = commandCopySource.isEmpty || commandCopySource == selected ? [] : ["--copy-permissions-from", commandCopySource]
+        let reviewArgs = ["python3", "-I", "-B", helper.path, "--config", selected, "--review-profile", profile] + toolArgs + copyArgs
         let provisionArgs = ["python3", "-I", "-B", helper.path, "--provision", profile] + toolArgs
         Task {
             let snapshot = await Task.detached(priority: .utility) {
-                let report = try? runUtility("/usr/bin/env", arguments: reviewArgs, cwd: home, environment: env)
+                let report = try? runUtility("/usr/bin/env", arguments: reviewArgs, cwd: home, environment: env, retainedOutputLimit: 65_536)
                 return report.flatMap { $0.status == 0 ? CommandReviewSnapshot.parse($0.text) : nil }
             }.value
             defer { commandReviewBusy = false }
-            guard self.configuration == selected else {
+            guard commandConfiguration == selected, commandReviewGeneration == generation else {
                 commandReview = "Configuration selection changed. Review again."
                 return
             }
@@ -410,7 +871,7 @@ final class BridgeController: ObservableObject {
                 commandReview += "\nAnother maintenance operation is running."
                 return
             }
-            guard expected != nil || (confirmBulk && profile == "performance" && tools.isEmpty && plan.selected == nil) else {
+            guard expected != nil || (confirmBulk && profile == commandCategory && tools.isEmpty && plan.selected == nil) else {
                 commandReview += "\nUse Install all missing tools for the full profile, or Install reviewed package for a targeted plan."
                 return
             }
@@ -427,7 +888,7 @@ final class BridgeController: ObservableObject {
             alert.addButton(withTitle: "Install")
             alert.addButton(withTitle: "Not now")
             guard alert.runModal() == .alertFirstButtonReturn,
-                  !maintenanceBusy, configuration == selected else { return }
+                  !maintenanceBusy, commandConfiguration == selected, commandReviewGeneration == generation else { return }
             maintenanceBusy = true
             defer { maintenanceBusy = false }
             commandReview = "Installing reviewed developer tools…"
@@ -462,15 +923,15 @@ final class BridgeController: ObservableObject {
                 }
                 return (true, "Installation complete; command permissions remain unchanged. Restart a running bridge to refresh PATH.")
             }.value
-            guard self.configuration == selected else {
+            guard commandConfiguration == selected, commandReviewGeneration == generation else {
                 commandReview = installed.1 + " Configuration selection changed; review again."
                 return
             }
             if let updated = await Task.detached(priority: .utility, operation: {
                 try? runUtility("/usr/bin/env",
-                    arguments: ["python3", "-I", "-B", helper.path, "--config", selected, "--review-profile", profile],
-                    cwd: home, environment: env)
-            }).value, updated.status == 0, self.configuration == selected,
+                    arguments: ["python3", "-I", "-B", helper.path, "--config", selected, "--review-profile", profile] + copyArgs,
+                    cwd: home, environment: env, retainedOutputLimit: 65_536)
+            }).value, updated.status == 0, commandConfiguration == selected, commandReviewGeneration == generation,
                 let refreshed = CommandReviewSnapshot.parse(updated.text) {
                 commandInventory = refreshed.rows
                 commandPlan = refreshed.plan
@@ -901,11 +1362,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 enum Page: String, CaseIterable, Identifiable {
-    case bridge = "Workspace", integrations = "Integrations", performance = "Performance", memory = "Memory", storage = "Storage", diagnostics = "Diagnostics", settings = "Settings"
+    case bridge = "Workspace", profiles = "Profiles", integrations = "Integrations", performance = "Performance", memory = "Memory", storage = "Storage", diagnostics = "Diagnostics", settings = "Settings"
     var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .profiles: return "Connections"
+        case .integrations: return "Attached tools"
+        default: return rawValue
+        }
+    }
     var symbol: String {
         switch self {
         case .bridge: return "point.3.connected.trianglepath.dotted"
+        case .profiles: return "server.rack"
         case .integrations: return "puzzlepiece.extension"
         case .memory: return "brain"
         case .storage: return "internaldrive"
@@ -988,6 +1457,46 @@ private struct WorkspaceSection<Content: View>: View {
     }
 }
 
+// Use an explicit button at every nesting level; native DisclosureGroup
+// styling can leave only the chevron interactive in nested content.
+private struct ClickableDisclosure<Content: View>: View {
+    let title: String
+    let externalExpansion: Binding<Bool>?
+    let content: Content
+    @State private var localExpansion = false
+
+    init(_ title: String, isExpanded: Binding<Bool>? = nil, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.externalExpansion = isExpanded
+        self.content = content()
+    }
+
+    var body: some View {
+        let expansion = externalExpansion ?? $localExpansion
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                expansion.wrappedValue.toggle()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: expansion.wrappedValue ? "chevron.down" : "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 14)
+                        .accessibilityHidden(true)
+                    Text(title)
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expansion.wrappedValue ? "Expanded" : "Collapsed")
+            if expansion.wrappedValue {
+                content.padding(.leading, 22)
+            }
+        }
+    }
+}
+
 private struct MetricTile: View {
     let title: String
     let value: String
@@ -1006,7 +1515,10 @@ private struct MetricTile: View {
 
 struct MainView: View {
     @ObservedObject var controller: BridgeController
-    @State private var page: Page = .bridge
+    @State private var page: Page = .profiles
+    @State private var showConnectionSettings = false
+    @State private var showDiscoveredConnections = false
+    @State private var showIntegrationConnections = false
     @State private var confirmCleanup = false
     @AppStorage("plusAppearance") private var appearance = "System"
     @Environment(\.colorScheme) private var scheme
@@ -1029,7 +1541,7 @@ struct MainView: View {
                 Button { page = item } label: {
                     HStack(spacing: InterfaceMetrics.smallGap) {
                         Image(systemName: item.symbol).frame(width: 24)
-                        Text(item.rawValue).fontWeight(page == item ? .semibold : .regular)
+                        Text(item.displayName).fontWeight(page == item ? .semibold : .regular)
                         Spacer(minLength: 0)
                         if page == item { Image(systemName: "chevron.right").font(.caption2) }
                     }
@@ -1063,12 +1575,20 @@ struct MainView: View {
             VStack(spacing: 0) {
                 VStack(spacing: 8) {
                 HStack(spacing: 10) {
-                    Label(controller.selectedProfile ?? "Workspace",
-                          systemImage: controller.active ? "circle.fill" : "circle")
-                        .lineLimit(1)
-                        .font(.callout).foregroundStyle(.secondary)
+                    Menu {
+                        Button("Workspace") { controller.loadWorkspace() }
+                        ForEach(controller.savedProfiles) { profile in
+                            Button(profile.name) { controller.loadProfile(profile) }
+                        }
+                    } label: {
+                        Label(controller.selectedProfile ?? "Workspace",
+                              systemImage: controller.active ? "circle.fill" : "circle")
+                            .lineLimit(1)
+                    }.disabled(controller.profileBusy || controller.mcpInspection != nil)
+                    Text(controller.externalListener && !controller.active ? "External listener" : controller.status)
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     Spacer()
-                    Button { controller.start() } label: { Label("Start development", systemImage: "play.fill") }
+                    Button { controller.start() } label: { Label("Start", systemImage: "play.fill") }
                         .buttonStyle(.borderedProminent)
                         .disabled(controller.active || controller.maintenanceBusy || controller.startingAll)
                     if controller.pendingStart != nil {
@@ -1090,6 +1610,7 @@ struct MainView: View {
                     VStack(alignment: .leading, spacing: InterfaceMetrics.sectionGap) {
                         switch page {
                         case .bridge: dashboard
+                        case .profiles: profiles
                         case .integrations: integrations
                         case .memory: memoryDashboard
                         case .storage: storage
@@ -1158,7 +1679,7 @@ struct MainView: View {
                             Label("Open Project", systemImage: "folder")
                         }
                         Button { page = .integrations } label: {
-                            Label("Roblox & MCP integrations", systemImage: "puzzlepiece.extension")
+                            Label("Manage attached tools", systemImage: "puzzlepiece.extension")
                         }
                     }
                 }
@@ -1208,55 +1729,103 @@ struct MainView: View {
 
     private var integrations: some View {
         VStack(alignment: .leading, spacing: 18) {
-            PageHeading(title: "MCP integrations", subtitle: "Inspect external servers for the selected bridge profile.")
-            WorkspaceSection("Selected bridge profile") {
+            PageHeading(title: "Attached tools", subtitle: "MCP integrations belong to one bridge connection. They share its ChatGPT plugin and tunnel; they are not separate connections.")
+            WorkspaceSection("Parent connection") {
                 VStack(alignment: .leading, spacing: 8) {
+                    Label(controller.selectedProfile ?? "Workspace", systemImage: "server.rack")
+                        .font(.title3.weight(.semibold))
                     Text(controller.configuration).font(.caption).foregroundStyle(.secondary)
-                        .textSelection(.enabled)
+                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     HStack {
-                        Menu(controller.selectedProfile ?? "Workspace") {
-                            if controller.selectedProfile != nil {
-                                Button("Workspace") { controller.loadWorkspace(); controller.inspectIntegrations() }
-                            }
+                        Menu("Switch parent connection") {
+                            Button("Workspace") { openWorkspace(tools: true) }
                             ForEach(controller.savedProfiles) { profile in
-                                Button(profile.name) { controller.loadProfile(profile); controller.inspectIntegrations() }
+                                Button(profile.name) { openProfile(profile, tools: true) }
                             }
-                        }.disabled(controller.profileBusy || controller.mcpInspection != nil || controller.savedProfiles.isEmpty)
-                        Button("Manage profiles") { page = .settings }
+                        }.disabled(controller.profileBusy || controller.mcpInspection != nil)
+                        Button("Manage connections") { page = .profiles }
                     }
-                    Text("Select your saved Roblox profile to inspect its configuration automatically. Selecting a profile does not start or stop a server.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }.padding(6)
-            }
-            WorkspaceSection("Roblox Studio") {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Open Roblox Studio and enable its MCP server. The Roblox_Studio preset uses the StudioMCP executable with direct tool exposure.")
-                        .font(.callout).foregroundStyle(.secondary)
-                    Button("Copy Roblox configuration example") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString("""
-                        {"mcpServers":{"Roblox_Studio":{"command":"/Applications/RobloxStudio.app/Contents/MacOS/StudioMCP","mode":"direct"}}}
-                        """, forType: .string)
-                    }
-                    Text("Merge only the Roblox entry into the existing mcpServers object. Do not replace your configuration. Changes require restarting the relevant bridge and refreshing the client tool inventory.")
+                    Text("All entries below are read from this configuration. Switching the parent does not start or stop a server.")
                         .font(.caption).foregroundStyle(.secondary)
                 }.padding(6)
             }
             externalIntegrations
+            WorkspaceSection("Add an attached tool") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Choose a local executable, a remote HTTP MCP endpoint, or an application-specific preset for the parent connection above.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Menu("Choose integration") {
+                        Button("Custom local (stdio)") { controller.editIntegration("load") }
+                        Button("Custom remote (HTTP)") { controller.editIntegration("load", http: true) }
+                        Divider()
+                        Button("Roblox Studio") { controller.editIntegration("load", preset: true) }
+                        Button("GitHub (read-only HTTP)") { controller.editIntegration("load", template: "github") }
+                        Button("Playwright (isolated browser)") { controller.editIntegration("load", template: "playwright") }
+                    }
+                        .disabled(controller.mcpInspection != nil || controller.profileBusy)
+                    Text("For Roblox, enable Studio as MCP server in Assistant > Manage MCP Servers. GitHub and Playwright are disabled draft templates until explicitly enabled.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.padding(6)
+            }
+            integrationEditor
+            ClickableDisclosure("Browse other local bridge connections", isExpanded: $showIntegrationConnections) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text(controller.connectionsStatus).font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Refresh connection list") { controller.refreshConnections(inspectSelected: true) }
+                            .disabled(controller.connectionsBusy || controller.mcpInspection != nil)
+                    }
+                    ForEach(controller.localConnections) { entry in
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack {
+                                connectionTitle(controller.connectionLabel(entry), hint: "Select parent connection") {
+                                    openConnection(entry, tools: true)
+                                }
+                                .disabled(!entry.readable || controller.profileBusy || controller.mcpInspection != nil)
+                                Spacer()
+                                Text(entry.readable ? "\(entry.total) external" : "Unavailable")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                if let profile = controller.savedProfiles.first(where: { $0.configuration == entry.path }) {
+                                    Button("Select parent") { openProfile(profile, tools: true) }
+                                        .disabled(controller.profileBusy || controller.mcpInspection != nil)
+                                } else if controller.isWorkspaceConnection(entry) {
+                                    Button("Select parent") { openWorkspace(tools: true) }
+                                        .disabled(controller.profileBusy || controller.mcpInspection != nil)
+                                } else if entry.readable {
+                                    Button("Import to manage") { controller.importConnection(entry.path) }
+                                        .disabled(controller.profileBusy)
+                                }
+                            }
+                            Text(entry.readable ? entry.integrationSummary : "Configuration could not be read.")
+                                .font(.callout).fixedSize(horizontal: false, vertical: true)
+                            ClickableDisclosure("Configuration path") {
+                                Text(entry.path).font(.caption).textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }.font(.caption)
+                            Divider()
+                        }
+                    }
+                    Text("These are possible parent bridges, not attached tools. Other machines and ChatGPT plugins are not imported automatically.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.padding(6)
+            }
             Text("Configuration inspection does not start servers, connect to Studio, or prove live connectivity.")
                 .font(.caption).foregroundStyle(.secondary)
         }.onAppear {
             if controller.mcpInventory == nil { controller.inspectIntegrations() }
+        }.onChange(of: showIntegrationConnections) { expanded in
+            if expanded { controller.refreshConnections() }
         }
     }
 
     private var externalIntegrations: some View {
-        WorkspaceSection("External MCP integrations") {
+        WorkspaceSection("Tools attached to \(controller.selectedProfile ?? "Workspace")") {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text(controller.mcpStatus).font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                    Button("Inspect configurations") { controller.inspectIntegrations() }
+                    Button("Refresh attached tools") { controller.inspectIntegrations() }
                         .disabled(controller.mcpInspection != nil)
                 }
                 if let inventory = controller.mcpInventory {
@@ -1264,8 +1833,24 @@ struct MainView: View {
                         ForEach(inventory.rows) { entry in
                             VStack(alignment: .leading, spacing: 5) {
                                 let state = entry.displayState
-                                Text("\(entry.preset ?? "Entry \(entry.index)") · \(state) · \(entry.transport) · \(entry.exposure)")
-                                    .font(.callout.weight(.medium))
+                                HStack {
+                                    if let name = inventory.localName(entry) {
+                                        connectionTitle(name, hint: "Edit attached tool") {
+                                            controller.mcpEditorName = name
+                                            controller.editIntegration("load")
+                                        }
+                                        .disabled(controller.mcpInspection != nil || controller.profileBusy)
+                                    } else {
+                                        Text(entry.preset ?? "Entry \(entry.index)").font(.headline)
+                                    }
+                                    Spacer()
+                                    Text("\(state) · \(entry.transport) · \(entry.exposure)")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    if let name = inventory.localName(entry) {
+                                        Button("Edit") { controller.mcpEditorName = name; controller.editIntegration("load") }
+                                            .disabled(controller.mcpInspection != nil || controller.profileBusy)
+                                    }
+                                }
                                 let included = entry.allowCount.map(String.init) ?? (entry.issue == nil ? "all" : "unspecified")
                                 let excluded = entry.excludeCount.map(String.init) ?? "unknown"
                                 Text("Included tools: \(included). Exclusions: \(excluded). Startup timeout: \(entry.startupTimeout). Tool timeout: \(entry.toolTimeout).")
@@ -1282,14 +1867,236 @@ struct MainView: View {
         }
     }
 
-    var settings: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            PageHeading(title: "Workspace settings", subtitle: "Manage local paths and appearance.")
-            WorkspaceSection("Appearance") {
-                Picker("Theme", selection: $appearance) {
-                    ForEach(["System", "Light", "Dark"], id: \.self) { Text($0).tag($0) }
-                }.pickerStyle(.segmented).padding(6)
+    private func integrationBinding(_ key: String) -> Binding<String> {
+        Binding(get: { controller.mcpEditorFields[key] ?? "" },
+                set: { controller.mcpEditorFields[key] = $0 })
+    }
+
+    private var integrationEditor: some View {
+        WorkspaceSection("Edit an attached tool") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    TextField("Integration name", text: $controller.mcpEditorName)
+                    Menu("Existing entries") {
+                        ForEach(controller.mcpEditorNames, id: \.self) { name in
+                            Button(name) { controller.mcpEditorName = name; controller.editIntegration("load") }
+                        }
+                    }.disabled(controller.mcpEditorNames.isEmpty)
+                }
+                HStack {
+                    Button("List entries") { controller.editIntegration("list") }
+                    Button("Load / new") { controller.editIntegration("load") }
+                }
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                    GridRow {
+                        Text("Transport")
+                        Picker("Transport", selection: integrationBinding("transport")) {
+                            Text("Stdio").tag("stdio"); Text("HTTP").tag("http")
+                        }.labelsHidden()
+                    }
+                    ForEach([("command", "Executable"), ("args", "Arguments (JSON array)"), ("cwd", "Working directory"),
+                             ("url", "HTTP endpoint"), ("bearerTokenEnvVar", "Token environment variable")], id: \.0) { field in
+                        GridRow { Text(field.1); TextField(field.1, text: integrationBinding(field.0)) }
+                    }
+                    GridRow {
+                        Text("Exposure")
+                        Picker("Exposure", selection: integrationBinding("mode")) {
+                            ForEach(["direct", "gateway", "catalog"], id: \.self) { Text($0).tag($0) }
+                        }.labelsHidden()
+                    }
+                    GridRow {
+                        Text("State")
+                        Picker("State", selection: integrationBinding("disabled")) {
+                            Text("Enabled").tag("false"); Text("Disabled").tag("true")
+                        }.labelsHidden()
+                    }
+                    ForEach([("tools", "Allowed tools (JSON array)"), ("startupTimeoutSec", "Startup timeout (s)"),
+                             ("toolTimeoutSec", "Tool timeout (s)")], id: \.0) { field in
+                        GridRow { Text(field.1); TextField(field.1, text: integrationBinding(field.0)) }
+                    }
+                }
+                Text("Local details only. Do not enter literal passwords or tokens. Existing environment/header settings are preserved. Leave optional fields blank for defaults. Saving does not launch a connection.")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Button("Review & save") { controller.editIntegration("save") }
+                    Button("Remove entry", role: .destructive) { controller.editIntegration("remove") }
+                }
+                Text(controller.mcpEditorStatus).font(.caption).foregroundStyle(.secondary)
+            }.padding(6).disabled(controller.mcpInspection != nil || controller.profileBusy)
+        }
+    }
+
+    private func connectionTitle(_ name: String, hint: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Text(name).font(.headline)
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                    .accessibilityHidden(true)
             }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .help(hint)
+        .accessibilityHint(hint)
+    }
+
+    private func finishConnectionNavigation(tools: Bool) {
+        if tools {
+            if page == .integrations { controller.inspectIntegrations() }
+            else { page = .integrations }
+        } else { page = .bridge }
+    }
+
+    private func openWorkspace(tools: Bool = false) {
+        guard !controller.profileBusy, controller.mcpInspection == nil else { return }
+        controller.loadWorkspace()
+        finishConnectionNavigation(tools: tools)
+    }
+
+    private func openProfile(_ profile: SavedBridgeProfile, tools: Bool = false) {
+        guard !controller.profileBusy, controller.mcpInspection == nil, profile.valid else { return }
+        if controller.selectedProfile != profile.name { controller.loadProfile(profile) }
+        finishConnectionNavigation(tools: tools)
+    }
+
+    private func openConnection(_ entry: BridgeController.LocalConnection, tools: Bool = false) {
+        guard entry.readable, !controller.profileBusy, controller.mcpInspection == nil else { return }
+        if let profile = controller.savedProfiles.first(where: { $0.configuration == entry.path }) {
+            openProfile(profile, tools: tools)
+        } else if controller.isWorkspaceConnection(entry) {
+            openWorkspace(tools: tools)
+        } else {
+            controller.importConnection(entry.path)
+        }
+    }
+
+    private func connectionCard(_ entry: BridgeController.LocalConnection) -> some View {
+        WorkspaceCard {
+            VStack(alignment: .leading, spacing: 10) {
+                let registered = controller.isWorkspaceConnection(entry) || controller.savedProfiles.contains(where: { $0.configuration == entry.path })
+                HStack {
+                    connectionTitle(controller.connectionLabel(entry), hint: registered ? "Open connection workspace" : "Import connection to manage it") {
+                        openConnection(entry)
+                    }
+                    .disabled(!entry.readable || controller.profileBusy || controller.mcpInspection != nil)
+                    Spacer()
+                    Text("BRIDGE CONNECTION").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                }
+                Divider()
+                HStack {
+                    Text(entry.readable ? "Configuration available" : "Configuration unavailable")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    if registered {
+                        Button("Manage attached tools") { openConnection(entry, tools: true) }
+                            .disabled(controller.profileBusy || controller.mcpInspection != nil)
+                    } else if entry.readable {
+                        Button("Import") { controller.importConnection(entry.path) }.disabled(controller.profileBusy)
+                    }
+                }
+                Text("Tunnel ID").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                Text(entry.tunnel.isEmpty ? "Not configured" : entry.tunnel)
+                    .font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Divider()
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Runtime API key").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        Text(entry.credential ? "••••••••••••••••••••" : "Not configured")
+                            .font(.system(.body, design: .monospaced))
+                    }
+                    Spacer()
+                    if entry.credential {
+                        Button("Reveal key") { controller.revealConnectionKey(entry) }
+                    }
+                }
+                Divider()
+                Label("Attached tools (\(entry.total))", systemImage: "puzzlepiece.extension")
+                    .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                Text(entry.integrationSummary).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 22)
+                Text("These tools share this connection's tunnel.")
+                    .font(.caption).foregroundStyle(.secondary)
+                ClickableDisclosure("Configuration path") {
+                    Text(entry.path).font(.caption).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }.font(.caption)
+            }.padding(4)
+        }
+    }
+
+    private var profiles: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            PageHeading(title: "Bridge connections", subtitle: "Each connection is a separate local bridge that can back a ChatGPT plugin. Click its name to open its workspace. Attached tools share that bridge.")
+            WorkspaceSection("Your bridge connections") {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            connectionTitle("Workspace", hint: "Open connection workspace") { openWorkspace() }
+                                .disabled(controller.profileBusy || controller.mcpInspection != nil)
+                            Text(controller.selectedProfile == nil ? (controller.externalListener && !controller.active ? "External listener" : controller.status) : "Select to view status")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Manage attached tools") { openWorkspace(tools: true) }
+                            .disabled(controller.profileBusy || controller.mcpInspection != nil)
+                        if controller.selectedProfile != nil {
+                            Button("Select") { controller.loadWorkspace() }.disabled(controller.profileBusy)
+                        } else {
+                            Text("Selected").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    ForEach(controller.savedProfiles) { profile in
+                        Divider()
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                connectionTitle(profile.name, hint: "Open connection workspace") { openProfile(profile) }
+                                    .disabled(controller.profileBusy || controller.mcpInspection != nil)
+                                Text(controller.profileRunning(profile) ? controller.profileStatus(profile) : "Not running in this app")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Select") { controller.loadProfile(profile) }.disabled(controller.profileBusy || controller.selectedProfile == profile.name)
+                            Button("Manage attached tools") { openProfile(profile, tools: true) }
+                                .disabled(controller.profileBusy || controller.mcpInspection != nil)
+                            if controller.profileRunning(profile) {
+                                Button("Stop") { controller.stopProfile(profile) }
+                                    .disabled(controller.profileStatus(profile) == "Stopping")
+                            } else {
+                                Button("Start") { controller.startProfile(profile) }.buttonStyle(.borderedProminent)
+                                    .disabled(controller.profileBusy)
+                            }
+                        }
+                    }
+                    if controller.savedProfiles.count > 1 {
+                        Button("Start all saved connections") { controller.startAll() }
+                            .disabled(controller.profileBusy || controller.savedProfiles.allSatisfy { controller.profileRunning($0) })
+                    }
+                    Text(controller.diagnosticMessage).font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Button("Import connection…") { controller.importConnection() }.disabled(controller.profileBusy)
+                        Text(controller.settingsMessage).font(.caption).foregroundStyle(.secondary)
+                    }
+                }.padding(4)
+            }
+            ClickableDisclosure("Discover or import connections", isExpanded: $showDiscoveredConnections) {
+                VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Button("Refresh connections") { controller.refreshConnections() }.disabled(controller.connectionsBusy)
+                Spacer()
+            }
+            Text(controller.connectionsStatus).font(.caption).foregroundStyle(.secondary)
+            ForEach(controller.localConnections) { entry in
+                connectionCard(entry)
+            }
+            Text("Local configurations only. Other computers and WSL have separate connection lists.")
+                .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            ClickableDisclosure("Advanced connection settings", isExpanded: $showConnectionSettings) {
+                VStack(alignment: .leading, spacing: 18) {
+            Text("Editing: \(controller.selectedProfile ?? "Workspace")").font(.headline)
             WorkspaceSection("Bridge configuration") {
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 12) {
                     GridRow {
@@ -1315,16 +2122,51 @@ struct MainView: View {
                     }
                 }.padding(8).disabled(controller.active || controller.maintenanceBusy)
             }
-            WorkspaceSection("Saved server profiles") {
+            WorkspaceSection("Native tunnel setup") {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(controller.selectedProfile ?? "Workspace").font(.headline)
+                            Text(controller.configuration).font(.caption).foregroundStyle(.secondary)
+                                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+                        Button("Load tunnel settings") { controller.editTunnel("tunnel-load") }
+                    }
+                    Divider()
+                    Text("1. Tunnel").font(.headline)
+                    Link("Create or manage tunnel", destination: URL(string: "https://platform.openai.com/settings/organization/tunnels")!)
+                    Text("Tunnel ID").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    TextField("tunnel_…", text: $controller.tunnelID).font(.system(.body, design: .monospaced))
+                    Divider()
+                    Text("2. Runtime authentication").font(.headline)
+                    Text("Use a runtime key with Tunnels Read + Use. Never paste your key into ChatGPT.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Link("Create runtime key", destination: URL(string: "https://platform.openai.com/settings/organization/api-keys")!)
+                    Text("New runtime API key (optional)").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    SecureField("Leave blank to reuse an existing reference", text: $controller.tunnelKey)
+                    Text("Credential reference").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    TextField("env:NAME or file:absolute-path", text: $controller.tunnelReference)
+                    ClickableDisclosure("Legacy authentication") {
+                        Toggle("Replace legacy HTTP API key authentication with native tunnel", isOn: $controller.tunnelRemoveLegacy)
+                    }
+                    Divider()
+                    Text("3. Review and connect").font(.headline)
+                    Text(controller.tunnelStatus).font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Button("Review & save tunnel") { controller.editTunnel("tunnel-save") }.buttonStyle(.borderedProminent)
+                        Link("ChatGPT plugins", destination: URL(string: "https://chatgpt.com/plugins")!)
+                    }
+                    Text("Saving creates a separate private credential file when needed. Restart only the affected bridge to apply changes. Terminal quickstart is available in Settings.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.padding(6).disabled(controller.mcpInspection != nil || controller.profileBusy)
+            }
+            WorkspaceSection("Manage saved connections") {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         TextField("Profile name", text: $controller.profileName)
                         Button("Save current profile") { controller.saveProfile() }
                     }.disabled(controller.active || controller.profileBusy)
-                    if controller.savedProfiles.count > 1 {
-                        Button("Start all saved profiles") { controller.startAll() }
-                            .disabled(controller.profileBusy || controller.savedProfiles.allSatisfy { controller.profileRunning($0) })
-                    }
                     if controller.selectedProfile != nil {
                         Button("Select workspace") { controller.loadWorkspace() }
                             .disabled(controller.profileBusy)
@@ -1334,16 +2176,11 @@ struct MainView: View {
                             VStack(alignment: .leading) {
                                 Text(profile.name).font(.headline)
                                 Text(profile.project).font(.caption).foregroundStyle(.secondary)
+                                Text(profile.configuration).font(.caption).foregroundStyle(.secondary)
                                 Text(controller.profileStatus(profile)).font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
                             Button("Select") { controller.loadProfile(profile) }.disabled(controller.profileBusy)
-                            if controller.profileRunning(profile) {
-                                Button("Stop") { controller.stopProfile(profile) }
-                                    .disabled(controller.profileStatus(profile) == "Stopping")
-                            } else {
-                                Button("Start") { controller.startProfile(profile) }.disabled(controller.profileBusy)
-                            }
                             Button("Copy start") { controller.copyProfileStart(profile) }
                             Button("Remove") { controller.removeProfile(profile) }
                                 .disabled(controller.profileBusy || controller.profileRunning(profile))
@@ -1354,7 +2191,7 @@ struct MainView: View {
             HStack(alignment: .center) {
                 Text(controller.settingsMessage).font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Button("Save settings") { controller.saveSettings() }
+                Button(controller.selectedProfile == nil ? "Save workspace settings" : "Update selected profile") { controller.saveSettings() }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut("s", modifiers: [.command])
                     .disabled(controller.active || controller.maintenanceBusy)
@@ -1382,14 +2219,60 @@ struct MainView: View {
                     }
                 }.padding(6)
             }
-            Button("Manage MCP integrations") { page = .integrations }
+                }
+            }.onChange(of: showConnectionSettings) { expanded in
+                if !expanded { controller.tunnelKey = "" }
+            }
+            Button("Manage attached tools for selected connection") { page = .integrations }
+        }
+        .onAppear { controller.refreshConnections() }
+        .onDisappear { controller.tunnelKey = "" }
+    }
+
+    var settings: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            PageHeading(title: "Settings", subtitle: "Manage appearance and command access.")
+            WorkspaceSection("Appearance") {
+                Picker("Theme", selection: $appearance) {
+                    ForEach(["System", "Light", "Dark"], id: \.self) { Text($0).tag($0) }
+                }.pickerStyle(.segmented).padding(6)
+            }
+            Button("Manage workspace and server profiles") { page = .profiles }
             WorkspaceSection("Command access") {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Review executable availability and configured permissions separately. The running bridge may use a different PATH or configuration.")
                         .font(.callout).foregroundStyle(.secondary)
                     HStack {
+                        Picker("Target server", selection: Binding(get: { controller.commandConfiguration },
+                            set: { controller.commandTarget = $0 })) {
+                            ForEach(controller.commandConnectionOptions, id: \.path) { option in
+                                Text(option.label).tag(option.path)
+                            }
+                        }
+                        Button("Browse…") { controller.chooseCommandConfiguration() }
+                        Button("Refresh servers") { controller.refreshConnections() }
+                            .disabled(controller.connectionsBusy)
+                    }.disabled(controller.commandReviewBusy || controller.maintenanceBusy)
+                    Text(controller.commandConfiguration).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    Picker("Tool category", selection: $controller.commandCategory) {
+                        Text("All tools").tag("all")
+                        Text("General / performance").tag("performance")
+                        Text("Essential").tag("essential")
+                        Text("Build tools").tag("build")
+                        Text("Roblox / Luau").tag("roblox")
+                        Text("Web development").tag("web")
+                    }.disabled(controller.commandReviewBusy || controller.maintenanceBusy)
+                    Picker("Also review permissions from", selection: $controller.commandCopySource) {
+                        Text("None").tag("")
+                        ForEach(controller.commandConnectionOptions.filter { $0.path != controller.commandConfiguration }, id: \.path) { option in
+                            Text(option.label).tag(option.path)
+                        }
+                    }.disabled(controller.commandReviewBusy || controller.maintenanceBusy)
+                    Text("Any local server configuration can be selected. Copying access only proposes recognized, installed command names; ports, credentials and integrations are never copied.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    HStack {
                         Button(controller.commandReviewBusy ? "Reviewing…" : "Review command access") {
-                            controller.reviewCommands()
+                            controller.reviewCommands(profile: controller.commandCategory)
                         }.disabled(controller.commandReviewBusy || controller.maintenanceBusy)
                         Button("Install all missing tools…") { controller.installAllMissingTools() }
                             .buttonStyle(.borderedProminent)
@@ -1398,7 +2281,7 @@ struct MainView: View {
                     if let blocker = controller.bulkInstallBlocker {
                         Text(blocker).font(.caption).foregroundStyle(.secondary)
                     }
-                    Text("Install all reviews every supported missing package in the performance profile. Unsupported commands need manual setup.")
+                    Text("Install all reviews every supported missing package in the selected tool category. Unsupported commands need manual setup.")
                         .font(.caption).foregroundStyle(.secondary)
                     if controller.active || controller.externalListener {
                         Text("Package installation is available with confirmation. Stopping the bridge first is recommended; permission changes remain separate.")
@@ -1412,7 +2295,7 @@ struct MainView: View {
                         }
                     }
                     Menu("Copy tool setup") {
-                        ForEach(["essential", "build", "performance"], id: \.self) { profile in
+                        ForEach(["all", "essential", "build", "performance", "roblox", "web"], id: \.self) { profile in
                             Button(profile.capitalized) {
                                 controller.copyToolSetup(profile: profile)
                             }
@@ -1422,10 +2305,8 @@ struct MainView: View {
                         Button("Search only (ripgrep)") { controller.copyToolSetup(profile: "essential", tools: ["rg"]) }
                         Button("CMake and Ninja only") { controller.copyToolSetup(profile: "build", tools: ["cmake", "ninja"]) }
                         Divider()
-                        Button("Performance + review selected configuration") { controller.copyToolSetup(profile: "performance", reviewAccess: true) }
-                            .disabled(controller.active || controller.externalListener)
-                        Button("Review build tools") { controller.reviewCommands(profile: "build") }
-                            .disabled(controller.commandReviewBusy || controller.maintenanceBusy)
+                        Button("Selected category + review target configuration") { controller.copyToolSetup(profile: controller.commandCategory, reviewAccess: true) }
+                            .disabled(controller.commandPermissionBlocker != nil)
                     }.disabled(Bundle.main.url(forResource: "development_tools", withExtension: "py") == nil)
                     if !controller.commandReview.isEmpty {
                         Text(controller.commandReview)
@@ -1443,12 +2324,37 @@ struct MainView: View {
                         }
                     }
                     if !controller.commandInventory.isEmpty {
+                        HStack {
+                            Button("Select available additions") {
+                                controller.selectedCommands = Set(controller.commandInventory.filter(\.canGrant).prefix(64).map(\.command))
+                            }
+                            Button("Clear selection") { controller.selectedCommands.removeAll() }
+                            Spacer()
+                            Button("Approve selected (\(controller.selectedCommands.count))…") {
+                                controller.approveSelectedCommands()
+                            }.buttonStyle(.borderedProminent)
+                                .disabled(controller.selectedCommands.isEmpty || controller.selectedCommands.count > 64 || controller.commandPermissionBlocker != nil)
+                        }.disabled(controller.commandReviewBusy || controller.maintenanceBusy)
+                        if let blocker = controller.commandPermissionBlocker {
+                            Text(blocker).font(.caption).foregroundStyle(.secondary)
+                        }
                         HStack(spacing: 14) {
                             Text("Ready").foregroundStyle(inventoryColor(.ready))
                             Text("Missing").foregroundStyle(inventoryColor(.missing))
                             Text("Needs attention").foregroundStyle(inventoryColor(.attention))
                         }.font(.caption)
                         Table(controller.commandInventory) {
+                            TableColumn("Grant") { row in
+                                if row.canGrant {
+                                    Toggle("Grant " + row.command, isOn: Binding(
+                                        get: { controller.selectedCommands.contains(row.command) },
+                                        set: { enabled in
+                                            if enabled { controller.selectedCommands.insert(row.command) }
+                                            else { controller.selectedCommands.remove(row.command) }
+                                        })).labelsHidden()
+                                        .disabled(controller.commandReviewBusy || controller.maintenanceBusy)
+                                }
+                            }.width(48)
                             TableColumn("Command") { row in
                                 Text(row.command).foregroundStyle(inventoryColor(row.status))
                             }
@@ -1470,13 +2376,13 @@ struct MainView: View {
                         }
                         .frame(minHeight: 300, idealHeight: 340)
                     }
-                    Text("Review and confirmed package-only installation work while a bridge is running. Stopping first is recommended. Permission updates require a stopped bridge and a separate local terminal review via Copy tool setup.")
+                    Text("Review and package-only installation do not grant access. Stop the target server, select installed commands, then approve locally. Start that server again to load the updated permissions.")
                         .font(.caption).foregroundStyle(.secondary)
                 }.padding(6)
             }
             WorkspaceSection("First-time setup") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Choose a project, then run the bridge's interactive quickstart in Terminal to configure authentication.")
+                    Text("Configure authentication through Connections > Native tunnel setup, or use the interactive Terminal quickstart.")
                     Button("Copy Quickstart Command") {
                         func quote(_ value: String) -> String {
                             "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
@@ -1492,6 +2398,7 @@ struct MainView: View {
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
             }
         }
+        .onAppear { controller.refreshConnections() }
     }
 
     private func inventoryColor(_ status: CommandInventoryStatus) -> Color {
@@ -1520,6 +2427,13 @@ struct MainView: View {
                         Text("Custom").tag("custom")
                     }.pickerStyle(.segmented)
                     Toggle("Adaptive worker limits", isOn: $controller.tuning.adaptiveWorkers)
+                    Picker("Private MCP connections", selection: $controller.tuning.deferCatalogStartup) {
+                        Text("Use configuration").tag(nil as Bool?)
+                        Text("At startup").tag(false as Bool?)
+                        Text("On first use").tag(true as Bool?)
+                    }.disabled(!controller.tuning.enabled)
+                    Text("On first use starts private MCP servers when you first search, list, or call their tools.")
+                        .font(.caption).foregroundStyle(.secondary)
                     Toggle("Performance telemetry", isOn: $controller.tuning.telemetry)
                     Text("Telemetry records local performance events; existing payload logging settings are unchanged.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -1752,6 +2666,9 @@ struct MainView: View {
                         GridRow { Text("Read-only reference folders"); Text(report.readOnlyRootCount.map(String.init) ?? "Unsupported by bridge") }
                         GridRow { Text("Profile"); Text(report.profile) }
                         GridRow { Text("Scan / batch / read"); Text("\(report.scanSlots) / \(report.batchJobs) / \(report.readJobs)") }
+                        if let deferred = report.deferCatalogStartup {
+                            GridRow { Text("Private MCP connections"); Text(deferred ? "On first use" : "At startup") }
+                        }
                         GridRow { Text("Literal cache entries"); Text("\(report.literalIndexFiles)") }
                         GridRow { Text("Repository index budget"); Text("\(report.repositoryIndexMib) MiB") }
                         GridRow { Text("Output ceiling"); Text(report.maxToolOutputTokens.map(String.init) ?? "Server default") }

@@ -13,6 +13,7 @@ path = "src/main.rs"
 native-git = ["dep:gix"]
 
 [dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 gix = { version = "=0.91.0", default-features = false, features = ["sha1", "sha256"], optional = true }
 rmcp = { version = "3.1.3", features = ["client", "reqwest-tls-no-provider", "server", "transport-child-process", "transport-streamable-http-client-reqwest", "transport-streamable-http-server"] }
 tokio = { version = "1", features = ["full"] }

@@ -75,6 +75,8 @@ REQUIRED = ROOT_FILES - {"codspeed.yml"} | {
     "packaging/windows_installer.iss", "packaging/package_windows_installer.py",
     "packaging/package_unix_installer.py",
     "packaging/verify_installed_release.py",
+    "packaging/bench_measure.py", "packaging/bench_mcp_catalog.py", "packaging/test_bench_measure.py",
+    "packaging/eval_engineering_recall.py", "packaging/fixtures/engineering_recall.txt",
     "packaging/synthetic_vision.py",
     "packaging/chatgpt_capture/native_host.py", "packaging/chatgpt_capture/extension/manifest.json",
     "tools/arch-check/Cargo.toml", "tools/arch-check/Cargo.lock",
@@ -124,6 +126,8 @@ def is_source(name):
         return name in {"tools/arch-check/Cargo.toml", "tools/arch-check/Cargo.lock"}
     if root != "packaging":
         return False
+    if name == "packaging/fixtures/engineering_recall.txt":
+        return True
     if len(parts) == 2:
         return suffix in {".py", ".mjs", ".sh", ".ps1", ".cmd"} or name in {"packaging/INSTALL.md", "packaging/launch_control_panel.pyw", "packaging/windows_installer.iss"}
     if parts[1] != "chatgpt_capture":
