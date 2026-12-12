@@ -16,6 +16,7 @@ from control_panel import make_overrides, make_args, terminal_command, parse_rep
 class ControlPanelTests(unittest.TestCase):
     def test_named_server_profiles_roundtrip_and_reject_invalid_fields(self):
         defaults = default_preferences(__file__)
+        self.assertEqual(defaults["page"], "Profiles")
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             entry = {"binary": str(root / "bridge"), "project": str(root / "game"),
@@ -248,6 +249,9 @@ class ControlPanelTests(unittest.TestCase):
     def test_profile_and_command(self):
         values = {k:n for (k,*_), n in zip(FIELDS, PRESETS["balanced"])}
         overrides = make_overrides("balanced", values)
+        self.assertNotIn("deferCatalogStartup", overrides)
+        self.assertIs(make_overrides("balanced", values, catalog_startup="On first use")["deferCatalogStartup"], True)
+        self.assertIs(make_overrides("balanced", values, catalog_startup="At startup")["deferCatalogStartup"], False)
         args = make_args("/tmp/space path/codex-free", "/tmp/project x", "/tmp/config.json", overrides)
         self.assertIn("--require-authentication", args)
         self.assertEqual(shlex.split(terminal_command(args)), args)
@@ -441,6 +445,7 @@ class PreferenceTests(unittest.TestCase):
             ui["select_page"]("Workspace")
             with patch.object(ui["pages"]["Workspace"], "grid", side_effect=AssertionError("Same page must not relayout")):
                 ui["select_page"]("Workspace")
+            ui["workspace_button"].invoke()
             ui["variables"]["binary"].set("synthetic.exe")
             ui["variables"]["appearance"].set("Dark")
             ui["variables"]["override"].set(True)
@@ -562,7 +567,7 @@ class PreferenceTests(unittest.TestCase):
                 time.sleep(.02)
             self.assertTrue(condition())
         ui = build_panel(root, self.path)
-        self.assertEqual(set(ui["pages"]), {"Workspace","Integrations","Performance","Memory","Storage","Diagnostics","Settings"})
+        self.assertEqual(set(ui["pages"]), {"Workspace","Profiles","Integrations","Performance","Memory","Storage","Diagnostics","Settings"})
         try:
             ui["variables"]["binary"].set(sys.executable)
             ui["variables"]["project"].set(str(self.path.parent))
@@ -814,7 +819,10 @@ class PreferenceTests(unittest.TestCase):
         try:
             ui["select_page"]("Integrations")
             ui["integration_profile_combo"].set("Roblox")
-            ui["integration_load_button"].invoke()
+            manager = ui["managed_bridges"]
+            with patch.object(manager, "select", wraps=manager.select) as select:
+                ui["integration_load_button"].invoke()
+                self.assertEqual(select.call_count, 1, "profile selection batches configuration and port changes")
             self.assertEqual(ui["variables"]["config"].get(), str(selected))
             self.assertEqual(ui["variables"]["development_port"].get(), "8766")
             self.assertTrue(ui["integration_button"].instate(["disabled"]), "loading a profile starts inspection")
@@ -824,11 +832,212 @@ class PreferenceTests(unittest.TestCase):
                 time.sleep(.02)
             tree = ui["integration_rows"]
             rows = [tree.item(item, "values") for item in tree.get_children()]
-            self.assertEqual(rows, [("Roblox Studio", "Enabled", "stdio", "direct"),
-                                    ("Entry 2", "Disabled", "stdio", "direct")])
+            self.assertEqual(rows, [("Roblox_Studio", "Enabled", "stdio", "direct"),
+                                    ("private-token", "Disabled", "stdio", "direct")])
+            self.assertEqual(tuple(ui["editor_combo"]["values"]), ("Roblox_Studio", "private-token"))
+            self.assertTrue(ui["save"]())
+            self.assertEqual(PreferenceStore(self.path, self.defaults).value["config"], self.defaults["config"])
+            ui["integration_workspace_button"].invoke()
+            self.assertEqual(ui["variables"]["config"].get(), self.defaults["config"])
+            deadline = time.monotonic() + 5
+            while ui["integration_button"].instate(["disabled"]) and time.monotonic() < deadline:
+                root.update()
+                time.sleep(.02)
+            self.assertEqual(tree.get_children(), ())
+            ui["manage_profiles_button"].invoke()
+            self.assertEqual(ui["variables"]["page"].get(), "Profiles")
             ui["variables"]["config"].set(str(self.path.with_name("other.json")))
             self.assertEqual(tree.get_children(), ())
             self.assertIn("changed", ui["integration_status"].get())
+        finally:
+            root.destroy()
+
+    def test_gui_mcp_editor_load_review_save_and_refresh(self):
+        gc.collect()
+        try:
+            import tkinter as tk
+            root = tk.Tk()
+        except (ImportError, RuntimeError):
+            self.skipTest("Tk unavailable")
+        except Exception as exc:
+            if type(exc).__name__ == "TclError":
+                self.skipTest("Graphical session unavailable")
+            raise
+        root.withdraw()
+        selected = self.path.with_name("editor-config.json")
+        selected.write_text('{"allowedCommands":["git"]}', encoding="utf-8")
+        PreferenceStore(self.path, self.defaults).save({**self.defaults, "config": str(selected)})
+        ui = build_panel(root, self.path)
+        try:
+            ui["select_page"]("Integrations")
+            buttons = ui["editor_buttons"]
+            def wait():
+                deadline = time.monotonic() + 5
+                while ui["integration_button"].instate(["disabled"]) and time.monotonic() < deadline:
+                    root.update()
+                    time.sleep(.02)
+                self.assertFalse(ui["integration_button"].instate(["disabled"]))
+            ui["editor_name"].set("Example")
+            buttons["Load / new"].invoke()
+            wait()
+            self.assertIn("New entry ready", ui["editor_status"].get())
+            ui["editor_fields"]["command"].set("synthetic-mcp-server")
+            before = selected.read_bytes()
+            with patch("tkinter.messagebox.askyesno", return_value=False):
+                buttons["Review & save"].invoke()
+            self.assertEqual(selected.read_bytes(), before)
+            with patch("tkinter.messagebox.askyesno", return_value=True), \
+                 patch("control_panel.mcp_inventory", side_effect=AssertionError("redundant inventory read")):
+                buttons["Review & save"].invoke()
+                wait()
+            self.assertIn("Saved with backup", ui["editor_status"].get())
+            config = json.loads(selected.read_text(encoding="utf-8"))
+            self.assertEqual(config["allowedCommands"], ["git"])
+            self.assertEqual(config["mcpServers"]["Example"]["command"], "synthetic-mcp-server")
+            self.assertEqual(len(ui["integration_rows"].get_children()), 1)
+            self.assertEqual(tuple(ui["editor_combo"]["values"]), ("Example",))
+            buttons["List entries"].invoke()
+            wait()
+            self.assertEqual(tuple(ui["editor_combo"]["values"]), ("Example",))
+            buttons["Load / new"].invoke()
+            wait()
+            self.assertEqual(ui["editor_fields"]["command"].get(), "synthetic-mcp-server")
+            ui["variables"]["config"].set(str(self.path.with_name("new-config.json")))
+            self.assertEqual(ui["editor_name"].get(), "")
+            self.assertEqual(ui["editor_fields"]["command"].get(), "")
+        finally:
+            root.destroy()
+
+    def test_gui_discovers_connection_and_saves_tunnel_reference(self):
+        gc.collect()
+        try:
+            import tkinter as tk
+            root = tk.Tk()
+        except (ImportError, RuntimeError):
+            self.skipTest("Tk unavailable")
+        except Exception as exc:
+            if type(exc).__name__ == "TclError":
+                self.skipTest("Graphical session unavailable")
+            raise
+        root.withdraw()
+        config_path = self.path.with_name("bridge.config.json")
+        config_path.write_text('{"allowedCommands":["git"]}', encoding="utf-8")
+        roblox = self.path.with_name("roblox.config.json")
+        roblox.write_text(json.dumps({"mcpServers":{"Roblox_Studio":{"command":"fixture"}},
+                                     "openaiTunnel":{"tunnelId":"tunnel_"+"b"*32,
+                                                     "apiKeyRef":"env:FIXTURE_ROBLOX_KEY"}}), encoding="utf-8")
+        PreferenceStore(self.path, self.defaults).save({**self.defaults, "config": str(config_path)})
+        from development_tools import connection_inventory
+        ui = build_panel(root, self.path)
+        def wait():
+            deadline = time.monotonic() + 5
+            while ui["integration_button"].instate(["disabled"]) and time.monotonic() < deadline:
+                root.update()
+                time.sleep(.02)
+            self.assertFalse(ui["integration_button"].instate(["disabled"]))
+        try:
+            with patch("control_panel.connection_inventory",
+                       side_effect=lambda paths: connection_inventory([*paths, str(roblox)], discover=False)):
+                ui["select_page"]("Profiles")
+                ui["connections_refresh"].invoke()
+                wait()
+            cards = ui["connections_cards"]
+            children = cards.winfo_children()
+            def visible_values():
+                return [str(widget.cget("text")) if "text" in widget.keys() else widget.get()
+                        for card in cards.winfo_children() for widget in card.winfo_children()
+                        if "text" in widget.keys() or isinstance(widget, tk.Entry) or widget.winfo_class() == "TEntry"]
+            values = visible_values()
+            self.assertIn("Roblox Studio", values)
+            self.assertIn("tunnel_"+"b"*32, values)
+            self.assertNotIn("FIXTURE_ROBLOX_KEY", str(values))
+            workspace_card = next(card for card in children if any(
+                "text" in widget.keys() and widget.cget("text") == "Codex-Free-Plus"
+                for widget in card.winfo_children()))
+            workspace_title = next(widget for widget in workspace_card.winfo_children()
+                                   if "text" in widget.keys() and widget.cget("text") == "Codex-Free-Plus")
+            self.assertEqual(workspace_title.winfo_class(), "TButton")
+            workspace_title.invoke()
+            self.assertEqual(ui["variables"]["page"].get(), "Workspace")
+            self.assertEqual(ui["variables"]["config"].get(), str(config_path))
+            attached_button = next(widget for widget in workspace_card.winfo_children()
+                                   if "text" in widget.keys() and widget.cget("text") == "Manage attached tools")
+            attached_button.invoke()
+            self.assertEqual(ui["variables"]["page"].get(), "Integrations")
+            self.assertEqual(ui["variables"]["config"].get(), str(config_path))
+            self.assertFalse(ui["managed_bridges"].running(), "navigation must not launch a bridge")
+            ui["select_page"]("Profiles")
+            roblox_title = next(widget for card in children for widget in card.winfo_children()
+                                if "text" in widget.keys() and widget.cget("text") == "Roblox Studio")
+            self.assertEqual(roblox_title.winfo_class(), "TButton")
+            with patch("tkinter.filedialog.askdirectory", return_value="") as choose_workspace:
+                roblox_title.invoke()
+                choose_workspace.assert_called_once()
+            self.assertEqual(ui["variables"]["page"].get(), "Profiles", "cancelled import stays on Connections")
+            overview = ui["integration_overview"]
+            overview_values = [overview.item(item, "values") for item in overview.get_children()]
+            self.assertEqual(len(overview_values), 2)
+            self.assertIn(("Codex-Free-Plus", "0", "No external MCP servers"), overview_values)
+            self.assertIn(("Roblox Studio", "1", "Roblox_Studio"), overview_values)
+            self.assertNotIn("FIXTURE_ROBLOX_KEY", str(overview_values))
+            from development_tools import connection_inspection
+            with patch("control_panel.connection_inspection",
+                       side_effect=lambda paths, selected: connection_inspection([*paths, str(roblox)], selected, discover=False)), \
+                    patch("control_panel.mcp_inventory", side_effect=AssertionError("redundant selected read")):
+                ui["select_page"]("Integrations")
+                ui["integration_overview_button"].invoke()
+                wait()
+                self.assertEqual([overview.item(item, "values") for item in overview.get_children()], overview_values)
+                self.assertIn("No explicit MCP entries", ui["integration_status"].get())
+            ui["select_page"]("Profiles")
+            with patch("control_panel.connection_inventory",
+                       side_effect=lambda paths: connection_inventory([*paths, str(roblox)], discover=False)):
+                ui["connections_refresh"].invoke()
+                wait()
+            self.assertEqual(cards.winfo_children(), children, "unchanged inventory retains widgets")
+            roblox_card = next(card for card in children if any("text" in widget.keys() and widget.cget("text") == "Roblox Studio" for widget in card.winfo_children()))
+            details = next(widget for widget in roblox_card.winfo_children() if "text" in widget.keys() and widget.cget("text") == "Configuration details")
+            details.invoke()
+            rows = connection_inventory([str(config_path), str(roblox)], discover=False)
+            ui["render_connections"](rows, {str(config_path): "Renamed workspace"}, str(config_path))
+            self.assertTrue(roblox_card.winfo_exists(), "an unrelated title change retains the Roblox card")
+            self.assertTrue(any("text" in w.keys() and w.cget("text") == str(roblox) and w.winfo_manager() == "grid"
+                                for w in roblox_card.winfo_children()), "expanded details survive unrelated updates")
+            ui["render_connections"](list(reversed(rows)), {str(config_path): "Renamed workspace"}, str(config_path))
+            self.assertEqual(int(roblox_card.grid_info()["row"]), 0)
+            ui["render_connections"]([rows[1]], {}, str(config_path))
+            self.assertEqual(cards.winfo_children(), [roblox_card], "removed connection is destroyed without rebuilding survivors")
+            reveal = next(widget for widget in roblox_card.winfo_children() if "text" in widget.keys() and widget.cget("text") == "Reveal key")
+            with patch("tkinter.messagebox.askyesno", return_value=False), patch("control_panel.local_connection_key") as read_key:
+                reveal.invoke()
+                read_key.assert_not_called()
+            def inspect_and_close(dialog):
+                field = next(widget for widget in dialog.winfo_children() if widget.winfo_class() == "TEntry")
+                self.assertEqual(field.get(), "synthetic_reveal_key")
+                hide = next(widget for widget in dialog.winfo_children() if "text" in widget.keys() and widget.cget("text") == "Hide key")
+                hide.invoke()
+                self.assertFalse(dialog.winfo_exists())
+            with patch.dict(os.environ, {"FIXTURE_ROBLOX_KEY": "synthetic_reveal_key"}), \
+                    patch("tkinter.messagebox.askyesno", return_value=True), \
+                    patch.object(root, "wait_window", side_effect=inspect_and_close):
+                reveal.invoke()
+            self.assertNotIn("synthetic_reveal_key", str(visible_values()))
+            ui["tunnel_buttons"][0].invoke()
+            wait()
+            ui["tunnel_id"].set("tunnel_" + "c"*32)
+            ui["tunnel_ref"].set("env:FIXTURE_RUNTIME_KEY")
+            before = config_path.read_bytes()
+            with patch("tkinter.messagebox.askyesno", return_value=False):
+                ui["tunnel_buttons"][1].invoke()
+            self.assertEqual(config_path.read_bytes(), before)
+            with patch("tkinter.messagebox.askyesno", return_value=True):
+                ui["tunnel_buttons"][1].invoke()
+                wait()
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            self.assertEqual(config["openaiTunnel"]["apiKeyRef"], "env:FIXTURE_RUNTIME_KEY")
+            self.assertEqual(config["allowedCommands"], ["git"])
+            self.assertEqual(ui["tunnel_key"].get(), "")
+            self.assertIn("Saved locally", ui["tunnel_status"].get())
         finally:
             root.destroy()
 
@@ -867,8 +1076,10 @@ class PreferenceTests(unittest.TestCase):
             self.assertTrue(condition())
 
         def choose(name):
-            ui["server_profile_name"].set(name)
-            ui["profile_buttons"][1].invoke()
+            picker = ui["connection_picker"]
+            picker.current(tuple(picker["values"]).index(f"Saved: {name}"))
+            ui["choose_connection"]()
+            self.assertEqual(ui["variables"]["config"].get(), profiles[name]["config"])
             return ui["managed_bridges"].selected
 
         profiles = {}
@@ -886,6 +1097,15 @@ class PreferenceTests(unittest.TestCase):
         owned = ui["managed_bridges"]
         children = []
         try:
+            self.assertEqual(ui["connection_settings"].winfo_manager(), "")
+            self.assertEqual(ui["tunnel_settings"].winfo_manager(), "")
+            ui["advanced_visible"].set(True)
+            ui["toggle_connection_settings"]()
+            self.assertEqual(ui["connection_settings"].winfo_manager(), "grid")
+            self.assertEqual(ui["tunnel_settings"].winfo_manager(), "grid")
+            ui["advanced_visible"].set(False)
+            ui["toggle_connection_settings"]()
+            self.assertEqual(ui["connection_settings"].winfo_manager(), "")
             with patch("control_panel.make_args", side_effect=fixture_args):
                 alpha = choose("Alpha")
                 ui["start_button"].invoke()

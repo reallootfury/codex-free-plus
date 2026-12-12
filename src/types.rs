@@ -1037,6 +1037,8 @@ pub struct PerformanceTuning {
     pub lsp_idle_max:usize,
     pub http_compression:bool,
     pub adaptive_workers:bool,
+    /// Connect private catalog-mode upstreams on the first inventory request.
+    pub defer_catalog_startup: bool,
     pub filesystem_watch:bool,
     pub typescript_tsserver_path:Option<String>,
     pub workload_profile:String,
@@ -1048,7 +1050,7 @@ pub struct PerformanceTuning {
 }
 impl Default for PerformanceTuning {
     fn default()->Self {
-        Self {batch_jobs:4,read_jobs:8,literal_index_files:1024,literal_index_file_bytes:512*1024,lsp_idle_seconds:60,telemetry:false,command_journal:false,command_cache_bytes:512*1024*1024,command_log_bytes:64*1024*1024,command_retention_seconds:86400,lsp_backends:vec!["clangd".into()],lsp_idle_max:2,http_compression:false,adaptive_workers:false,filesystem_watch:false,typescript_tsserver_path:None,workload_profile:"custom".into(),project_scan_slots:4,repository_index:false,repository_index_mib:128,repository_index_mmap_mib:0}
+        Self {batch_jobs:4,read_jobs:8,literal_index_files:1024,literal_index_file_bytes:512*1024,lsp_idle_seconds:60,telemetry:false,command_journal:false,command_cache_bytes:512*1024*1024,command_log_bytes:64*1024*1024,command_retention_seconds:86400,lsp_backends:vec!["clangd".into()],lsp_idle_max:2,http_compression:false,adaptive_workers:false,defer_catalog_startup:false,filesystem_watch:false,typescript_tsserver_path:None,workload_profile:"custom".into(),project_scan_slots:4,repository_index:false,repository_index_mib:128,repository_index_mmap_mib:0}
     }
 }
 impl PerformanceTuning {

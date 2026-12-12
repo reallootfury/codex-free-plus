@@ -68,9 +68,6 @@ jobs:
           RELEASE_TAG: ${{ steps.request.outputs.tag }}
         run: |
           python -c 'import os, plistlib; from pathlib import Path; expected = "v" + plistlib.loads(Path("macos-app/Info.plist").read_bytes())["CFBundleShortVersionString"]; assert os.environ["RELEASE_TAG"] == expected, f"Expected tag {expected}"'
-      - name: Verify source packaging
-        working-directory: packaging
-        run: python -B -m unittest -v test_package_source
       - name: Package source
         run: |
           python -B packaging/package_source.py --committed
@@ -110,7 +107,7 @@ jobs:
         with:
           pattern: codex-free-plus-*
           path: release-assets
-          merge-multiple: true
+          merge-multiple: false
       - name: Verify and attach all assets to one draft, then publish if requested
         shell: bash
         working-directory: release-assets
@@ -124,25 +121,35 @@ jobs:
         run: |
           set -euo pipefail
           expected=(
-            codex-free-plus-source.zip
-            codex-free-plus-capture.zip
-            codex-free-plus-windows-x86_64.zip
-            codex-free-plus-windows-x86_64-setup.exe
-            codex-free-plus-linux-x86_64.tar.gz
-            codex-free-plus-linux-arm64.tar.gz
-            codex-free-plus-linux-x86_64.deb
-            codex-free-plus-linux-arm64.deb
-            codex-free-plus-darwin-x86_64.zip
-            codex-free-plus-darwin-arm64.zip
-            codex-free-plus-darwin-x86_64.dmg
-            codex-free-plus-darwin-arm64.dmg
+            codex-free-plus-source/codex-free-plus-source.zip
+            codex-free-plus-source/codex-free-plus-capture.zip
+            codex-free-plus-windows-2025-X64/codex-free-plus-windows-x86_64.zip
+            codex-free-plus-windows-2025-X64/codex-free-plus-windows-x86_64-setup.exe
+            codex-free-plus-ubuntu-24.04-X64/codex-free-plus-linux-x86_64.tar.gz
+            codex-free-plus-ubuntu-24.04-X64/codex-free-plus-linux-x86_64.deb
+            codex-free-plus-ubuntu-24.04-arm-ARM64/codex-free-plus-linux-arm64.tar.gz
+            codex-free-plus-ubuntu-24.04-arm-ARM64/codex-free-plus-linux-arm64.deb
+            codex-free-plus-macos-15-intel-X64/codex-free-plus-darwin-x86_64.zip
+            codex-free-plus-macos-15-intel-X64/codex-free-plus-darwin-x86_64.dmg
+            codex-free-plus-macos-15-ARM64/codex-free-plus-darwin-arm64.zip
+            codex-free-plus-macos-15-ARM64/codex-free-plus-darwin-arm64.dmg
           )
           assets=()
-          for file in "${expected[@]}"; do
-            test -f "$file"
-            test -f "$file.sha256"
-            sha256sum --strict --check "$file.sha256"
-            assets+=("$file" "$file.sha256")
+          asset_names=()
+          for path in "${expected[@]}"; do
+            file="${path##*/}"
+            receipt="$path.sha256"
+            if [[ ! -f "$path" || ! -s "$path" || -L "$path" || ! -f "$receipt" || -L "$receipt" ]]; then
+              printf 'Missing or invalid release asset: %s\n' "$path" >&2
+              exit 1
+            fi
+            checksum="$(sha256sum -- "$path")"
+            if ! cmp -s "$receipt" <(printf '%s  %s\n' "${checksum%% *}" "$file"); then
+              printf 'SHA-256 receipt mismatch: %s\n' "$path" >&2
+              exit 1
+            fi
+            assets+=("$path" "$receipt")
+            asset_names+=("$file" "$file.sha256")
           done
           if [[ "$EVENT_NAME" == push ]]; then
             # Do not publish a superseded branch snapshot or move an existing tag.
@@ -154,7 +161,7 @@ jobs:
           gh release create "$RELEASE_TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --target "$TESTED_REVISION" --draft --generate-notes
           # The draft is not public until every required attachment is present.
-          diff -u <(printf '%s\n' "${assets[@]}" | sort) \
+          diff -u <(printf '%s\n' "${asset_names[@]}" | sort) \
             <(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
               --json assets --jq '.assets[].name' | sort)
           if [[ "$PUBLISH" == true ]]; then

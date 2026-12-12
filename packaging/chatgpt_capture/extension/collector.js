@@ -360,10 +360,13 @@
       markGap(state);
       return null;
     }
-    // A retained fingerprint was admitted only after validating this
-    // exact role and text. Reuse validation as well as its digest.
-    const cached=state.fingerprints.get(sample.id);
-    sample.cachedRevision=cached&&cached.role===sample.role&&cached.text===sample.text?cached.revision:undefined;
+    // The wire digest covers role and text. A retained fingerprint
+    // validates that exact pair, while the current row supplies its ID.
+    const {role,text,id} = sample;
+    const key = typeof text === "string" && text.length <= maxCachedTextUnits ? `${role}\0${text}` : undefined;
+    const cached = state.fingerprints.get(key);
+    sample.fingerprintKey = key;
+    sample.cachedRevision = cached === undefined ? undefined : protocol.revisionFromHash(id,cached);
     if (sample.cachedRevision===undefined&&!protocol.validText(sample.text)) {
       markGap(state);
       return null;
@@ -538,40 +541,36 @@
     }
   }
 
-  // Always re-read rendered text and compare the exact role, ID and text.
-  // The bounded in-memory cache only avoids repeated encoding/digest
-  // work; it never substitutes for visibility or stability observations.
+  // Each row still requires independent rendered stability observations.
+  // Equal content can share its digest while row IDs stay distinct.
   function fingerprint(state,sample){
     if(sample.cachedRevision!==undefined){
       increment(state,"fingerprintHits");
       return sample.cachedRevision;
     }
-    return freshFingerprint(state,sample,state.fingerprints.get(sample.id));
+    return freshFingerprint(state,sample);
   }
 
-  async function freshFingerprint(state,sample,cached){
-    const {id,role,text}=sample;
-    const revision=await protocol.revision(id,role,text);
+  async function freshFingerprint(state,sample){
+    const {id,role,text,fingerprintKey:key}=sample;
+    const hash=await protocol.revisionHash(role,text);
+    const revision=protocol.revisionFromHash(id,hash);
     if(state!==current||!canObserve(state))return revision;
     increment(state,"fingerprintMisses");
-    if(cached){
-      state.fingerprintUnits-=cached.text.length;
-      state.fingerprints.delete(id);
-    }
-    if(text.length>maxCachedTextUnits)return revision;
+    if(key===undefined)return revision;
     // A sequential rescan larger than the cache must not replace every
     // hot entry with already-acknowledged revisions. New/edited text is
     // still admitted, and every miss still hashes the rendered sample.
     if(state.saved.has(revision)&&
       (state.fingerprints.size>=maxFingerprintEntries||
-       state.fingerprintUnits+text.length>maxFingerprintUnits))return revision;
-    while(state.fingerprints.size>=maxFingerprintEntries||state.fingerprintUnits+text.length>maxFingerprintUnits){
+       state.fingerprintUnits+key.length>maxFingerprintUnits))return revision;
+    while(state.fingerprints.size>=maxFingerprintEntries||state.fingerprintUnits+key.length>maxFingerprintUnits){
       const oldest=state.fingerprints.keys().next().value;
-      state.fingerprintUnits-=state.fingerprints.get(oldest).text.length;
+      state.fingerprintUnits-=oldest.length;
       state.fingerprints.delete(oldest);
     }
-    state.fingerprints.set(id,{role,text,revision});
-    state.fingerprintUnits+=text.length;
+    state.fingerprints.set(key,hash);
+    state.fingerprintUnits+=key.length;
     return revision;
   }
 
@@ -653,6 +652,11 @@
     const focusFirst = state.preferFocus;
     state.preferFocus = !focusFirst;
     const observed = [];
+    // Focused scopes can overlap each other or the full traversal.
+    // Reuse a successful read of the same element within one synchronous
+    // segment. Separate copies and reads after a yield remain independent.
+    const focused = state.focus.size;
+    const seen = state.focusWalk || focused > 1 || (focused && !state.sweep.done) ? new Set() : null;
     let samples = 0;
     for (let n = 0; n < profiles[state.preferences.profile].walked && samples < protocol.maxMessages
         && state.window.size < profiles[state.preferences.profile].candidates && canObserve(state); n++) {
@@ -662,6 +666,7 @@
         : nextFull(state.sweep) ?? nextFocused(state);
       if (!element) break;
       increment(state, "scanned");
+      if (seen?.has(element)) continue;
       // Classify once per walked node; the extraction path reuses the
       // same marker rather than repeating selectors and ID parsing.
       const marker=protocol.messageMarker(element);
@@ -674,12 +679,14 @@
       } else if (marker?.layout==="transcript") increment(state,"transcriptItems");
       const visible = protocol.visibleMessage(element, state.streaming,marker);
       if (!visible) continue;
+      seen?.add(element);
       increment(state, "candidates");
       samples++;
       const sample = acceptedSample(state, visible);
       if (!sample) continue;
       let revision = fingerprint(state,sample);
       if (typeof revision !== "string") {
+        seen?.clear();
         revision = await revision;
         if (!currentObservation(state,state.sweep?.root,element)) return;
       }
@@ -744,10 +751,12 @@
         if (!state.saved.has(revision) && !next.has(revision)) {
           const original={message_id:revision,role:sample.role,text:sample.text};
           const originalBytes=protocol.messageWireSize(original);
-          const large=protocol.largeMessage(original);
+          const tier=protocol.messageTier(original,originalBytes);
+          const large=tier!=="ordinary";
           const message = (large&&state.diagnostics.largeUnavailable)||
-            (large&&state.diagnostics.extendedUnavailable&&protocol.extendedMessage(original))||
-            (!large&&state.diagnostics.encodingUnavailable&&emptyRequest+originalBytes>protocol.maxFrameBytes)?null:protocol.fitMessage(state.conversation,original,originalBytes);
+            (tier==="extended"&&state.diagnostics.extendedUnavailable)||
+            (!large&&state.diagnostics.encodingUnavailable&&emptyRequest+originalBytes>protocol.maxFrameBytes)?null:
+            protocol.fitValidatedMessage(state.conversation,original,originalBytes,tier);
           if (!message) {
             markGap(state);
           } else {

@@ -205,6 +205,7 @@ fn run(mut cli: Cli) -> anyhow::Result<()> {
             "repositoryIndexMib": config.performance.repository_index_mib,
             "repositoryIndexMmapMib": config.performance.repository_index_mmap_mib,
             "adaptiveWorkers": config.performance.adaptive_workers,
+            "deferCatalogStartup": config.performance.defer_catalog_startup,
             "maxToolOutputTokens": config.output.max_tool_output_tokens,
             "transcriptAccess": config.memory.transcripts_enabled == Some(true),
             "automaticSemanticRecall": config.memory.automatic_semantic_recall == Some(true),

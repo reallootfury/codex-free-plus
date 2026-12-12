@@ -5,6 +5,7 @@ use crate::{output_accounting::json_payload_bytes,types::AppConfig};
 use rusqlite::{Connection,OptionalExtension,TransactionBehavior,params};
 use serde::Deserialize;
 use serde_json::{Value,json};
+use sha2::{Digest,Sha256};
 use std::{collections::BTreeSet,path::PathBuf,process::Stdio,sync::{Arc,Mutex,mpsc},time::{Duration,Instant}};
 use tokio::{io::{AsyncBufReadExt,AsyncReadExt,AsyncWriteExt,BufReader},process::{Child,ChildStdin,ChildStdout,Command},sync::oneshot,time::timeout};
 
@@ -83,13 +84,21 @@ fn compact_model(identity:Identity)->bool{
 fn can_compact(m:Meta)->bool{m.paragraph&&!m.compact&&compact_model(m.identity)}
 #[derive(Deserialize)]
 struct Response{revision:u32,dimensions:usize,vectors:Vec<Vec<f32>>}
-struct Embedder{child:Child,input:ChildStdin,output:BufReader<ChildStdout>}
 type Embeddings = (Identity, Vec<Vec<f32>>);
+type QueryCacheKey = [u8;32];
+struct Embedder {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    // One query vector belongs to this exact helper lifetime. No raw
+    // goal text or archived response is retained.
+    cached_query: Option<(QueryCacheKey,Embeddings)>,
+}
 struct ModelRequest {
     // Keep the gate held until work has settled even if the caller cancels.
     _permit: ModelPermit,
     texts: Vec<String>,
-    query: bool,
+    query: Option<QueryCacheKey>,
     reply: oneshot::Sender<R<Embeddings>>,
 }
 static MODEL_WORKER: Mutex<Option<mpsc::SyncSender<ModelRequest>>> = Mutex::new(None);
@@ -134,14 +143,17 @@ impl Embedder{
             .kill_on_drop(true).spawn().map_err(|_|"Could not launch local sentence embedding helper")?;
         let input=child.stdin.take().ok_or("Missing embedding helper stdin")?;
         let output=BufReader::new(child.stdout.take().ok_or("Missing embedding helper stdout")?);
-        Ok(Self{child,input,output})
+        Ok(Self{child,input,output,cached_query:None})
     }
     async fn close(mut self) {
         let _ = self.child.start_kill();
         let _ = timeout(Duration::from_millis(500), self.child.wait()).await;
     }
-    async fn encode(&mut self,texts:&[String],query:bool)->R<Embeddings>{
-        let mut request=serde_json::to_vec(&json!({"texts":texts,"query":query})).map_err(err)?;
+    async fn encode(&mut self,texts:&[String],query:Option<QueryCacheKey>)->R<Embeddings>{
+        if let Some((key,embedding))=&self.cached_query {
+            if query==Some(*key){return Ok(embedding.clone());}
+        }
+        let mut request=serde_json::to_vec(&json!({"texts":texts,"query":query.is_some()})).map_err(err)?;
         request.push(b'\n');
         if request.len()>256*1024{return Err("Embedding input exceeds its byte limit".into());}
         let expected=texts.len();
@@ -166,7 +178,13 @@ impl Embedder{
             v.iter_mut().for_each(|x|*x=(f64::from(*x)/norm) as f32);
             Ok(v)
         }).collect::<R<Vec<_>>>()?;
-        Ok((identity,vectors))
+        let embedding=(identity,vectors);
+        if let Some(key)=query{
+            self.cached_query=Some((key,embedding.clone()));
+        }else if self.cached_query.as_ref().is_some_and(|(_,previous)|previous.0!=identity){
+            self.cached_query=None;
+        }
+        Ok(embedding)
     }
 }
 
@@ -220,7 +238,7 @@ fn serve_model_requests(
     if let Some(model) = model { runtime.block_on(model.close()); }
 }
 
-fn model_request(permit: &ModelPermit, texts: &[&str], query: bool) -> R<oneshot::Receiver<R<Embeddings>>> {
+fn model_request(permit: &ModelPermit, texts: &[&str], query: Option<QueryCacheKey>) -> R<oneshot::Receiver<R<Embeddings>>> {
     let (reply, result) = oneshot::channel();
     let mut worker = MODEL_WORKER.lock().map_err(|_| "Local embedding worker unavailable")?;
     if worker.is_none() {
@@ -365,7 +383,7 @@ async fn index(cfg:&AppConfig,limit:u32,pages:u32)->R<Value>{
     enabled(cfg)?;
     if !(1..=16).contains(&limit)||!(1..=64).contains(&pages){return Err("Invalid local embedding batch bounds".into());}
     let permit=model_permit()?;
-    let (identity,_)=model_request(&permit,&[],false)?.await.map_err(err)??;
+    let (identity,_)=model_request(&permit,&[],None)?.await.map_err(err)??;
     let mut indexed=0usize;
     let mut chunks_written=0usize;
     for _ in 0..pages{
@@ -374,7 +392,7 @@ async fn index(cfg:&AppConfig,limit:u32,pages:u32)->R<Value>{
         if expected.is_some_and(|m| m.current())&&rows.is_empty(){break;}
         let work = plan(&rows);
         let input = work.iter().flat_map(|item| item.chunks.iter().map(|(_, text)| *text)).collect::<Vec<_>>();
-        let (returned,vectors)=model_request(&permit,&input,false)?.await.map_err(err)??;
+        let (returned,vectors)=model_request(&permit,&input,None)?.await.map_err(err)??;
         if identity!=returned{return Err("Local embedding model changed during the batch".into());}
         let mut encoded=vectors.into_iter();
         let mut c=archive::open(cfg,true)?.ok_or("Archive unavailable")?;
@@ -422,8 +440,17 @@ async fn index(cfg:&AppConfig,limit:u32,pages:u32)->R<Value>{
     Ok(r)
 }
 fn runtime()->R<tokio::runtime::Runtime>{tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(err)}
-fn query_embedding(permit: &ModelPermit, goal: &str)->R<Embeddings>{
-    model_request(permit,&[goal],true)?.blocking_recv().map_err(err)?
+fn query_cache_key(cfg:&AppConfig,goal:&str)->QueryCacheKey{
+    let mut digest=Sha256::new();
+    digest.update(cfg.work_dir.as_os_str().as_encoded_bytes());
+    digest.update([0]);
+    digest.update(cfg.memory.dir.as_deref().unwrap_or("").as_bytes());
+    digest.update([0]);
+    digest.update(goal.as_bytes());
+    digest.finalize().into()
+}
+fn query_embedding(cfg:&AppConfig,permit: &ModelPermit, goal: &str)->R<Embeddings>{
+    model_request(permit,&[goal],Some(query_cache_key(cfg,goal)))?.blocking_recv().map_err(err)?
 }
 pub(super) fn build(cfg:&AppConfig,limit:u32,pages:u32)->R<Value>{runtime()?.block_on(index(cfg,limit,pages))}
 pub(super) async fn maintain(cfg:&AppConfig)->R<Option<bool>>{
@@ -619,14 +646,15 @@ fn rank_vectors(rows:&mut rusqlite::Rows<'_>,q:&[f32],threshold:f32,limit:usize,
         let similarity=if compact{compact_score(bytes,q)?}else{score(bytes,q)?};
         if similarity<threshold{continue;}
         let offset:usize=row.get(1).map_err(err)?;
-        // Automatic, complete unscoped scans may retain one additional
+        // Complete unscoped automatic and hybrid scans may retain one additional
         // strong assistant candidate. Score each vector only once; the
         // optional role column is read only for competitive candidates.
         if similarity>=AUTOMATIC_STRONG_SCORE && let Some((conn,best))=assistant.as_mut(){
             let hit=Hit{id,offset,len:row.get(2).map_err(err)?,score:similarity};
-            if best.is_none_or(|old|hit.precedes(old)) && row.get::<_,bool>(4).map_err(err)?{
-                let conversation=row.get_ref(5).map_err(err)?.as_str().map_err(err)?;
-                let message=row.get_ref(6).map_err(err)?.as_str().map_err(err)?;
+            let role_col=4+usize::from(diversity.is_some());
+            if best.is_none_or(|old|hit.precedes(old)) && row.get::<_,bool>(role_col).map_err(err)?{
+                let conversation=row.get_ref(role_col+1).map_err(err)?.as_str().map_err(err)?;
+                let message=row.get_ref(role_col+2).map_err(err)?.as_str().map_err(err)?;
                 if !super::browser_revision_ambiguity(conn,conversation,message)?{
                     **best=Some(hit);
                 }
@@ -781,7 +809,7 @@ pub(super) fn recall_automatic(cfg:&AppConfig,goal:&str)->R<(String,bool)>{
     recall_impl(cfg,&json!({"scope":"semantic","goal":goal,"limit":2}),RecallMode::Automatic)
 }
 fn recall_impl(cfg:&AppConfig,args:&Value,mode:RecallMode)->R<(String,bool)>{
-    recall_impl_with(cfg,args,mode,query_embedding)
+    recall_impl_with(cfg,args,mode,|permit,goal|query_embedding(cfg,permit,goal))
 }
 fn recall_impl_with(cfg:&AppConfig,args:&Value,mode:RecallMode,
     embed:impl FnOnce(&ModelPermit,&str)->R<Embeddings>)->R<(String,bool)>{
@@ -839,9 +867,10 @@ fn recall_impl_with(cfg:&AppConfig,args:&Value,mode:RecallMode,
     }else{(Vec::new(),0)};
     let recent_budget=AUTOMATIC_SCAN_CAP-older_scanned;
     if older_scanned!=0{boundary=cutoff(recent_budget)?;}
-    let reserve_assistant=automatic&&!partial&&conversation.is_none()&&limit>1;
-    let sources=if diverse{",n.conversation"}else if reserve_assistant{",n.role='assistant',n.conversation,n.message_id"}else{""};
-    let mut sql=format!("SELECT e.id,e.offset,e.len,e.vector{sources} {eligible}");
+    let reserve_assistant=(automatic||diverse)&&!partial&&conversation.is_none()&&limit>1;
+    let sources=if diverse{",n.conversation"}else{""};
+    let roles=if reserve_assistant{",n.role='assistant',n.conversation,n.message_id"}else{""};
+    let mut sql=format!("SELECT e.id,e.offset,e.len,e.vector{sources}{roles} {eligible}");
     if partial{sql.push_str(" AND (e.id,e.offset)>=(?3,?4)");}
     if automatic{sql.push_str(&format!(" LIMIT {}",recent_budget+1));}
     let mut stmt=tx.prepare_cached(&sql).map_err(err)?;
@@ -862,12 +891,24 @@ fn recall_impl_with(cfg:&AppConfig,args:&Value,mode:RecallMode,
     // If the strongest assistant is absent from a full top page, the
     // page was crowded out by higher-scoring user turns. Keep the best
     // user evidence and reserve one answer-shaped candidate. This
-    // changes only automatic ranking, not similarity or the threshold.
+    // changes automatic and unscoped hybrid ranking, not similarity or
+    // the threshold. Hybrid already admits diverse sources, so rescue
+    // only when its entire retained semantic page consists of user turns.
     if let Some(hit)=best_assistant.filter(|h|hits.len()==limit&&!hits.iter().any(|old|old.id==h.id)){
         let (conversation,message):(String,String)=tx.query_row(
             "SELECT conversation,message_id FROM transcript_messages WHERE id=?1",[hit.id],
             |r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
-        if !super::browser_revision_ambiguity(&tx,&conversation,&message)?{
+        let mut question_only=true;
+        if diverse {
+            let mut role=tx.prepare_cached("SELECT role='user' FROM transcript_messages WHERE id=?1").map_err(err)?;
+            for old in &hits {
+                if !role.query_row([old.id],|r|r.get::<_,bool>(0)).map_err(err)? {
+                    question_only=false;
+                    break;
+                }
+            }
+        }
+        if question_only&&!super::browser_revision_ambiguity(&tx,&conversation,&message)?{
             hits.pop();
             hits.insert(0,hit);
             rescued=Some(hit.id);
@@ -970,15 +1011,24 @@ mod tests{
         assert_eq!(automatic["messages"][0]["excerpt"],body,"{automatic}");
         assert_eq!(automatic["messages"][0]["assistant_candidate_rescue"],true);
         assert_eq!(automatic["messages"][1]["role"],"user");
+        let hybrid=run(RecallMode::Hybrid);
+        assert_eq!(hybrid["scanned_chunks"],17);
+        assert_eq!(hybrid["messages"][0]["excerpt"],body,"{hybrid}");
+        assert_eq!(hybrid["messages"][0]["assistant_candidate_rescue"],true);
+        assert_eq!(hybrid["messages"][1]["role"],"user");
         assert!(run(RecallMode::Explicit)["messages"].as_array().unwrap().iter().all(|r|r["role"]=="user"));
         answer[0]=0.6;answer[1]=0.8;
         c.execute("UPDATE transcript_semantic_vectors SET vector=?1 WHERE id=1",[encode(&answer)]).unwrap();
         assert!(run(RecallMode::Automatic)["messages"].as_array().unwrap().iter().all(|r|r["role"]=="user"),
             "do not relax the strong semantic floor");
+        assert!(run(RecallMode::Hybrid)["messages"].as_array().unwrap().iter().all(|r|r["role"]=="user"),
+            "hybrid must also preserve the strong rescue floor");
         c.execute("UPDATE transcript_semantic_vectors SET vector=?1 WHERE id=1",[encode(&query)]).unwrap();
         c.execute("INSERT INTO transcript_semantic_dirty VALUES(1)",[]).unwrap();
         assert!(run(RecallMode::Automatic)["messages"].as_array().unwrap().iter().all(|r|r["role"]=="user"),
             "dirty derived vectors cannot recover evidence");
+        assert!(run(RecallMode::Hybrid)["messages"].as_array().unwrap().iter().all(|r|r["role"]=="user"),
+            "hybrid must not rescue dirty derived vectors");
 
         // A stronger but ambiguous browser revision must not prevent
         // recovery of the clean answer behind the question-only page.
@@ -1208,11 +1258,17 @@ mod tests{
     }
     #[cfg(unix)]
     #[test]
-    fn local_helper_stays_warm_and_malformed_output_triggers_backoff() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    fn local_helper_reuses_one_project_query_and_keeps_failure_backoff() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         static TEST_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let (_root,first_project)=super::super::tests::fixture();
+        let (_other_root,other_project)=super::super::tests::fixture();
+        let calls=first_project.work_dir.join("model-call-count");
+        let calls_in_worker=calls.clone();
         let launches = Arc::new(AtomicUsize::new(0));
         let launches_in_worker = Arc::clone(&launches);
+        let pressure=Arc::new(AtomicBool::new(false));
+        let worker_pressure=Arc::clone(&pressure);
         let (sender, receiver) = mpsc::sync_channel(1);
         let worker = std::thread::spawn(move || {
             serve_model_requests(receiver, MODEL_IDLE, || {
@@ -1221,28 +1277,44 @@ mod tests{
                 let response = json!({"revision": 1, "dimensions": 16,
                     "vectors": [[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]}).to_string();
                 command.args(["-c", r#"while IFS= read -r line; do
+                    printf '1\n' >> "$2"
                     case "$line" in
                         *synthetic-invalid*) printf 'invalid\n' ;;
                         *) printf '%s\n' "$1" ;;
                     esac
-                done"#, "embedding-fixture", &response]);
+                done"#, "embedding-fixture", &response]).arg(&calls_in_worker);
                 Embedder::spawn(&mut command)
-            }, || false);
+            }, || worker_pressure.load(Ordering::Relaxed));
         });
-        let encode = |text: &str| {
+        let encode = |text: &str, query: Option<&AppConfig>| {
             let (reply, result) = oneshot::channel();
             let _permit = Arc::new(TEST_GATE.try_acquire().unwrap());
-            assert!(sender.send(ModelRequest { _permit, texts: vec![text.into()], query: true, reply }).is_ok());
+            let query=query.map(|cfg|query_cache_key(cfg,text));
+            assert!(sender.send(ModelRequest { _permit, texts: vec![text.into()], query, reply }).is_ok());
             result.blocking_recv().unwrap()
         };
-        for text in ["synthetic one", "synthetic two"] {
-            let (_, vectors) = encode(text).unwrap();
-            assert_eq!(vectors[0][0], 1.0);
-        }
+        let count=||std::fs::read_to_string(&calls).unwrap().lines().count();
+        let same="synthetic one";
+        let first=encode(same,Some(&first_project)).unwrap();
+        assert_eq!(first.1[0][0],1.0);
+        assert_eq!(encode(same,Some(&first_project)).unwrap(),first);
+        assert_eq!(count(),1,"exact repeat reuses the validated vector");
+        assert_eq!(encode(same,Some(&other_project)).unwrap(),first);
+        assert_eq!(count(),2,"a different project does not share cached queries");
+        assert_eq!(encode(same,None).unwrap(),first);
+        assert_eq!(count(),3,"document embeddings are always fresh");
         assert_eq!(launches.load(Ordering::Relaxed), 1);
-        assert!(encode("synthetic-invalid").unwrap_err().contains("Invalid local embedding response"));
-        assert!(encode("synthetic retry").unwrap_err().contains("recently failed"));
-        assert_eq!(launches.load(Ordering::Relaxed), 1);
+        pressure.store(true,Ordering::Relaxed);
+        assert_eq!(encode(same,Some(&other_project)).unwrap(),first);
+        assert_eq!(count(),3);
+        pressure.store(false,Ordering::Relaxed);
+        assert_eq!(encode(same,Some(&other_project)).unwrap(),first);
+        assert_eq!(count(),4,"a closed helper drops its query cache");
+        assert_eq!(launches.load(Ordering::Relaxed), 2);
+        assert!(encode("synthetic-invalid",Some(&other_project)).unwrap_err().contains("Invalid local embedding response"));
+        assert!(encode(same,Some(&other_project)).unwrap_err().contains("recently failed"));
+        assert_eq!(count(),5);
+        assert_eq!(launches.load(Ordering::Relaxed), 2);
         drop(sender);
         worker.join().unwrap();
     }

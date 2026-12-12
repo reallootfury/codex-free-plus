@@ -6,15 +6,29 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Release engineering
+### Release engineering and desktop performance
 
-- Run both full Rust test variants in the optimized test profile instead of
-  compiling each test executable with release LTO. Keep native I/O gates,
-  architecture checks, production release compilation, and installer smoke tests.
-- Include the managed bridge lifecycle tests in native CI and preserve LF in
-  the Git worktree fixture even with `core.autocrlf=true`.
+- Avoid release LTO for the complete Rust test matrix; retain optimized native
+  release builds, installer checks, native I/O gates and both Git variants.
+- Include managed bridge lifecycle tests in CI and preserve LF in the Git
+  worktree fixture even with `core.autocrlf=true`.
+- Reject ordinary managed server log lines before stripping or regex matching.
+  CodSpeed synthetic 101,000-line workload: 61.51 ms to 43.21 ms on macOS.
 
 ### Added
+
+- A JSON benchmark runner records wall-time percentiles, workload and
+  executable identities, and process resource estimates where supported.
+- On-demand private MCP connections are available in desktop Performance settings
+  and through `performance.deferCatalogStartup`. The first private catalogue
+  request shares one discovery run across concurrent callers.
+- Native CI exercises catalogue search, eager and on-demand startup, and the
+  synthetic engineering recall corpus using the staged release binary.
+- Desktop managers can keep more than one saved server profile running.
+  Each launch retains its own process, configuration and status. Selecting
+  another profile keeps previously launched servers available.
+- The desktop integration inventory summarizes explicitly configured MCP
+  entries, exposure modes, filters and timeout settings from the selected file.
 
 - Archive note reconciliation exposes bounded hash-only manifests and
   atomic content-guarded imports with idempotent replay. No automatic
@@ -32,6 +46,23 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Search the MCP catalogue through term postings and a bounded top-results
+  heap. Indexed name fragments retain partial-name matches.
+- Initialize configured upstream MCP peers in a bounded window. Existing
+  batch limits and resource pressure govern the window, with a cap of four.
+  Completed peers free connection slots while slower peers keep initializing.
+- Precompute catalogue BM25 weights and use a compact score buffer for broad searches.
+- Move owned JSON argument maps into forwarded MCP requests and inspect
+  borrowed schema data while building the catalogue.
+- Chat Capture 0.10.65 reuses hashes for repeated rendered role and body
+  text while retaining each message's original archive identity.
+- Chat Capture 0.10.67 reuses confirmed message sizing when fitting plaintext
+  and packed archive frames.
+- Reuse transactional coverage totals for source-ordered transcript pages.
+- Repeat semantic recall queries reuse one embedding in the active local
+  helper. Retrieval reads the current archive on every query.
+- macOS listener polling reuses one file-metadata-validated port snapshot.
+  Startup still runs bridge validation and a fresh loopback check.
 - Batch inspection and batched grep reuse the parsed request arguments
   when grouping and dispatching work.
 - Truncate ASCII-heavy tool output at byte boundaries when the retained edge
@@ -54,11 +85,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- Desktop package-only installation remains available while a bridge is
-  running; the local operator still reviews the exact package plan separately
-  from command permissions. WinGet supports additional fd, jq, Ruff and
-  ShellCheck packages. The native release matrix now allows 120 minutes per
-  job so cold builds can finish without dropping verification stages.
+- Chat Capture 0.10.64 recovers earlier rendered messages in a nested
+  transcript, including a transcript that appears during the first sweep.
 - Chat Capture 0.10.63 detects already-mounted messages that become visible
   when a nested region is unmasked.
 - Automatic semantic recall uses a bounded eligibility-aware fallback when

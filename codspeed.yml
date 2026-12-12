@@ -6,6 +6,20 @@ options:
   warmup-time: "1s"
   max-time: "5s"
 benchmarks:
+  - name: mcp-catalog-sparse
+    exec: python3 -B packaging/bench_mcp_catalog.py --binary target/release/codex-free
+  - name: mcp-catalog-substring
+    exec: python3 -B packaging/bench_mcp_catalog.py --binary target/release/codex-free --mode substring
+  - name: mcp-catalog-common
+    exec: python3 -B packaging/bench_mcp_catalog.py --binary target/release/codex-free --mode common
+  - name: mcp-upstream-startup
+    exec: python3 -B packaging/bench_mcp_catalog.py --binary target/release/codex-free --sources 8 --tools 16 --searches 1 --startup-delay-ms 120
+  - name: mcp-upstream-startup-skewed
+    exec: python3 -B packaging/bench_mcp_catalog.py --binary target/release/codex-free --sources 8 --tools 16 --searches 1 --startup-delay-ms 75 --first-startup-delay-ms 250
+  - name: mcp-native-startup-deferred-catalog
+    exec: python3 -B packaging/bench_mcp_catalog.py --binary target/release/codex-free --sources 8 --tools 16 --startup-delay-ms 120 --defer-catalog-startup --native-only
+  - name: mcp-deferred-catalog-first-use
+    exec: python3 -B packaging/bench_mcp_catalog.py --binary target/release/codex-free --sources 8 --tools 16 --searches 1 --startup-delay-ms 120 --defer-catalog-startup
   - name: wide-search-serial
     exec: ./target/release/examples/bench_wide_inventory serial
   - name: wide-search-worker-pool

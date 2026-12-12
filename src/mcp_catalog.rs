@@ -1,20 +1,22 @@
 //! Progressive disclosure for transitively discovered MCP tools.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::future::{BoxFuture, FutureExt, Shared};
 use rmcp::RoleClient;
 use rmcp::model::{
     CallToolRequestParams, Implementation, ServerPeerInfo, Tool as McpTool, ToolAnnotations,
 };
-use rmcp::service::Peer;
+use rmcp::service::{Peer, RunningService};
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::bridge::forward_tool_call;
+use crate::bridge::{discover_deferred_catalog, forward_tool_call};
 use crate::exec_sessions::SessionState;
 use crate::tool::{Tool, ToolCallIdentity, ToolRequestContext};
 use crate::types::{AppConfig, McpServerProvenance, ToolResult};
@@ -63,22 +65,146 @@ struct CatalogSource {
 struct SearchDocument {
     source_index: usize,
     tool_index: usize,
-    term_frequency: HashMap<String, f64>,
-    length: f64,
     normalized_name: String,
     normalized_title: String,
 }
 
+struct Posting {
+    document: usize,
+    score: f64,
+}
+
 struct SearchIndex {
     documents: Vec<SearchDocument>,
-    document_frequency: HashMap<String, usize>,
-    average_length: f64,
+    term_postings: HashMap<String, Vec<Posting>>,
+    name_trigrams: HashMap<[u8; 3], Vec<usize>>,
+    source_ranges: Vec<Range<usize>>,
+}
+
+enum SearchScores {
+    Sparse(HashMap<usize, f64>),
+    Dense { start: usize, values: Vec<f64> },
+}
+
+impl SearchScores {
+    fn add(&mut self, document: usize, score: f64) {
+        match self {
+            Self::Sparse(scores) => *scores.entry(document).or_default() += score,
+            Self::Dense { start, values } => values[document - *start] += score,
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct SearchHit {
+    document: usize,
+    score: f64,
+}
+
+impl Eq for SearchHit {}
+
+impl Ord for SearchHit {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // The maximum heap element is the least desirable retained hit.
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| self.document.cmp(&other.document))
+    }
+}
+
+impl PartialOrd for SearchHit {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 struct Catalog {
     sources: Vec<CatalogSource>,
     source_by_id: HashMap<String, usize>,
     index: SearchIndex,
+}
+
+enum CatalogAccess {
+    Ready(Catalog),
+    Deferred(Box<DeferredCatalog>),
+}
+
+struct DiscoveredCatalog {
+    catalog: Catalog,
+    // A peer handle does not keep its transport or child process alive.
+    _services: Vec<RunningService<RoleClient, ()>>,
+}
+
+struct DiscoveryTask {
+    abort: tokio::task::AbortHandle,
+    completed: Shared<BoxFuture<'static, Result<(), String>>>,
+}
+
+impl Drop for DiscoveryTask {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
+
+struct DeferredCatalog {
+    config: Arc<AppConfig>,
+    ready: Arc<OnceLock<DiscoveredCatalog>>,
+    task: OnceLock<DiscoveryTask>,
+}
+
+impl CatalogAccess {
+    fn ready(&self) -> Option<&Catalog> {
+        match self {
+            Self::Ready(catalog) => Some(catalog),
+            Self::Deferred(state) => state.ready.get().map(|value| &value.catalog),
+        }
+    }
+
+    async fn discover(&self, cancellation: Option<&CancellationToken>) -> Result<&Catalog, String> {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err("cancelled by downstream client".into());
+        }
+        if let Some(catalog) = self.ready() {
+            return Ok(catalog);
+        }
+        let Self::Deferred(state) = self else { unreachable!() };
+        let task = state.task.get_or_init(|| {
+            let config = Arc::clone(&state.config);
+            let ready = Arc::clone(&state.ready);
+            // Own the initialization independently of any one MCP request.
+            // A canceled waiter does not trigger another wave of connections.
+            let discovery = tokio::spawn(async move {
+                let (inputs, services) = discover_deferred_catalog(&config).await;
+                let catalog = tokio::task::spawn_blocking(move || Catalog::new(inputs))
+                    .await
+                    .map_err(|error| format!("MCP catalogue indexing failed: {error}"))?;
+                let _ = ready.set(DiscoveredCatalog {
+                    catalog,
+                    _services: services,
+                });
+                Ok(())
+            });
+            DiscoveryTask {
+                abort: discovery.abort_handle(),
+                completed: discovery
+                    .map(|result| result.map_err(|error| format!("MCP catalogue initialization failed: {error}"))?)
+                    .boxed()
+                    .shared(),
+            }
+        });
+        let completed = task.completed.clone();
+        if let Some(cancellation) = cancellation {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err("cancelled by downstream client".into()),
+                result = completed => result?,
+            }
+        } else {
+            completed.await?;
+        }
+        self.ready().ok_or_else(|| "MCP catalogue initialization did not return an inventory".into())
+    }
 }
 
 impl Catalog {
@@ -232,10 +358,10 @@ impl Catalog {
     }
 
     fn tool_metadata(source: &CatalogSource, tool: &CatalogTool) -> Value {
-        let mut serialized = serde_json::to_value(&tool.raw)
-            .ok()
-            .and_then(|value| value.as_object().cloned())
-            .unwrap_or_default();
+        let mut serialized = match serde_json::to_value(&tool.raw) {
+            Ok(Value::Object(fields)) => fields,
+            _ => Map::new(),
+        };
         serialized.insert("id".into(), Value::String(tool.id.clone()));
         json!({
             "source": Self::source_summary(source),
@@ -245,14 +371,18 @@ impl Catalog {
 
     fn list_sources(&self, query: Option<&str>, limit: usize) -> Value {
         let query_terms = query.map(tokenize).unwrap_or_default();
-        let mut sources = self
+        let mut sources = Vec::with_capacity(limit.min(self.sources.len()));
+        let mut total = 0;
+        for source in self
             .sources
             .iter()
             .filter(|source| source_matches(source, &query_terms))
-            .map(Self::source_summary)
-            .collect::<Vec<_>>();
-        let total = sources.len();
-        sources.truncate(limit);
+        {
+            total += 1;
+            if sources.len() < limit {
+                sources.push(Self::source_summary(source));
+            }
+        }
         json!({
             "sources": sources,
             "total": total,
@@ -272,16 +402,14 @@ impl Catalog {
             })
             .transpose()?;
 
-        let mut scored = self.index.search(&query_terms, query, source_filter);
-        let total = scored.len();
-        scored.truncate(limit);
+        let (scored, total) = self.index.search(&query_terms, source_filter, limit);
         let matches = scored
             .into_iter()
-            .map(|(document_index, score)| {
-                let document = &self.index.documents[document_index];
+            .map(|hit| {
+                let document = &self.index.documents[hit.document];
                 let source = &self.sources[document.source_index];
                 let tool = &source.tools[document.tool_index];
-                Self::tool_summary(source, tool, score)
+                Self::tool_summary(source, tool, hit.score)
             })
             .collect::<Vec<_>>();
         Ok(json!({
@@ -295,90 +423,173 @@ impl Catalog {
 
 impl SearchIndex {
     fn build(sources: &[CatalogSource]) -> Self {
-        let mut documents = Vec::new();
-        let mut document_frequency = HashMap::new();
-        let mut total_length = 0.0;
+        let mut documents =
+            Vec::with_capacity(sources.iter().map(|source| source.tools.len()).sum());
+        let mut term_postings: HashMap<String, Vec<Posting>> = HashMap::new();
+        let mut name_trigrams: HashMap<[u8; 3], Vec<usize>> = HashMap::new();
+        let mut source_ranges = Vec::with_capacity(sources.len());
+        let mut lengths = Vec::with_capacity(documents.capacity());
 
         for (source_index, source) in sources.iter().enumerate() {
+            let start = documents.len();
             for (tool_index, tool) in source.tools.iter().enumerate() {
-                let document = SearchDocument::new(source_index, tool_index, source, tool);
-                for term in document.term_frequency.keys() {
-                    *document_frequency.entry(term.clone()).or_insert(0) += 1;
+                let (document, frequencies) =
+                    SearchDocument::new(source_index, tool_index, source, tool);
+                let index = documents.len();
+                lengths.push(frequencies.values().sum::<f64>().max(1.0));
+                for (term, frequency) in frequencies {
+                    term_postings.entry(term).or_default().push(Posting {
+                        document: index,
+                        score: frequency,
+                    });
                 }
-                total_length += document.length;
+                for key in trigrams(&document.normalized_name) {
+                    let postings = name_trigrams.entry(key).or_default();
+                    if postings.last() != Some(&index) {
+                        postings.push(index);
+                    }
+                }
                 documents.push(document);
             }
+            source_ranges.push(start..documents.len());
         }
 
-        let average_length = if documents.is_empty() {
-            1.0
-        } else {
-            total_length / documents.len() as f64
-        };
+        let document_count = documents.len() as f64;
+        if document_count > 0.0 {
+            let average_length = lengths.iter().sum::<f64>() / document_count;
+            for length in &mut lengths {
+                *length = BM25_K1 * (1.0 - BM25_B + BM25_B * *length / average_length);
+            }
+            // The catalogue is immutable, so the corpus-dependent part of
+            // BM25 can be computed once. A query adds its own term weights.
+            for postings in term_postings.values_mut() {
+                let frequency = postings.len() as f64;
+                let idf = (1.0 + (document_count - frequency + 0.5) / (frequency + 0.5)).ln();
+                for posting in postings {
+                    let frequency = posting.score;
+                    posting.score = idf * (frequency * (BM25_K1 + 1.0))
+                        / (frequency + lengths[posting.document]);
+                }
+            }
+        }
         Self {
             documents,
-            document_frequency,
-            average_length,
+            term_postings,
+            name_trigrams,
+            source_ranges,
         }
     }
 
     fn search(
         &self,
         query_terms: &[String],
-        raw_query: &str,
         source_filter: Option<usize>,
-    ) -> Vec<(usize, f64)> {
-        let mut query_frequency = HashMap::new();
+        limit: usize,
+    ) -> (Vec<SearchHit>, usize) {
+        let mut query_frequency = BTreeMap::new();
         for term in query_terms {
             *query_frequency.entry(term.as_str()).or_insert(0_u32) += 1;
         }
-        let normalized_query = tokenize(raw_query).join(" ");
-        let document_count = self.documents.len() as f64;
-        let mut scored = Vec::new();
-
-        for (document_index, document) in self.documents.iter().enumerate() {
-            if source_filter.is_some_and(|source| source != document.source_index) {
-                continue;
-            }
-            let mut score = 0.0;
-            for (term, query_count) in &query_frequency {
-                let Some(term_frequency) = document.term_frequency.get(*term) else {
-                    continue;
-                };
-                let document_frequency = *self.document_frequency.get(*term).unwrap_or(&0) as f64;
-                let inverse_document_frequency = (1.0
-                    + (document_count - document_frequency + 0.5) / (document_frequency + 0.5))
-                    .ln();
-                let length_normalization =
-                    BM25_K1 * (1.0 - BM25_B + BM25_B * document.length / self.average_length);
-                let term_score = inverse_document_frequency * (term_frequency * (BM25_K1 + 1.0))
-                    / (term_frequency + length_normalization);
-                score += term_score * (1.0 + (*query_count as f64).ln());
-            }
-
-            if document.normalized_name == normalized_query {
-                score += 12.0;
-            } else if !normalized_query.is_empty()
-                && document.normalized_name.contains(&normalized_query)
-            {
-                score += 4.0;
-            }
-            if !normalized_query.is_empty() && document.normalized_title == normalized_query {
-                score += 6.0;
-            }
-            if score > 0.0 {
-                scored.push((document_index, score));
+        let normalized_query = query_terms.join(" ");
+        let range =
+            source_filter.map_or(0..self.documents.len(), |i| self.source_ranges[i].clone());
+        let matching_terms = query_frequency
+            .into_iter()
+            .filter_map(|(term, occurrences)| {
+                let postings = self.term_postings.get(term)?;
+                let matches = postings_in_range(postings, &range, |p| p.document);
+                Some((matches, 1.0 + (occurrences as f64).ln()))
+            })
+            .collect::<Vec<_>>();
+        // For broad queries, a contiguous score buffer uses less memory and
+        // work than a hash entry for each hit. Sparse queries keep allocation
+        // proportional to their matches, regardless of catalogue size.
+        let dense = !range.is_empty()
+            && matching_terms.iter().any(|(postings, _)| postings.len() >= range.len().div_ceil(4));
+        let mut scores = if dense {
+            SearchScores::Dense { start: range.start, values: vec![0.0; range.len()] }
+        } else {
+            SearchScores::Sparse(HashMap::new())
+        };
+        for (postings, query_weight) in matching_terms {
+            for posting in postings {
+                scores.add(posting.document, posting.score * query_weight);
             }
         }
 
-        scored.sort_by(|(left_index, left_score), (right_index, right_score)| {
-            right_score
-                .partial_cmp(left_score)
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| left_index.cmp(right_index))
-        });
-        scored
+        // A partial name can match even if none of its query terms is a
+        // whole token in the document. The rarest byte trigram selects
+        // candidates while the original substring test decides the bonus.
+        if normalized_query.len() < 3 {
+            for index in range {
+                self.add_name_bonus(&mut scores, index, &normalized_query);
+            }
+        } else {
+            let rarest = trigrams(&normalized_query)
+                .map(|key| self.name_trigrams.get(&key).map_or(&[][..], Vec::as_slice))
+                .min_by_key(|postings| postings.len())
+                .unwrap_or_default();
+            for &index in postings_in_range(rarest, &range, |index| *index) {
+                self.add_name_bonus(&mut scores, index, &normalized_query);
+            }
+        }
+
+        let mut total = 0;
+        let mut best = BinaryHeap::with_capacity(limit.min(self.documents.len()));
+        let mut retain = |document: usize, mut score: f64| {
+            total += 1;
+            if self.documents[document].normalized_title == normalized_query {
+                score += 6.0;
+            }
+            let hit = SearchHit { document, score };
+            if best.len() < limit {
+                best.push(hit);
+            } else if let Some(mut worst) = best.peek_mut()
+                && hit < *worst
+            {
+                *worst = hit;
+            }
+        };
+        match scores {
+            SearchScores::Sparse(scores) => {
+                for (document, score) in scores {
+                    retain(document, score);
+                }
+            }
+            SearchScores::Dense { start, values } => {
+                for (offset, score) in values.into_iter().enumerate().filter(|(_, score)| *score > 0.0) {
+                    retain(start + offset, score);
+                }
+            }
+        }
+        (best.into_sorted_vec(), total)
     }
+
+    fn add_name_bonus(&self, scores: &mut SearchScores, index: usize, query: &str) {
+        let name = &self.documents[index].normalized_name;
+        if name == query {
+            scores.add(index, 12.0);
+        } else if name.contains(query) {
+            scores.add(index, 4.0);
+        }
+    }
+}
+
+fn trigrams(text: &str) -> impl Iterator<Item = [u8; 3]> + '_ {
+    text.as_bytes()
+        .windows(3)
+        .map(|window| [window[0], window[1], window[2]])
+}
+
+fn postings_in_range<'a, T>(
+    postings: &'a [T],
+    range: &Range<usize>,
+    index: impl Fn(&T) -> usize,
+) -> &'a [T] {
+    let start = postings.partition_point(|posting| index(posting) < range.start);
+    let matching = &postings[start..];
+    let end = matching.partition_point(|posting| index(posting) < range.end);
+    &matching[..end]
 }
 
 impl SearchDocument {
@@ -387,7 +598,7 @@ impl SearchDocument {
         tool_index: usize,
         source: &CatalogSource,
         tool: &CatalogTool,
-    ) -> Self {
+    ) -> (Self, HashMap<String, f64>) {
         let mut term_frequency = HashMap::new();
         add_text(&mut term_frequency, &source.id, 1.5);
         add_text(&mut term_frequency, &source.raw_name, 1.5);
@@ -407,22 +618,13 @@ impl SearchDocument {
         add_text(&mut term_frequency, tool.raw.name.as_ref(), 5.0);
         add_optional_text(&mut term_frequency, tool.raw.title.as_deref(), 4.0);
         add_optional_text(&mut term_frequency, tool.raw.description.as_deref(), 2.0);
-        collect_schema_terms(
-            &Value::Object((*tool.raw.input_schema).clone()),
-            &mut term_frequency,
-        );
+        collect_schema_object_terms(&tool.raw.input_schema, &mut term_frequency);
         if let Some(output_schema) = &tool.raw.output_schema {
-            collect_schema_terms(
-                &Value::Object((**output_schema).clone()),
-                &mut term_frequency,
-            );
+            collect_schema_object_terms(output_schema, &mut term_frequency);
         }
-        let length = term_frequency.values().sum::<f64>().max(1.0);
-        Self {
+        let document = Self {
             source_index,
             tool_index,
-            term_frequency,
-            length,
             normalized_name: tokenize(tool.raw.name.as_ref()).join(" "),
             normalized_title: tool
                 .raw
@@ -431,7 +633,8 @@ impl SearchDocument {
                 .map(tokenize)
                 .unwrap_or_default()
                 .join(" "),
-        }
+        };
+        (document, term_frequency)
     }
 }
 
@@ -447,39 +650,41 @@ fn add_optional_text(terms: &mut HashMap<String, f64>, text: Option<&str>, weigh
     }
 }
 
-fn collect_schema_terms(value: &Value, terms: &mut HashMap<String, f64>) {
-    match value {
-        Value::Object(object) => {
-            for (key, value) in object {
-                match key.as_str() {
-                    "properties" | "$defs" | "definitions" => {
-                        if let Value::Object(properties) = value {
-                            for (name, property) in properties {
-                                add_text(terms, name, 2.0);
-                                collect_schema_terms(property, terms);
-                            }
-                        }
+fn collect_schema_object_terms(object: &Map<String, Value>, terms: &mut HashMap<String, f64>) {
+    for (key, value) in object {
+        match key.as_str() {
+            "properties" | "$defs" | "definitions" => {
+                if let Value::Object(properties) = value {
+                    for (name, property) in properties {
+                        add_text(terms, name, 2.0);
+                        collect_schema_terms(property, terms);
                     }
-                    "title" => add_optional_text(terms, value.as_str(), 1.5),
-                    "description" => add_optional_text(terms, value.as_str(), 1.0),
-                    "required" => {
-                        if let Value::Array(required) = value {
-                            for name in required.iter().filter_map(Value::as_str) {
-                                add_text(terms, name, 1.25);
-                            }
-                        }
-                    }
-                    "enum" => {
-                        if let Value::Array(values) = value {
-                            for item in values.iter().filter_map(Value::as_str) {
-                                add_text(terms, item, 0.4);
-                            }
-                        }
-                    }
-                    _ => collect_schema_terms(value, terms),
                 }
             }
+            "title" => add_optional_text(terms, value.as_str(), 1.5),
+            "description" => add_optional_text(terms, value.as_str(), 1.0),
+            "required" => {
+                if let Value::Array(required) = value {
+                    for name in required.iter().filter_map(Value::as_str) {
+                        add_text(terms, name, 1.25);
+                    }
+                }
+            }
+            "enum" => {
+                if let Value::Array(values) = value {
+                    for item in values.iter().filter_map(Value::as_str) {
+                        add_text(terms, item, 0.4);
+                    }
+                }
+            }
+            _ => collect_schema_terms(value, terms),
         }
+    }
+}
+
+fn collect_schema_terms(value: &Value, terms: &mut HashMap<String, f64>) {
+    match value {
+        Value::Object(object) => collect_schema_object_terms(object, terms),
         Value::Array(values) => {
             for value in values {
                 collect_schema_terms(value, terms);
@@ -492,21 +697,16 @@ fn collect_schema_terms(value: &Value, terms: &mut HashMap<String, f64>) {
 fn tokenize(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
-    let characters = text.chars().collect::<Vec<_>>();
-
-    for (index, character) in characters.iter().copied().enumerate() {
+    let mut characters = text.chars().peekable();
+    let mut previous: Option<char> = None;
+    while let Some(character) = characters.next() {
         if character.is_alphanumeric() {
-            let previous = index
-                .checked_sub(1)
-                .and_then(|previous| characters.get(previous))
-                .copied();
-            let next = characters.get(index + 1).copied();
             let starts_word = character.is_uppercase()
                 && !current.is_empty()
                 && (previous
                     .is_some_and(|previous| previous.is_lowercase() || previous.is_ascii_digit())
                     || (previous.is_some_and(char::is_uppercase)
-                        && next.is_some_and(char::is_lowercase)));
+                        && characters.peek().copied().is_some_and(char::is_lowercase)));
             if starts_word {
                 tokens.push(current.to_lowercase());
                 current.clear();
@@ -517,6 +717,7 @@ fn tokenize(text: &str) -> Vec<String> {
                 tokens.push(std::mem::take(&mut current));
             }
         }
+        previous = Some(character);
     }
     if !current.is_empty() {
         tokens.push(current);
@@ -629,12 +830,12 @@ fn structured_json(value: Value) -> ToolResult {
     ToolResult::text(rendered).with_structured(value)
 }
 
-fn read_only_annotations() -> ToolAnnotations {
+fn read_only_annotations(catalog: &CatalogAccess) -> ToolAnnotations {
     ToolAnnotations::new()
         .read_only(true)
         .destructive(false)
         .idempotent(true)
-        .open_world(false)
+        .open_world(matches!(catalog, CatalogAccess::Deferred(_)))
 }
 
 fn dispatcher_annotations() -> ToolAnnotations {
@@ -646,7 +847,7 @@ fn dispatcher_annotations() -> ToolAnnotations {
 }
 
 struct McpListSourcesTool {
-    catalog: Arc<Catalog>,
+    catalog: Arc<CatalogAccess>,
     description: String,
 }
 
@@ -665,7 +866,7 @@ impl Tool for McpListSourcesTool {
     }
 
     fn annotations(&self) -> Option<ToolAnnotations> {
-        Some(read_only_annotations())
+        Some(read_only_annotations(&self.catalog))
     }
 
     fn input_schema(&self) -> Value {
@@ -704,6 +905,22 @@ impl Tool for McpListSourcesTool {
     }
 
     async fn call(&self, args: Value, _config: &AppConfig, _session: &SessionState) -> ToolResult {
+        self.run(args, None).await
+    }
+
+    async fn call_with_context(
+        &self,
+        args: Value,
+        _config: &AppConfig,
+        _session: &SessionState,
+        context: &ToolRequestContext,
+    ) -> ToolResult {
+        self.run(args, Some(&context.cancellation)).await
+    }
+}
+
+impl McpListSourcesTool {
+    async fn run(&self, args: Value, cancellation: Option<&CancellationToken>) -> ToolResult {
         let query = match args.get("query") {
             None | Some(Value::Null) => None,
             Some(Value::String(query)) => Some(query.as_str()),
@@ -713,12 +930,15 @@ impl Tool for McpListSourcesTool {
             Ok(limit) => limit,
             Err(error) => return ToolResult::error(error),
         };
-        structured_json(self.catalog.list_sources(query, limit))
+        match self.catalog.discover(cancellation).await {
+            Ok(catalog) => structured_json(catalog.list_sources(query, limit)),
+            Err(error) => ToolResult::error(error),
+        }
     }
 }
 
 struct McpSearchToolsTool {
-    catalog: Arc<Catalog>,
+    catalog: Arc<CatalogAccess>,
     description: String,
 }
 
@@ -737,7 +957,7 @@ impl Tool for McpSearchToolsTool {
     }
 
     fn annotations(&self) -> Option<ToolAnnotations> {
-        Some(read_only_annotations())
+        Some(read_only_annotations(&self.catalog))
     }
 
     fn input_schema(&self) -> Value {
@@ -783,6 +1003,22 @@ impl Tool for McpSearchToolsTool {
     }
 
     async fn call(&self, args: Value, _config: &AppConfig, _session: &SessionState) -> ToolResult {
+        self.run(args, None).await
+    }
+
+    async fn call_with_context(
+        &self,
+        args: Value,
+        _config: &AppConfig,
+        _session: &SessionState,
+        context: &ToolRequestContext,
+    ) -> ToolResult {
+        self.run(args, Some(&context.cancellation)).await
+    }
+}
+
+impl McpSearchToolsTool {
+    async fn run(&self, args: Value, cancellation: Option<&CancellationToken>) -> ToolResult {
         let query = match required_string(&args, "query") {
             Ok(query) => query,
             Err(error) => return ToolResult::error(error),
@@ -796,7 +1032,14 @@ impl Tool for McpSearchToolsTool {
             Ok(limit) => limit,
             Err(error) => return ToolResult::error(error),
         };
-        match self.catalog.search(query, source, limit) {
+        if !query.chars().any(char::is_alphanumeric) {
+            return ToolResult::error("`query` must contain at least one letter or number");
+        }
+        let catalog = match self.catalog.discover(cancellation).await {
+            Ok(catalog) => catalog,
+            Err(error) => return ToolResult::error(error),
+        };
+        match catalog.search(query, source, limit) {
             Ok(value) => structured_json(value),
             Err(error) => ToolResult::error(error),
         }
@@ -804,7 +1047,7 @@ impl Tool for McpSearchToolsTool {
 }
 
 struct McpGetToolTool {
-    catalog: Arc<Catalog>,
+    catalog: Arc<CatalogAccess>,
 }
 
 #[async_trait]
@@ -824,7 +1067,7 @@ impl Tool for McpGetToolTool {
     }
 
     fn annotations(&self) -> Option<ToolAnnotations> {
-        Some(read_only_annotations())
+        Some(read_only_annotations(&self.catalog))
     }
 
     fn input_schema(&self) -> Value {
@@ -862,31 +1105,21 @@ impl Tool for McpGetToolTool {
     }
 
     async fn call(&self, args: Value, _config: &AppConfig, _session: &SessionState) -> ToolResult {
-        let source_id = match required_string(&args, "source") {
-            Ok(source) => source,
-            Err(error) => return ToolResult::error(error),
-        };
-        let tool_id = match required_string(&args, "tool") {
-            Ok(tool) => tool,
-            Err(error) => return ToolResult::error(error),
-        };
-        let source = match self.catalog.source(source_id) {
-            Ok(source) => source,
-            Err(error) => return ToolResult::error(error),
-        };
-        let tool = match self.catalog.tool(source, tool_id) {
-            Ok(tool) => tool,
-            Err(error) => return ToolResult::error(error),
-        };
-        structured_json(Catalog::tool_metadata(source, tool))
+        self.run(args, None).await
+    }
+
+    async fn call_with_context(
+        &self,
+        args: Value,
+        _config: &AppConfig,
+        _session: &SessionState,
+        context: &ToolRequestContext,
+    ) -> ToolResult {
+        self.run(args, Some(&context.cancellation)).await
     }
 }
 
-struct McpCallToolTool {
-    catalog: Arc<Catalog>,
-}
-
-impl McpCallToolTool {
+impl McpGetToolTool {
     async fn run(&self, args: Value, cancellation: Option<&CancellationToken>) -> ToolResult {
         let source_id = match required_string(&args, "source") {
             Ok(source) => source,
@@ -896,28 +1129,64 @@ impl McpCallToolTool {
             Ok(tool) => tool,
             Err(error) => return ToolResult::error(error),
         };
-        let source = match self.catalog.source(source_id) {
+        let catalog = match self.catalog.discover(cancellation).await {
+            Ok(catalog) => catalog,
+            Err(error) => return ToolResult::error(error),
+        };
+        let source = match catalog.source(source_id) {
             Ok(source) => source,
             Err(error) => return ToolResult::error(error),
         };
-        let tool = match self.catalog.tool(source, tool_id) {
+        let tool = match catalog.tool(source, tool_id) {
             Ok(tool) => tool,
             Err(error) => return ToolResult::error(error),
         };
+        structured_json(Catalog::tool_metadata(source, tool))
+    }
+}
 
+struct McpCallToolTool {
+    catalog: Arc<CatalogAccess>,
+}
+
+impl McpCallToolTool {
+    async fn run(&self, mut args: Value, cancellation: Option<&CancellationToken>) -> ToolResult {
+        let arguments = args
+            .as_object_mut()
+            .and_then(|object| object.remove("arguments"));
+        let source_id = match required_string(&args, "source") {
+            Ok(source) => source,
+            Err(error) => return ToolResult::error(error),
+        };
+        let tool_id = match required_string(&args, "tool") {
+            Ok(tool) => tool,
+            Err(error) => return ToolResult::error(error),
+        };
+        let arguments = match arguments {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(arguments)) => Some(arguments),
+            Some(_) => return ToolResult::error(
+                "`arguments` must be a JSON object mapping the selected tool's parameter names to values",
+            ),
+        };
+        let catalog = match self.catalog.discover(cancellation).await {
+            Ok(catalog) => catalog,
+            Err(error) => return ToolResult::error(error),
+        };
+        let source = match catalog.source(source_id) {
+            Ok(source) => source,
+            Err(error) => return ToolResult::error(error),
+        };
+        let tool = match catalog.tool(source, tool_id) {
+            Ok(tool) => tool,
+            Err(error) => return ToolResult::error(error),
+        };
         let mut params = CallToolRequestParams::new(tool.raw.name.to_string());
-        match args.get("arguments") {
-            None | Some(Value::Null) => {}
-            Some(Value::Object(arguments)) => {
-                if !arguments.is_empty() {
-                    params = params.with_arguments(arguments.clone());
-                }
-            }
-            Some(_) => {
-                return ToolResult::error(
-                    "`arguments` must be a JSON object mapping the selected tool's parameter names to values",
-                );
-            }
+        if let Some(arguments) = arguments.filter(|arguments| !arguments.is_empty()) {
+            params = params.with_arguments(arguments);
+        }
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return ToolResult::error("cancelled by downstream client");
         }
 
         forward_tool_call(
@@ -975,21 +1244,35 @@ impl Tool for McpCallToolTool {
     }
 
     fn call_identity(&self, args: &Value) -> ToolCallIdentity {
+        let Some(catalog) = self.catalog.ready() else {
+            return ToolCallIdentity::native(self.name());
+        };
         let source = args
             .get("source")
             .and_then(Value::as_str)
-            .and_then(|source_id| self.catalog.source(source_id).ok());
+            .and_then(|source_id| catalog.source(source_id).ok());
         match source {
             Some(source) => {
                 let tool = args
                     .get("tool")
                     .and_then(Value::as_str)
-                    .and_then(|tool_id| self.catalog.tool(source, tool_id).ok())
+                    .and_then(|tool_id| catalog.tool(source, tool_id).ok())
                     .map(|tool| tool.raw.name.to_string());
                 ToolCallIdentity::mcp(self.name(), source.raw_name.clone(), tool)
             }
             None => ToolCallIdentity::native(self.name()),
         }
+    }
+
+    fn prepare_call<'a>(&'a self, args: &Value) -> Option<BoxFuture<'a, Result<(), String>>> {
+        if self.catalog.ready().is_some()
+            || required_string(args, "source").is_err()
+            || required_string(args, "tool").is_err()
+            || args.get("arguments").is_some_and(|value| !value.is_object() && !value.is_null())
+        {
+            return None;
+        }
+        Some(async { self.catalog.discover(None).await.map(|_| ()) }.boxed())
     }
 
     fn fills_structured_content(&self) -> bool {
@@ -1019,8 +1302,25 @@ pub(crate) fn build_catalog_tools(inputs: Vec<CatalogSourceInput>) -> Vec<Box<dy
     if inputs.is_empty() {
         return Vec::new();
     }
-    let catalog = Arc::new(Catalog::new(inputs));
+    let catalog = Catalog::new(inputs);
     let manifest = catalog.manifest_description();
+    catalog_tools(CatalogAccess::Ready(catalog), &manifest)
+}
+
+pub(crate) fn build_deferred_catalog_tools(config: Arc<AppConfig>) -> Vec<Box<dyn Tool>> {
+    let deferred = DeferredCatalog {
+        config,
+        ready: Arc::new(OnceLock::new()),
+        task: OnceLock::new(),
+    };
+    catalog_tools(
+        CatalogAccess::Deferred(Box::new(deferred)),
+        "Private sources are discovered when a catalogue tool is first used.",
+    )
+}
+
+fn catalog_tools(access: CatalogAccess, manifest: &str) -> Vec<Box<dyn Tool>> {
+    let catalog = Arc::new(access);
     vec![
         Box::new(McpListSourcesTool {
             catalog: catalog.clone(),

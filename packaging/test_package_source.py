@@ -38,6 +38,8 @@ class SourcePackageTests(unittest.TestCase):
         self.write("target/release/codex-free.exe", "build output")
         self.write("src/local-archive.sqlite3", "private transcript archive")
         self.write("packaging/local-settings.json", "private capture settings")
+        self.write("packaging/fixtures/engineering_recall.txt", "reviewed synthetic recall data\n")
+        self.write("packaging/fixtures/private-recall.txt", "private conversation fixture")
         self.write("packaging/native-manager/target/debug/private", "generated executable")
         self.write("packaging/native-manager/local-settings.json", "private preview settings")
         self.write("packaging/native-manager/Cargo.toml", "retired GUI manifest")
@@ -63,6 +65,8 @@ class SourcePackageTests(unittest.TestCase):
         extracted = self.out / "extracted" / ARCHIVE_ROOT
         self.assertEqual((extracted / "src/main.rs").read_bytes(), b"working-tree edit\n")
         self.assertEqual((extracted / "src/new.rs").read_bytes(), b"essential untracked Rust source\n")
+        self.assertEqual((extracted / "packaging/fixtures/engineering_recall.txt").read_bytes(),
+                         b"reviewed synthetic recall data\n")
         self.assertEqual(package_source(self.root, self.out)[1], digest)
 
     def test_suspected_credential_fails_without_replacing_previous_archive(self):

@@ -13,6 +13,271 @@ from unittest.mock import MagicMock
 
 
 class DevelopmentToolsTests(unittest.TestCase):
+    def test_connection_inventory_discovers_distinct_configs_and_redacts_credentials(self):
+        from development_tools import connection_inventory
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            base = home / ".codex-free"
+            base.mkdir()
+            first = base / "codex.config.json"
+            second = base / "roblox.config.json"
+            first.write_text(json.dumps({"openaiTunnel":{"tunnelId":"tunnel_"+"a"*32,
+                             "apiKeyRef":"file:/private-reference"}}), encoding="utf-8")
+            second.write_text(json.dumps({"openaiTunnel":{"tunnelId":"tunnel_"+"z"*32,
+                              "apiKeyRef":"env:PRIVATE_NAME"}, "mcpServers":{"Roblox_Studio":{"command":"private-command"}}}), encoding="utf-8")
+            (base / "unrelated.config.json").write_text('{"secret":"private-value"}', encoding="utf-8")
+            with patch("development_tools.Path.home", return_value=home):
+                rows = connection_inventory([str(first), str(first)])
+            self.assertEqual([row["path"] for row in rows], [str(first), str(second)])
+            self.assertEqual(rows[1]["tunnel"], "tunnel_" + "z"*32)
+            self.assertEqual(rows[1]["integrations"], ["Roblox_Studio"])
+            self.assertTrue(rows[0]["credential"])
+            for value in ("private-reference", "PRIVATE_NAME", "private-command", "private-value"):
+                self.assertNotIn(value, json.dumps(rows))
+
+    def test_combined_connection_inspection_reuses_selected_read(self):
+        from development_tools import connection_inventory, connection_inspection, mcp_inventory, config_read
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            first, second = root / "first.json", root / "second.json"
+            first.write_text("{}", encoding="utf-8")
+            second.write_text(json.dumps({"mcpServers": {"Roblox_Studio": {"command": "private-command"}},
+                                          "openaiTunnel": {"tunnelId": "tunnel_" + "a"*32,
+                                                           "apiKeyRef": "env:PRIVATE_KEY"}}), encoding="utf-8")
+            paths = [str(first), str(second), str(second)]
+            expected = {"connections": connection_inventory(paths, discover=False),
+                        "inventory": mcp_inventory(str(second), local_names=True)}
+            with patch("development_tools.config_read", wraps=config_read) as read:
+                combined = connection_inspection(paths, str(second), discover=False)
+                self.assertEqual(read.call_count, 2)
+            self.assertEqual(combined, expected)
+            self.assertNotIn("private-command", json.dumps(combined))
+            self.assertNotIn("PRIVATE_KEY", json.dumps(combined))
+            with self.assertRaises(ValueError):
+                connection_inspection([str(first)], str(second), discover=False)
+            second.unlink()
+            report = connection_inspection(paths, str(second), discover=False)
+            self.assertIsNotNone(report["inventory"]["issue"])
+            self.assertFalse(report["connections"][1]["readable"])
+
+    def test_connection_inventory_discovers_standard_nested_mac_config(self):
+        from development_tools import connection_inventory, connection_display_name
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            base = home / ".codex-free" / "plus-local"
+            base.mkdir(parents=True)
+            standard = base / "mac-settings.json"
+            fixture = json.dumps({"openaiTunnel": {"tunnelId": "tunnel_" + "a" * 32,
+                                                   "apiKeyRef": "env:FIXTURE_KEY"}})
+            standard.write_text(fixture, encoding="utf-8")
+            (base / "unrelated-settings.json").write_text(fixture, encoding="utf-8")
+            with patch("development_tools.Path.home", return_value=home):
+                rows = connection_inventory([])
+                self.assertEqual([row["path"] for row in rows], [str(standard)])
+                self.assertEqual(connection_display_name(rows[0]), "Codex-Free-Plus")
+                self.assertEqual(connection_inventory([str(standard)]), rows)
+                self.assertEqual(connection_inventory([], discover=False), [])
+
+    def test_connection_display_name_and_local_key(self):
+        from development_tools import connection_display_name, local_connection_key
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            config = root / "roblox.config.json"
+            key = root / "fixture.key"
+            key.write_text("synthetic_test_key\n", encoding="utf-8")
+            if os.name != "nt":
+                key.chmod(0o600)
+            identifier = "tunnel_" + "b"*32
+            config.write_text(json.dumps({"openaiTunnel": {"tunnelId": identifier,
+                              "apiKeyRef": "file:" + str(key)}}), encoding="utf-8")
+            row = {"path": str(config), "integrations": ["Roblox_Studio"]}
+            self.assertEqual(connection_display_name(row), "Roblox Studio")
+            self.assertEqual(connection_display_name(row, "My Roblox"), "My Roblox")
+            self.assertEqual(local_connection_key(config, identifier), "synthetic_test_key")
+            with self.assertRaises(ValueError):
+                local_connection_key(config, "tunnel_" + "a"*32)
+            if os.name != "nt":
+                key.chmod(0o644)
+                with self.assertRaises(ValueError):
+                    local_connection_key(config, identifier)
+            config.write_text(json.dumps({"openaiTunnel": {"tunnelId": identifier,
+                              "apiKeyRef": "env:FIXTURE_REVEAL_KEY"}}), encoding="utf-8")
+            with patch.dict(os.environ, {"FIXTURE_REVEAL_KEY": "synthetic_env_key"}):
+                self.assertEqual(local_connection_key(config, identifier), "synthetic_env_key")
+
+    def test_local_tunnel_setup_reference_and_stale_revision(self):
+        from development_tools import mcp_editor
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / "config.json"
+            path.write_text('{"apiKey":"old-fixture","allowedCommands":["git"],"mcpServers":{"Example":{"command":"fixture"}}}', encoding="utf-8")
+            loaded = mcp_editor(path, {"action": "tunnel-load"})
+            self.assertEqual(loaded["fields"]["legacy"], "true")
+            self.assertNotIn("old-fixture", json.dumps(loaded))
+            request = {"action": "tunnel-save", "revision": loaded["revision"],
+                       "tunnelId": "tunnel_" + "z"*32, "apiKeyRef": "env:FIXTURE_KEY"}
+            with self.assertRaises(ValueError):
+                mcp_editor(path, request)
+            request["removeLegacy"] = True
+            self.assertTrue(mcp_editor(path, request)["saved"])
+            config = json.loads(path.read_text(encoding="utf-8"))
+            self.assertNotIn("apiKey", config)
+            self.assertEqual(config["openaiTunnel"]["apiKeyRef"], "env:FIXTURE_KEY")
+            self.assertEqual(config["allowedCommands"], ["git"])
+            self.assertIn("Example", config["mcpServers"])
+            self.assertEqual(len(list(path.parent.glob("*.pre-tunnel-setup.*.bak"))), 1)
+            with self.assertRaises(ValueError):
+                mcp_editor(path, request)
+
+    def test_local_tunnel_setup_new_key_is_separate_and_never_returned(self):
+        from development_tools import mcp_editor
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            path = home / "new.json"
+            with patch("development_tools.Path.home", return_value=home):
+                loaded = mcp_editor(path, {"action": "tunnel-load"})
+                self.assertEqual(loaded["revision"], "missing")
+                request = {"action": "tunnel-save", "revision": loaded["revision"],
+                           "tunnelId": "tunnel_" + "a"*32, "key": "synthetic_runtime_key"}
+                result = mcp_editor(path, request)
+                self.assertTrue(result["saved"])
+                self.assertNotIn(request["key"], json.dumps(result))
+                config = json.loads(path.read_text(encoding="utf-8"))
+                self.assertNotIn(request["key"], json.dumps(config))
+                ref = config["openaiTunnel"]["apiKeyRef"]
+                key_file = Path(ref[5:])
+                self.assertEqual(key_file.read_text(encoding="utf-8"), request["key"] + "\n")
+                if os.name != "nt":
+                    self.assertEqual(key_file.stat().st_mode & 0o777, 0o600)
+                loaded = mcp_editor(path, {"action": "tunnel-load"})
+                self.assertEqual(loaded["fields"]["apiKeyRef"], ref)
+                self.assertNotIn(request["key"], json.dumps(loaded))
+                request.update(revision=loaded["revision"], key="synthetic_replacement_key")
+                mcp_editor(path, request)
+                self.assertEqual(key_file.read_text(encoding="utf-8"), "synthetic_runtime_key\n")
+                self.assertNotEqual(json.loads(path.read_text(encoding="utf-8"))["openaiTunnel"]["apiKeyRef"], ref)
+
+    def test_generic_remote_setup_does_not_modify_existing_entries(self):
+        from development_tools import mcp_editor
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / "config.json"
+            path.write_text('{"mcpServers":{"Existing":{"command":"fixture"}}}', encoding="utf-8")
+            before = path.read_bytes()
+            remote = mcp_editor(path, {"action": "load", "name": "Remote", "preset": "http"})
+            self.assertEqual(remote["fields"]["transport"], "http")
+            existing = mcp_editor(path, {"action": "load", "name": "Existing", "preset": "http"})
+            self.assertEqual(existing["fields"]["transport"], "stdio")
+            github = mcp_editor(path, {"action": "load", "name": "GitHub", "preset": "github"})["fields"]
+            self.assertEqual(github["url"], "https://api.githubcopilot.com/mcp/readonly")
+            self.assertEqual(github["disabled"], "true")
+            playwright = mcp_editor(path, {"action": "load", "name": "Playwright", "preset": "playwright"})["fields"]
+            self.assertIn("@playwright/mcp@latest", json.loads(playwright["args"]))
+            self.assertEqual(playwright["disabled"], "true")
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_local_inventory_names_are_opt_in_and_bounded(self):
+        from development_tools import mcp_editor, mcp_inventory
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / "config.json"
+            path.write_text(json.dumps({"mcpServers": {
+                "Example": {"command": "private-command", "env": {"TOKEN": "private-value"}},
+                "x" * 129: {"command": "private-command"},
+                "Roblox_Studio": {"command": "private-command"},
+            }}), encoding="utf-8")
+            public = mcp_inventory(path)
+            self.assertNotIn("names", public)
+            self.assertNotIn("Example", json.dumps(public))
+            local = mcp_inventory(path, local_names=True)
+            self.assertEqual(local["names"], ["Example", None, "Roblox_Studio"])
+            self.assertEqual(mcp_editor(path, {"action": "inspect"}), local)
+            self.assertEqual(mcp_editor(path, {"action": "list"})["names"], ["Example", "Roblox_Studio"])
+            self.assertNotIn("private-command", json.dumps(local))
+            self.assertNotIn("private-value", json.dumps(local))
+
+    def test_mcp_editor_unchanged_save_preserves_implicit_defaults(self):
+        from development_tools import mcp_editor
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / "config.json"
+            original = {"mcpServers": {"Example": {"command": "fixture", "env": {"TOKEN": "local"}}}}
+            path.write_text(json.dumps(original), encoding="utf-8")
+            before = path.read_bytes()
+            loaded = mcp_editor(path, {"action": "load", "name": "Example"})
+            request = {"action": "save", "name": "Example", "revision": loaded["revision"], "fields": loaded["fields"]}
+            result = mcp_editor(path, request)
+            self.assertTrue(result["unchanged"])
+            self.assertFalse(result["restart_required"])
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(list(path.parent.glob("*.bak")), [])
+            loaded["fields"]["disabled"] = "true"
+            result = mcp_editor(path, request)
+            self.assertTrue(result["restart_required"])
+            spec = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]["Example"]
+            self.assertEqual(spec, {**original["mcpServers"]["Example"], "disabled": True})
+
+    def test_local_mcp_editor_round_trip_preserves_unrelated_configuration(self):
+        from development_tools import mcp_editor, mcp_inventory
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / "config.json"
+            original = {"openaiTunnel": {"apiKeyRef": "env:PRIVATE"}, "allowedCommands": ["git"],
+                        "mcpServers": {"Other": {"command": "unchanged", "env": {"KEY": "private-value"}}}}
+            path.write_text(json.dumps(original), encoding="utf-8")
+            before = path.read_bytes()
+            with patch("development_tools.platform.system", return_value="Darwin"), \
+                 patch("development_tools.subprocess.Popen", side_effect=AssertionError("executed command")), \
+                 patch("socket.getaddrinfo", side_effect=AssertionError("queried DNS")):
+                entry = mcp_editor(path, {"action": "load", "name": "Roblox_Studio", "preset": True})
+                self.assertFalse(entry["exists"])
+                self.assertEqual(entry["fields"]["command"], "/Applications/RobloxStudio.app/Contents/MacOS/StudioMCP")
+                self.assertEqual(path.read_bytes(), before)
+                req = {"action": "save", "name": "Roblox_Studio", "revision": entry["revision"], "fields": entry["fields"]}
+                self.assertTrue(mcp_editor(path, req)["restart_required"])
+                current = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(current["openaiTunnel"], original["openaiTunnel"])
+                self.assertEqual(current["allowedCommands"], original["allowedCommands"])
+                self.assertEqual(current["mcpServers"]["Other"], original["mcpServers"]["Other"])
+                self.assertEqual(current["mcpServers"]["Roblox_Studio"]["command"], entry["fields"]["command"])
+                self.assertEqual(mcp_editor(path, {"action": "list"})["names"], ["Other", "Roblox_Studio"])
+                with self.assertRaises(ValueError):
+                    mcp_editor(path, req)
+                other = mcp_editor(path, {"action": "load", "name": "Other"})
+                self.assertTrue(other["protected"])
+                self.assertNotIn("private-value", json.dumps(other))
+                other["fields"]["disabled"] = "true"
+                mcp_editor(path, {"action": "save", "name": "Other", "revision": other["revision"], "fields": other["fields"]})
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["mcpServers"]["Other"]["env"], {"KEY": "private-value"})
+                self.assertNotIn("private-value", json.dumps(mcp_inventory(path)))
+                loaded = mcp_editor(path, {"action": "load", "name": "Roblox_Studio"})
+                mcp_editor(path, {"action": "remove", "name": "Roblox_Studio", "revision": loaded["revision"]})
+                self.assertEqual(mcp_editor(path, {"action": "list"})["names"], ["Other"])
+                self.assertIn(before, [file.read_bytes() for file in path.parent.glob("*.bak")])
+
+    def test_local_mcp_editor_http_validation_and_platform_preset(self):
+        from development_tools import mcp_editor
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / "config.json"
+            path.write_text("{}", encoding="utf-8")
+            with patch("development_tools.platform.system", return_value="Windows"):
+                preset = mcp_editor(path, {"action": "load", "name": "Roblox_Studio", "preset": True})
+                self.assertEqual(preset["fields"]["command"], "cmd.exe")
+                self.assertEqual(json.loads(preset["fields"]["args"]), ["/c", r"%LOCALAPPDATA%\Roblox\mcp.bat"])
+            with patch("development_tools.platform.system", return_value="Linux"), self.assertRaises(ValueError):
+                mcp_editor(path, {"action": "load", "name": "Roblox_Studio", "preset": True})
+            entry = mcp_editor(path, {"action": "load", "name": "Remote"})
+            fields = entry["fields"]
+            fields.update(transport="http", url="https://example.invalid/mcp", bearerTokenEnvVar="MCP_TOKEN", mode="catalog", tools='["read"]', startupTimeoutSec="5")
+            request = {"action": "save", "name": "Remote", "revision": entry["revision"], "fields": fields}
+            for url in ("http://example.invalid/mcp", "https://user:password@example.invalid/mcp", "file:///tmp/mcp"):
+                fields["url"] = url
+                with self.assertRaises(ValueError):
+                    mcp_editor(path, request)
+                self.assertEqual(path.read_bytes(), b"{}")
+            fields["url"] = "https://example.invalid/mcp"
+            mcp_editor(path, request)
+            spec = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]["Remote"]
+            self.assertEqual(spec["bearerTokenEnvVar"], "MCP_TOKEN")
+            self.assertEqual(spec["tools"], ["read"])
+            self.assertEqual(spec["startupTimeoutSec"], 5)
+            self.assertNotIn("command", spec)
+
     def test_combined_review_explains_every_missing_command_and_reuses_lookup(self):
         from development_tools import command_review
         with tempfile.TemporaryDirectory() as directory:
@@ -352,6 +617,114 @@ class DevelopmentToolsTests(unittest.TestCase):
             merge_config(path, "Darwin", apply=True, which=available,
                          expected=reviewed["review_token"], candidates=["rg"])
             self.assertEqual(json.loads(path.read_bytes())["allowedCommands"], ["git", "rg"])
+
+    def test_roblox_review_is_scoped_to_game_development_tools(self):
+        from development_tools import command_review
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "config.json"
+            path.write_text('{"allowedCommands":["git"]}', encoding="utf-8")
+            paths = {"brew": "/opt/homebrew/bin/brew", "git": "/usr/bin/git",
+                     "rojo": "/opt/homebrew/bin/rojo", "blender": "/opt/homebrew/bin/blender",
+                     "luau": "/opt/homebrew/bin/luau", "cargo": "/usr/bin/cargo"}
+            result = command_review(path, "Darwin", "roblox", paths.get)
+            rows = {row["command"]: row for row in result["rows"]}
+            self.assertEqual(rows["rojo"]["permission"], "Not granted")
+            self.assertEqual(rows["blender"]["availability"], "Found on PATH")
+            self.assertNotIn("cargo", rows)
+            self.assertNotIn("rojo", result["plan"]["packages"])
+            self.assertIn("wally", result["plan"]["packages"])
+            self.assertNotIn("rust", result["plan"]["packages"])
+            self.assertEqual(path.read_text(), '{"allowedCommands":["git"]}')
+
+    def test_web_review_excludes_roblox_and_native_build_tools(self):
+        from development_tools import command_review
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "config.json"
+            path.write_text('{"allowedCommands":["git"]}', encoding="utf-8")
+            result = command_review(path, "Darwin", "web", lambda name: "/usr/bin/" + name)
+            names = {row["command"] for row in result["rows"]}
+            self.assertIn("node", names)
+            self.assertIn("typescript-language-server", names)
+            self.assertNotIn("rojo", names)
+            self.assertNotIn("cargo", names)
+
+    def test_roblox_asset_tools_are_reviewed_without_automatic_grants(self):
+        from development_tools import command_review, command_catalog
+        names = set("ffmpeg ffprobe magick git-lfs assimp gltf-transform basisu sox soxi "
+                    "opusenc opusdec fonttools pyftsubset optipng jpegoptim gifsicle "
+                    "potrace resvg fswatch watchexec pngquant oxipng vips cwebp dwebp".split())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "config.json"
+            original = '{"allowedCommands":["git"],"port":8766}'
+            path.write_text(original, encoding="utf-8")
+            for system in ("Darwin", "Windows", "Linux"):
+                self.assertLessEqual(len(command_catalog(system)), 128)
+                result = command_review(path, system, "roblox", lambda name:
+                                        "/usr/bin/" + name if name in names else None)
+                rows = {row["command"]: row for row in result["rows"]}
+                self.assertTrue(names.issubset(rows))
+                self.assertTrue(all(rows[name]["availability"] == "Found on PATH"
+                                    and rows[name]["permission"] == "Not granted"
+                                    for name in names))
+            self.assertEqual(path.read_text(), original)
+
+    def test_all_tools_review_combines_categories_without_duplicate_commands(self):
+        from development_tools import command_review, command_catalog
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "config.json"
+            path.write_text('{"allowedCommands":["git"]}', encoding="utf-8")
+            for system in ("Darwin", "Windows", "Linux"):
+                result = command_review(path, system, "all", lambda name: None)
+                names = [row["command"] for row in result["rows"]]
+                self.assertEqual(set(names), set(command_catalog(system)))
+                self.assertEqual(len(names), len(set(names)))
+                self.assertTrue({"cargo", "rojo", "luau", "typescript-language-server"}.issubset(names))
+                self.assertNotIn("bash", names)
+            plan = provision_plan("Darwin", "all", lambda name: "/opt/homebrew/bin/brew" if name == "brew" else None)
+            self.assertTrue({"rojo", "rust", "ripgrep"}.issubset(plan["packages"]))
+            self.assertEqual(len(plan["packages"]), len(set(plan["packages"])))
+            self.assertEqual(path.read_text(), '{"allowedCommands":["git"]}')
+
+    def test_copy_permission_candidates_preserves_target_and_ignores_unknowns(self):
+        from development_tools import copied_command_candidates
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp).resolve() / "source.json"
+            target = source.with_name("target.json")
+            source.write_text('{"allowedCommands":["git","rojo","unknown","bash"],"port":3000}', encoding="utf-8")
+            target.write_text('{"allowedCommands":["git"],"port":8766,"mcpServers":{"Roblox_Studio":{}}}', encoding="utf-8")
+            candidates = copied_command_candidates(source, "Darwin")
+            self.assertEqual(set(candidates), {"git", "rojo"})
+            lookup = lambda name: "/usr/bin/" + name
+            reviewed = merge_config(target, "Darwin", which=lookup, candidates=candidates, review=True)
+            self.assertEqual(reviewed["suggested_additions"], ["rojo"])
+            merge_config(target, "Darwin", apply=True, which=lookup, candidates=candidates,
+                         expected=reviewed["review_token"])
+            self.assertEqual(json.loads(target.read_text()),
+                             {"allowedCommands":["git","rojo"],"port":8766,"mcpServers":{"Roblox_Studio":{}}})
+            self.assertEqual(json.loads(source.read_text())["port"], 3000)
+
+    def test_permission_editor_requires_exact_review_and_installed_selection(self):
+        from development_tools import permission_editor
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "config.json"
+            original = {"allowedCommands":["git"], "port":8766, "mcpServers":{"Example":{}}}
+            path.write_text(json.dumps(original), encoding="utf-8")
+            lookup = lambda name: "/opt/homebrew/bin/" + name if name in {"git", "rojo", "luau", "blender"} else None
+            result = permission_editor(path, "Darwin", {"action":"review","commands":["rojo","luau"]}, lookup)
+            self.assertEqual(json.loads(path.read_text()), original)
+            for names in (["missing"], ["bash"], ["wally"], ["git"], ["rojo","rojo"]):
+                with self.assertRaises(ValueError):
+                    permission_editor(path, "Darwin", {"action":"review","commands":names}, lookup)
+            changed = {**original, "port":9000}
+            path.write_text(json.dumps(changed), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                permission_editor(path, "Darwin", {"action":"apply","commands":result["commands"],"revision":result["revision"]}, lookup)
+            self.assertEqual(json.loads(path.read_text()), changed)
+            path.write_text(json.dumps(original), encoding="utf-8")
+            saved = permission_editor(path, "Darwin", {"action":"apply","commands":result["commands"],"revision":result["revision"]}, lookup)
+            self.assertTrue(saved["saved"])
+            self.assertEqual(json.loads(path.read_text()), {**original,"allowedCommands":["git","rojo","luau"]})
+            self.assertEqual(json.loads(path.with_name("config.json.pre-development-tools.bak").read_text()), original)
 
     def test_windows_build_profile_offers_rust_without_forced_sdk(self):
         paths = {"winget": r"C:\fixture\winget.exe"}

@@ -40,13 +40,51 @@ class RasterTests(unittest.TestCase):
         widget.delete.assert_called_once_with("1.0", "end")
         widget.insert.assert_called_once_with("1.0", "new\nhistory")
 
-    def test_raster_matches_preoptimization_pixels_at_four_scales(self):
+    def test_raster_matches_exact_reference_at_four_scales(self):
+        # Independent exhaustive reference, using rational projection rather
+        # than the renderer's integer cross-products and bounded stroke boxes.
+        def reference(name, size):
+            segments = [(a,b) for path in ICONS[name] for a,b in zip(path,path[1:])]
+            result = bytearray()
+            # Evaluate squared projection distances on an exact common grid.
+            for py in range(size):
+                for px in range(size):
+                    count = 0
+                    for sx,sy in ((1,1),(3,1),(1,3),(3,3)):
+                        for (ax,ay),(bx,by) in segments:
+                            x,y = 4*(4*px+sx)-ax*size,4*(4*py+sy)-ay*size
+                            dx,dy = (bx-ax)*size,(by-ay)*size
+                            length = dx*dx+dy*dy
+                            dot = x*dx+y*dy
+                            distance = x*x+y*y
+                            if length and 0 < dot < length:
+                                # Compare squared projection distance by
+                                # clearing its denominator independently.
+                                hit = (distance*length-dot*dot)*625 <= 324*size*size*length
+                            elif length and dot >= length:
+                                hit = ((x-dx)**2+(y-dy)**2)*625 <= 324*size*size
+                            else:
+                                hit = distance*625 <= 324*size*size
+                            if hit:
+                                count += 1
+                                break
+                    result.append(round(255*count/4))
+            return bytes(result)
         digest=hashlib.sha256()
-        for name in ICONS:
+        for name in ("Workspace", "Performance", "Memory", "Storage", "Diagnostics", "Settings", "Profiles", "Integrations"):
             for size in (18,30,36,60):
-                digest.update(icon_mask(name,size))
-        # Frozen from build 149's independent all-segments implementation.
-        self.assertEqual(digest.hexdigest(),"6e98cedd7aa88f74c574698a0ead1f42930224df86ef1be16faec31da603049c")
+                mask = icon_mask(name,size)
+                self.assertEqual(mask, reference(name,size), (name,size))
+                if name not in ("Profiles", "Integrations"):
+                    digest.update(mask)
+        self.assertEqual(digest.hexdigest(),"6c7a2aef290bddcf8d1bdbfde899d719181ba25810e9f839e1bdad2e84c33a43")
+
+    def test_integrations_icon_has_visible_pixels_at_four_scales(self):
+        for size in (18, 30, 36, 60):
+            mask = icon_mask("Integrations", size)
+            self.assertEqual(len(mask), size * size)
+            self.assertTrue(any(mask))
+            self.assertTrue(any(value == 0 for value in mask))
 
     def test_bounded_geometry_and_sprite_caches(self):
         rounded_mask.cache_clear()

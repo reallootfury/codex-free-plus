@@ -14,26 +14,22 @@
   const hasScroll = node => canScroll(node) &&
     ["auto", "scroll", "overlay"].includes(getComputedStyle(node).overflowY);
 
-  function scrollerFor(root) {
-    for (let node = root, depth = 0; node && node !== document.body && depth < 16;
-         node = node.parentElement, depth++) {
-      if (hasScroll(node)) return node;
-    }
-    // Older layouts may use a broad main region around a nested transcript.
-    // A hidden copy or incomplete marker can precede the visible transcript.
-    // Keep discovery bounded and never read message bodies to choose a scroller.
+  function renderedScroller(root, outer) {
+    // A page shell and its transcript can both scroll. Use a rendered
+    // message marker to select the nearest container in the transcript.
+    // Hidden copies or incomplete markers may precede the rendered row.
     const protocol = globalThis.codexFreeCaptureProtocol;
-    const nestedScroller = row => {
+    const scrollerForRow = row => {
       if (!protocol.hasVisibleMessageAnchor(row)) return null;
       for (let node = row.parentElement, depth = 0; node && node !== root && depth < 16;
            node = node.parentElement, depth++) {
         if (hasScroll(node)) return node;
       }
-      return null;
+      return outer;
     };
     const first = root.querySelector?.(protocol.messageSelector);
     if (first) {
-      const match = nestedScroller(first);
+      const match = scrollerForRow(first);
       if (match) return match;
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
       walker.currentNode = first;
@@ -43,10 +39,24 @@
         if (!row) break;
         if (!row.matches(protocol.messageSelector)) continue;
         markers++;
-        const later = nestedScroller(row);
+        const later = scrollerForRow(row);
         if (later) return later;
       }
     }
+    return null;
+  }
+
+  function scrollerFor(root) {
+    let outer = null;
+    for (let node = root, depth = 0; node && node !== document.body && depth < 16;
+         node = node.parentElement, depth++) {
+      if (hasScroll(node)) {
+        outer = node;
+        break;
+      }
+    }
+    const match = renderedScroller(root, outer) ?? outer;
+    if (match) return match;
     const page = document.scrollingElement;
     if (root !== document.body && canScroll(page) && page.contains(root)) return page;
     return null;
@@ -96,6 +106,7 @@
       // settled viewport before another move, within the original budget.
       run.root = root;
       run.scroller = undefined;
+      run.outerChecked = false;
       run.sweepBefore = undefined;
       run.viewportRequiredAt = undefined;
       run.viewportGeometry = undefined;
@@ -184,6 +195,7 @@
     if (run.scroller && !(run.scroller === document.scrollingElement
         ? canScroll(run.scroller) : hasScroll(run.scroller))) {
       run.scroller = undefined;
+      run.outerChecked = false;
       run.waitingScroller = true;
       run.noScrollSince = undefined;
       run.previousTop = undefined;
@@ -226,6 +238,20 @@
       run.topRequiredAt = undefined;
       run.settleUntil = now + settleMs;
       return;
+    }
+    if (!run.outerChecked) {
+      run.outerChecked = true;
+      if (scroller === root || !root.contains(scroller)) {
+        // A nested transcript can become eligible during the first
+        // capture. Recheck once before using the fallback shell, and
+        // capture the newly selected viewport before moving it.
+        const nested = renderedScroller(root, scroller);
+        if (nested && nested !== scroller) {
+          run.scroller = nested;
+          requestViewport(run, snapshot, now, access);
+          return;
+        }
+      }
     }
     const top = scroller.scrollTop;
     if (top <= 1) {

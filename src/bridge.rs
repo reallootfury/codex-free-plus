@@ -7,9 +7,10 @@
 //!
 //! Local servers use stdio; remote servers use MCP Streamable HTTP.
 
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use http::{HeaderName, HeaderValue, header::AUTHORIZATION};
 use rmcp::{
     RoleClient, ServiceExt,
@@ -29,14 +30,18 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::exec_sessions::SessionState;
-use crate::mcp_catalog::{CatalogSourceInput, build_catalog_tools};
+use crate::mcp_catalog::{CatalogSourceInput, build_catalog_tools, build_deferred_catalog_tools};
 use crate::process_env::scrub_untrusted_child_env;
 use crate::tool::{Tool, ToolCallIdentity, ToolRequestContext};
-use crate::types::{AppConfig, McpToolExposure, ToolContent, ToolResult};
+use crate::types::{AppConfig, McpServerSpec, McpToolExposure, ToolContent, ToolResult};
 
 /// How long to wait for an upstream to start up and answer `tools/list` before
 /// giving up on it.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+type UpstreamService = RunningService<RoleClient, ()>;
+type UpstreamConnection = (UpstreamService, Vec<rmcp::model::Tool>, Option<Duration>);
+type DiscoveryResult<'a> = (&'a String, &'a McpServerSpec, Result<UpstreamConnection, String>);
 
 /// The result of connecting to every configured upstream: the tools to merge
 /// into the registry, plus the running services kept alive for the server's
@@ -73,10 +78,10 @@ struct BridgedTool {
 impl BridgedTool {
     async fn run(&self, args: Value, cancellation: Option<&CancellationToken>) -> ToolResult {
         let mut params = CallToolRequestParams::new(self.original_name.clone());
-        if let Some(obj) = args.as_object()
+        if let Value::Object(obj) = args
             && !obj.is_empty()
         {
-            params = params.with_arguments(obj.clone());
+            params = params.with_arguments(obj);
         }
 
         forward_tool_call(
@@ -313,29 +318,106 @@ fn unique_name(base: String, used: &std::collections::HashSet<String>) -> String
     base
 }
 
-/// Connect to every configured upstream MCP server, discover its tools, and
-/// materialize its effective exposure mode. A server that fails to launch or
-/// answer is logged and skipped — it never blocks startup.
-pub async fn connect_upstreams(config: &AppConfig) -> Bridge {
+/// Discover configured upstreams in a bounded window. Restore name order before
+/// assigning tool IDs, writing gateway skills, or reporting a peer's outcome.
+async fn discover_upstreams<'a>(
+    config: &'a AppConfig,
+    mut servers: Vec<(&'a String, &'a McpServerSpec)>,
+) -> Vec<DiscoveryResult<'a>> {
+    servers.sort_unstable_by_key(|(name, _)| *name);
+    let requested = config.performance.batch_jobs.min(servers.len()).clamp(1, 4);
+    let connection_limit = if requested > 1 {
+        crate::resource_pressure::recommended(requested, config.performance.adaptive_workers)
+    } else {
+        1
+    };
+    let mut connections = Vec::with_capacity(servers.len());
+    let mut servers = servers.into_iter();
+    let mut connecting = FuturesUnordered::new();
+    for server in servers.by_ref().take(connection_limit) {
+        connecting.push(discover_one(config, server));
+    }
+    while let Some(connection) = connecting.next().await {
+        connections.push(connection);
+        if let Some(server) = servers.next() {
+            connecting.push(discover_one(config, server));
+        }
+    }
+    connections.sort_unstable_by_key(|(name, _, _)| *name);
+    connections
+}
+
+async fn discover_one<'a>(
+    config: &'a AppConfig,
+    (name, spec): (&'a String, &'a McpServerSpec),
+) -> DiscoveryResult<'a> {
+    (name, spec, connect_one(name, spec, config).await)
+}
+
+fn catalog_source_input(
+    name: &str,
+    spec: &McpServerSpec,
+    service: &UpstreamService,
+    tools: Vec<rmcp::model::Tool>,
+    tool_timeout: Option<Duration>,
+) -> CatalogSourceInput {
+    tracing::info!("indexed MCP server '{name}' privately: {} tool(s)", tools.len());
+    CatalogSourceInput {
+        raw_name: name.into(),
+        provenance: spec.provenance,
+        transport: transport_label(spec),
+        peer_info: service.peer().peer_info(),
+        tools,
+        peer: service.peer().clone(),
+        tool_timeout,
+    }
+}
+
+pub(crate) async fn discover_deferred_catalog(
+    config: &AppConfig,
+) -> (Vec<CatalogSourceInput>, Vec<UpstreamService>) {
+    let servers = config.mcp_servers.iter()
+        .filter(|(_, spec)| !spec.disabled && spec.exposure() == McpToolExposure::Catalog)
+        .collect();
+    let mut sources = Vec::new();
+    let mut services = Vec::new();
+    for (name, spec, result) in discover_upstreams(config, servers).await {
+        match result {
+            Ok((service, tools, timeout)) => {
+                sources.push(catalog_source_input(name, spec, &service, tools, timeout));
+                services.push(service);
+            }
+            Err(error) => tracing::warn!("skipping deferred MCP server '{name}': {error}"),
+        }
+    }
+    (sources, services)
+}
+
+/// Materialize the upstreams that contribute names to the startup registry.
+/// Private catalogues can be configured to discover tools on first use.
+pub async fn connect_upstreams(config: &Arc<AppConfig>) -> Bridge {
     let mut tools: Vec<Box<dyn Tool>> = Vec::new();
     let mut services: Vec<RunningService<RoleClient, ()>> = Vec::new();
-    let mut report: Vec<String> = Vec::new();
+    let mut report = Vec::new();
     let mut catalog_sources = Vec::new();
 
-    // Deterministic order so logs and tool ordering are stable across runs.
-    let mut names: Vec<&String> = config.mcp_servers.keys().collect();
-    names.sort();
-
-    for server_name in names {
-        let spec = &config.mcp_servers[server_name];
+    let mut eager = Vec::new();
+    let mut has_deferred = false;
+    for (name, spec) in &config.mcp_servers {
         if spec.disabled {
-            report.push(format!("{server_name} -> disabled"));
-            continue;
+            report.push((name, format!("{name} -> disabled")));
+        } else if config.performance.defer_catalog_startup && spec.exposure() == McpToolExposure::Catalog {
+            has_deferred = true;
+            report.push((name, format!("{name} -> catalog (on demand)")));
+        } else {
+            eager.push((name, spec));
         }
+    }
+    for (server_name, spec, connected) in discover_upstreams(config, eager).await {
         let sanitized = sanitize(server_name);
         let exposure = spec.exposure();
 
-        match connect_one(server_name, spec, config).await {
+        match connected {
             Ok((service, upstream_tools, tool_timeout)) => {
                 let peer = service.peer().clone();
                 let count = upstream_tools.len();
@@ -343,15 +425,14 @@ pub async fn connect_upstreams(config: &AppConfig) -> Bridge {
                 match exposure {
                     McpToolExposure::Gateway => {
                         let functions: Vec<GatewayFunction> = upstream_tools
-                            .iter()
+                            .into_iter()
                             .map(|t| GatewayFunction {
                                 name: t.name.to_string(),
                                 description: t
                                     .description
-                                    .as_ref()
                                     .map(|c| c.to_string())
                                     .unwrap_or_default(),
-                                input_schema: Value::Object((*t.input_schema).clone()),
+                                input_schema: Value::Object(Arc::unwrap_or_clone(t.input_schema)),
                             })
                             .collect();
 
@@ -366,15 +447,15 @@ pub async fn connect_upstreams(config: &AppConfig) -> Bridge {
                             peer: peer.clone(),
                             tool_timeout,
                         }));
-                        report.push(format!(
+                        report.push((server_name, format!(
                             "{server_name} -> gateway ({count} functions via `{sanitized}`)"
-                        ));
+                        )));
                         tracing::info!(
                             "bridged MCP server '{server_name}' as gateway: {count} function(s)"
                         );
                     }
                     McpToolExposure::Direct => {
-                        report.push(format!("{server_name} -> direct ({count} tool(s))"));
+                        report.push((server_name, format!("{server_name} -> direct ({count} tool(s))")));
                         let mut used: std::collections::HashSet<String> =
                             std::collections::HashSet::new();
                         for tool in upstream_tools {
@@ -392,10 +473,10 @@ pub async fn connect_upstreams(config: &AppConfig) -> Bridge {
                                     .description
                                     .map(|c| c.to_string())
                                     .unwrap_or_default(),
-                                input_schema: Value::Object((*tool.input_schema).clone()),
+                                input_schema: Value::Object(Arc::unwrap_or_clone(tool.input_schema)),
                                 output_schema: tool
                                     .output_schema
-                                    .map(|schema| Value::Object((*schema).clone())),
+                                    .map(|schema| Value::Object(Arc::unwrap_or_clone(schema))),
                                 annotations: tool.annotations,
                                 icons: tool.icons,
                                 meta: tool.meta,
@@ -408,40 +489,32 @@ pub async fn connect_upstreams(config: &AppConfig) -> Bridge {
                         );
                     }
                     McpToolExposure::Catalog => {
-                        report.push(format!(
-                            "{server_name} -> catalog ({count} private tool(s))"
-                        ));
-                        catalog_sources.push(CatalogSourceInput {
-                            raw_name: server_name.clone(),
-                            provenance: spec.provenance,
-                            transport: transport_label(spec),
-                            peer_info: peer.peer_info(),
-                            tools: upstream_tools,
-                            peer: peer.clone(),
-                            tool_timeout,
-                        });
-                        tracing::info!(
-                            "indexed MCP server '{server_name}' privately: {count} tool(s)"
-                        );
+                        report.push((server_name, format!("{server_name} -> catalog ({count} private tool(s))")));
+                        catalog_sources.push(catalog_source_input(server_name, spec, &service, upstream_tools, tool_timeout));
                     }
                 }
                 services.push(service);
             }
             Err(e) => {
-                report.push(format!("{server_name} -> FAILED: {e}"));
+                report.push((server_name, format!("{server_name} -> FAILED: {e}")));
                 tracing::warn!("skipping MCP server '{server_name}': {e}");
             }
         }
     }
 
-    let mut catalog_tools = build_catalog_tools(catalog_sources);
+    let mut catalog_tools = if has_deferred {
+        build_deferred_catalog_tools(Arc::clone(config))
+    } else {
+        build_catalog_tools(catalog_sources)
+    };
     catalog_tools.append(&mut tools);
     tools = catalog_tools;
 
+    report.sort_unstable_by_key(|(name, _)| *name);
     Bridge {
         tools,
         services,
-        report,
+        report: report.into_iter().map(|(_, line)| line).collect(),
     }
 }
 
@@ -544,7 +617,8 @@ struct GatewayTool {
 }
 
 impl GatewayTool {
-    async fn run(&self, args: Value, cancellation: Option<&CancellationToken>) -> ToolResult {
+    async fn run(&self, mut args: Value, cancellation: Option<&CancellationToken>) -> ToolResult {
+        let arguments = args.as_object_mut().and_then(|object| object.remove("arguments"));
         let Some(function) = args.get("function").and_then(|v| v.as_str()) else {
             return ToolResult::error("`function` is required (the name of the function to call)");
         };
@@ -556,11 +630,11 @@ impl GatewayTool {
         }
 
         let mut params = CallToolRequestParams::new(function.to_string());
-        match args.get("arguments") {
+        match arguments {
             None | Some(Value::Null) => {}
             Some(Value::Object(obj)) => {
                 if !obj.is_empty() {
-                    params = params.with_arguments(obj.clone());
+                    params = params.with_arguments(obj);
                 }
             }
             Some(_) => {
@@ -649,14 +723,7 @@ async fn connect_one(
     server_name: &str,
     spec: &crate::types::McpServerSpec,
     config: &AppConfig,
-) -> Result<
-    (
-        RunningService<RoleClient, ()>,
-        Vec<rmcp::model::Tool>,
-        Option<Duration>,
-    ),
-    String,
-> {
+) -> Result<UpstreamConnection, String> {
     connect_one_with_env(server_name, spec, config, &|name| std::env::var(name).ok()).await
 }
 
@@ -868,15 +935,8 @@ async fn connect_one_with_env(
     server_name: &str,
     spec: &crate::types::McpServerSpec,
     config: &AppConfig,
-    env_lookup: &dyn Fn(&str) -> Option<String>,
-) -> Result<
-    (
-        RunningService<RoleClient, ()>,
-        Vec<rmcp::model::Tool>,
-        Option<Duration>,
-    ),
-    String,
-> {
+    env_lookup: &(dyn Fn(&str) -> Option<String> + Sync),
+) -> Result<UpstreamConnection, String> {
     let startup_timeout = configured_timeout(
         spec.startup_timeout_sec,
         "startupTimeoutSec",
@@ -994,6 +1054,7 @@ mod tests {
         },
     };
     use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Clone)]
     struct ExpectedHeaders {
@@ -1280,6 +1341,14 @@ mod tests {
         Arc<Mutex<Vec<RecordedCall>>>,
         tokio::task::JoinHandle<()>,
     ) {
+        spawn_counted_catalog_upstream(Arc::new(AtomicUsize::new(0))).await
+    }
+
+    async fn spawn_counted_catalog_upstream(connections: Arc<AtomicUsize>) -> (
+        String,
+        Arc<Mutex<Vec<RecordedCall>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -1290,6 +1359,7 @@ mod tests {
         config.json_response = true;
         let service = StreamableHttpService::new(
             move || {
+                connections.fetch_add(1, Ordering::SeqCst);
                 Ok(CatalogTestMcp {
                     calls: factory_calls.clone(),
                 })
@@ -1387,6 +1457,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deferred_catalog_shares_first_discovery_with_call_preparation() {
+        let connections = Arc::new(AtomicUsize::new(0));
+        let (url, calls, server_task) = spawn_counted_catalog_upstream(connections.clone()).await;
+        let mut config = crate::config::default_config(std::env::temp_dir());
+        config.performance.defer_catalog_startup = true;
+        let spec = McpServerSpec {
+            url: Some(url),
+            mode: Some(McpToolExposure::Catalog),
+            tools: Some(vec!["passthrough".to_string()]),
+            ..Default::default()
+        };
+        config.mcp_servers.insert("Fixture MCP".into(), spec.clone());
+        config.mcp_servers.insert("off".into(), McpServerSpec { disabled: true, ..spec });
+
+        let config = Arc::new(config);
+        let bridge = connect_upstreams(&config).await;
+        assert_eq!(bridge.report, ["Fixture MCP -> catalog (on demand)", "off -> disabled"]);
+        assert_eq!(connections.load(Ordering::SeqCst), 0);
+        let annotations = bridge_tool(&bridge, MCP_LIST_SOURCES).annotations().unwrap();
+        assert_eq!(annotations.open_world_hint, Some(true));
+        let args = json!({"source":"Fixture_MCP", "tool":"passthrough"});
+        let caller = bridge_tool(&bridge, MCP_CALL_TOOL);
+        assert!(caller.prepare_call(&json!({"tool":"passthrough"})).is_none());
+        {
+            let session = SessionState::new();
+            let context = ToolRequestContext {
+                conversation: None,
+                conversation_authorizations: Arc::new(crate::conversation_auth::ConversationAuthorizationStore::new()),
+                review_checkpoints: Arc::new(crate::review::ReviewCheckpointManager::new()),
+                artifact_egress: Arc::new(crate::artifact_egress::ArtifactEgressStore::new(config.artifact_egress.clone())),
+                cancellation: CancellationToken::new(),
+            };
+            let mut waiting = std::pin::pin!(bridge_tool(&bridge, MCP_LIST_SOURCES)
+                .call_with_context(json!({}), &config, &session, &context));
+            let pending = std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx))).await;
+            assert!(pending.is_pending());
+            context.cancellation.cancel();
+            let cancelled = waiting.await;
+            assert!(cancelled.is_error);
+            assert!(cancelled.joined_text().contains("cancelled by downstream client"));
+            assert_eq!(connections.load(Ordering::SeqCst), 0);
+        }
+        let (prepared, inventory) = tokio::join!(
+            caller.prepare_call(&args).expect("catalogue is initially deferred"),
+            call_bridge_tool(&bridge, MCP_LIST_SOURCES, json!({})),
+        );
+        prepared.unwrap();
+        let inventory = inventory.structured_content.expect("discovered source");
+        assert_eq!(inventory["sources"][0]["toolCount"], 1);
+        assert_eq!(inventory["total"], 1);
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+        assert_eq!(caller.call_identity(&args).mcp_server.as_deref(), Some("Fixture MCP"));
+        assert!(caller.prepare_call(&args).is_none());
+        let response = call_bridge_tool(&bridge, MCP_CALL_TOOL, args).await;
+        assert!(!response.is_error, "{}", response.joined_text());
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        drop(bridge);
+        server_task.abort();
+    }
+
+    #[tokio::test]
     async fn catalog_mode_keeps_many_tools_private_and_supports_progressive_discovery() {
         let (url, calls, server_task) = spawn_catalog_upstream().await;
         let mut config = crate::config::default_config(std::env::temp_dir());
@@ -1399,7 +1530,7 @@ mod tests {
             },
         );
 
-        let bridge = connect_upstreams(&config).await;
+        let bridge = connect_upstreams(&Arc::new(config)).await;
         let names = bridge
             .tools
             .iter()
@@ -1524,6 +1655,22 @@ mod tests {
         assert!(!searched.is_error);
         let searched = searched.structured_content.unwrap();
         assert_eq!(searched["matches"][0]["toolName"], "decompile_function");
+        for query in ["ompile funct", "ec"] {
+            let partial = call_bridge_tool(&bridge, MCP_SEARCH_TOOLS, json!({
+                "query": query, "source": source_id, "limit": 1
+            })).await.structured_content.unwrap();
+            assert_eq!(partial["matches"][0]["toolName"], "decompile_function", "{query}");
+            assert_eq!(partial["matches"][0]["score"], 4.0, "{query}");
+        }
+        let common = call_bridge_tool(&bridge, MCP_SEARCH_TOOLS, json!({
+            "query": "catalog", "source": source_id, "limit": 3
+        })).await.structured_content.unwrap();
+        let common_one = call_bridge_tool(&bridge, MCP_SEARCH_TOOLS, json!({
+            "query": "catalog", "source": source_id, "limit": 1
+        })).await.structured_content.unwrap();
+        assert!(common["total"].as_u64().unwrap() > 3);
+        assert_eq!(common_one["total"], common["total"]);
+        assert_eq!(common_one["matches"][0], common["matches"][0]);
         let decompile_id = searched["matches"][0]["toolId"]
             .as_str()
             .unwrap()
@@ -1724,7 +1871,7 @@ mod tests {
             },
         );
 
-        let bridge = connect_upstreams(&config).await;
+        let bridge = connect_upstreams(&Arc::new(config)).await;
         assert_eq!(bridge.tools.len(), 4);
         let listed = call_bridge_tool(&bridge, MCP_LIST_SOURCES, json!({}))
             .await
@@ -1779,7 +1926,7 @@ mod tests {
             },
         );
 
-        let bridge = connect_upstreams(&config).await;
+        let bridge = connect_upstreams(&Arc::new(config)).await;
         assert_eq!(bridge.tools.len(), 4);
         let listed = call_bridge_tool(&bridge, MCP_LIST_SOURCES, json!({}))
             .await
@@ -1844,7 +1991,7 @@ mod tests {
             },
         );
 
-        let bridge = connect_upstreams(&config).await;
+        let bridge = connect_upstreams(&Arc::new(config)).await;
         assert_eq!(bridge.tools.len(), 71);
         assert!(bridge.tools.iter().all(|tool| !matches!(
             tool.name(),
@@ -1924,7 +2071,7 @@ mod tests {
             },
         );
 
-        let bridge = connect_upstreams(&config).await;
+        let bridge = connect_upstreams(&Arc::new(config)).await;
         assert_eq!(bridge.tools.len(), 1);
         assert_eq!(bridge.tools[0].name(), "IDA_MCP_");
         assert!(generated.path().join("IDA MCP!").join("SKILL.md").is_file());
@@ -2181,7 +2328,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let bridge = connect_upstreams(&config).await;
+        let bridge = connect_upstreams(&Arc::new(config)).await;
         assert!(
             bridge.tools.is_empty(),
             "a failing upstream must be skipped, not fatal"
@@ -2202,7 +2349,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let bridge = connect_upstreams(&config).await;
+        let bridge = connect_upstreams(&Arc::new(config)).await;
         assert!(bridge.tools.is_empty());
         assert!(
             bridge.report.iter().any(|l| l.contains("not supported")),
@@ -2222,7 +2369,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let bridge = connect_upstreams(&config).await;
+        let bridge = connect_upstreams(&Arc::new(config)).await;
         assert!(bridge.tools.is_empty());
     }
 

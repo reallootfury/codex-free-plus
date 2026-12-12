@@ -16,7 +16,26 @@ to the extension. Even if no scrollable area is found, version 0.10.1
 finishes a fresh bounded capture sweep before reporting that result.
 Use **Check archive** for the count actually committed.
 
-Unreleased development also detects class and style changes that may reveal
+Version 0.10.67 reuses a confirmed message's size classification when
+preparing its plaintext or packed archive frame. An 870,000-byte Unicode
+fixture reduced scalar text reads from 524,290 to 407,145.
+
+Version 0.10.66 avoids rereading the same rendered element when a subtree
+scan and a targeted update overlap in one synchronous scan. A digest yield
+permits a fresh read, and the later stability check still rereads each
+candidate. An eight-row mutation fixture reduced rendered body reads from
+16 to 8.
+
+Version 0.10.65 reuses the digest of exact matching role and body text
+within a bounded capture cache. Each message still has its own source ID
+and must pass the existing pair of rendered observations.
+
+Version 0.10.64 prefers the scrollable transcript inside a page shell when
+recovering earlier rendered messages. If the transcript becomes available
+during the first capture pass, the extension checks that viewport before
+moving it. The earlier-message pass remains limited to the approved tab.
+
+This version also detects class and style changes that may reveal
 an independently identified nested message. It coalesces anchor checks
 within a mutation batch and queues a bounded subtree walk only when a
 nested message anchor exists. Ordinary decorative changes within a message

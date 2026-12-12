@@ -71,6 +71,29 @@ CREATE TABLE IF NOT EXISTS transcript_capture_order(
 ) WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS transcript_capture_order_delete AFTER DELETE ON transcript_messages
  BEGIN DELETE FROM transcript_capture_order WHERE conversation=OLD.conversation; END;";
+// Derived totals are maintained in the same transaction as frame
+// membership, even by older capture writers. Reads of untouched legacy
+// conversations can still compute the totals from the original tables.
+const COVERAGE_SCHEMA:&str="
+CREATE TABLE transcript_capture_coverage(
+ conversation TEXT PRIMARY KEY, batches INTEGER NOT NULL, submitted INTEGER NOT NULL, ordered INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TRIGGER transcript_capture_coverage_batch_insert AFTER INSERT ON transcript_capture_batches
+ BEGIN UPDATE transcript_capture_coverage SET batches=batches+1,submitted=submitted+NEW.records
+ WHERE conversation=NEW.conversation; END;
+CREATE TRIGGER transcript_capture_coverage_batch_delete AFTER DELETE ON transcript_capture_batches
+ BEGIN UPDATE transcript_capture_coverage SET batches=batches-1,submitted=submitted-OLD.records
+ WHERE conversation=OLD.conversation;
+ DELETE FROM transcript_capture_coverage WHERE conversation=OLD.conversation AND batches=0 AND ordered=0; END;
+CREATE TRIGGER transcript_capture_coverage_order_insert AFTER INSERT ON transcript_capture_order
+ BEGIN UPDATE transcript_capture_coverage SET ordered=ordered+1 WHERE conversation=NEW.conversation; END;
+CREATE TRIGGER transcript_capture_coverage_order_delete AFTER DELETE ON transcript_capture_order
+ BEGIN UPDATE transcript_capture_coverage SET ordered=ordered-1 WHERE conversation=OLD.conversation;
+ DELETE FROM transcript_capture_coverage WHERE conversation=OLD.conversation AND batches=0 AND ordered=0; END;
+CREATE TRIGGER transcript_capture_coverage_batch_update AFTER UPDATE ON transcript_capture_batches
+ BEGIN DELETE FROM transcript_capture_coverage WHERE conversation IN (OLD.conversation,NEW.conversation); END;
+CREATE TRIGGER transcript_capture_coverage_order_update AFTER UPDATE ON transcript_capture_order
+ BEGIN DELETE FROM transcript_capture_coverage WHERE conversation IN (OLD.conversation,NEW.conversation); END;";
 const SCHEMA:&str="
 CREATE TABLE IF NOT EXISTS transcript_messages(
  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -515,6 +538,37 @@ fn capture_present(conn:&Connection)->R<bool>{
 fn order_present(conn:&Connection)->R<bool>{
     conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='transcript_capture_order')",[],|r|r.get(0)).map_err(err)
 }
+fn coverage_present(conn:&Connection)->R<bool>{
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='transcript_capture_coverage')")
+        .map_err(err)?.query_row([],|r|r.get(0)).map_err(err)
+}
+type CaptureCoverage=(i64,i64,i64);
+fn coverage_row(conn:&Connection,conversation:&str)->R<Option<CaptureCoverage>>{
+    conn.prepare_cached("SELECT batches,submitted,ordered FROM transcript_capture_coverage WHERE conversation=?1")
+        .map_err(err)?.query_row([conversation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)
+}
+fn coverage_totals(conn:&Connection,conversation:&str,has_order:bool)->R<CaptureCoverage>{
+    if has_order && coverage_present(conn)?{
+        if let Some(totals)=coverage_row(conn,conversation)?{return Ok(totals);}
+    }
+    let (batches,submitted)=conn.prepare_cached("SELECT count(*),COALESCE(sum(records),0)
+        FROM transcript_capture_batches WHERE conversation=?1").map_err(err)?
+        .query_row([conversation],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
+    let ordered=if has_order{
+        conn.prepare_cached("SELECT count(*) FROM transcript_capture_order WHERE conversation=?1").map_err(err)?
+            .query_row([conversation],|r|r.get(0)).map_err(err)?
+    }else{0};
+    Ok((batches,submitted,ordered))
+}
+fn initialize_coverage(tx:&rusqlite::Transaction<'_>,conversation:&str)->R<()>{
+    if !coverage_present(tx)?{tx.execute_batch(COVERAGE_SCHEMA).map_err(err)?;}
+    if coverage_row(tx,conversation)?.is_none(){
+        let (batches,submitted,ordered)=coverage_totals(tx,conversation,true)?;
+        tx.prepare_cached("INSERT INTO transcript_capture_coverage VALUES (?1,?2,?3,?4)").map_err(err)?
+            .execute(params![conversation,batches,submitted,ordered]).map_err(err)?;
+    }
+    Ok(())
+}
 fn last_sequence(conn:&Connection,conversation:&str)->R<i64>{
     conn.prepare_cached("SELECT COALESCE(MAX(sequence),0) FROM transcript_capture_batches WHERE conversation=?1").map_err(err)?
         .query_row([conversation],|r|r.get(0)).map_err(err)
@@ -539,6 +593,8 @@ fn frame_digest(frame:&CaptureFrame)->R<String>{
 fn capture_frame_in(tx:&rusqlite::Transaction<'_>,conversation:&str,frame:&CaptureFrame,now:&str,digest:&str)->R<Value>{
     if !present(&tx)?{tx.execute_batch(SCHEMA).map_err(err)?;}
     if !capture_present(&tx)?{tx.execute_batch(CAPTURE_SCHEMA).map_err(err)?;}
+    if !order_present(tx)?{tx.execute_batch(ORDER_SCHEMA).map_err(err)?;}
+    initialize_coverage(tx,conversation)?;
     let last=last_sequence(&tx,conversation)?;
     let (records,inserted,replayed)=if frame.sequence<=last{
         let old:Option<(String,usize,usize)>=tx.prepare_cached("SELECT digest,records,inserted FROM transcript_capture_batches WHERE conversation=?1 AND sequence=?2").map_err(err)?
@@ -553,7 +609,6 @@ fn capture_frame_in(tx:&rusqlite::Transaction<'_>,conversation:&str,frame:&Captu
             .execute(params![conversation,frame.sequence,digest,frame.messages.len(),inserted]).map_err(err)?;
         (frame.messages.len(),inserted,false)
     };
-    if !order_present(tx)?{tx.execute_batch(ORDER_SCHEMA).map_err(err)?;}
     // A verified legacy frame replay can reconstruct membership that
     // earlier releases never stored. Distinct frames may legitimately
     // refer to the same immutable message identity.
@@ -871,12 +926,9 @@ fn capture_status_in(conversation:&str,conn:Option<&Connection>)->R<Value>{
             }
         }
         if capture_present(&tx)?{
-            let (count,records):(i64,i64)=tx.query_row("SELECT count(*),COALESCE(sum(records),0) FROM transcript_capture_batches WHERE conversation=?1",[conversation],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
+            let (count,records,ordered)=coverage_totals(tx,conversation,order_present(tx)?)?;
             info["committed_through"]=json!(last_sequence(&tx,conversation)?);
             info["committed_batches"]=json!(count);info["submitted_records"]=json!(records);
-            let ordered=if order_present(tx)?{
-                tx.query_row("SELECT count(*) FROM transcript_capture_order WHERE conversation=?1",[conversation],|r|r.get::<_,i64>(0)).map_err(err)?
-            }else{0};
             info["ordered_records"]=json!(ordered);
             info["source_order_complete"]=json!(ordered==records && (!web_visible||records>0));
         }
@@ -1498,10 +1550,8 @@ fn source_order_in(cfg:&AppConfig,args:&Value,conn:Option<&Connection>,conversat
     let mut complete=false;
     if let Some(conn)=conn{
         if capture_present(conn)?{
-            let submitted:i64=conn.query_row("SELECT COALESCE(sum(records),0) FROM transcript_capture_batches WHERE conversation=?1",
-                [conversation],|r|r.get(0)).map_err(err)?;
             if order_present(conn)?{
-                let ordered:i64=conn.query_row("SELECT count(*) FROM transcript_capture_order WHERE conversation=?1",[conversation],|r|r.get(0)).map_err(err)?;
+                let (_,submitted,ordered)=coverage_totals(conn,conversation,true)?;
                 complete=ordered==submitted;
                 let mut stmt=conn.prepare_cached("SELECT o.sequence,o.ordinal,o.message_id,m.role,length(CAST(m.body AS BLOB))
                     FROM transcript_capture_order o LEFT JOIN transcript_messages m
@@ -2590,6 +2640,45 @@ mod tests{
         assert_eq!(read(&cfg,json!({"conversation":"chat","source_order":true}))["source_order_complete"],true);
         delete(&cfg,"chat").unwrap();
         assert_eq!(conn.query_row("SELECT count(*) FROM transcript_capture_order",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    }
+
+    #[test]
+    fn source_coverage_migrates_on_verified_replay_and_tracks_older_writer_changes() {
+        let (_root,cfg)=fixture();
+        let frame=|sequence|CaptureFrame{sequence,messages:vec![message("original","assistant","Archived answer.")]};
+        import(&cfg,"legacy",&frame(1).messages,"now").unwrap();
+        let mut conn=archive::open(&cfg,true).unwrap().unwrap();
+        conn.execute_batch(CAPTURE_SCHEMA).unwrap();
+        let legacy_receipt=|c:&Connection,frame:&CaptureFrame| {
+            c.execute("INSERT INTO transcript_capture_batches VALUES ('legacy',?1,?2,1,0)",
+                params![frame.sequence,frame_digest(frame).unwrap()]).unwrap();
+        };
+        legacy_receipt(&conn,&frame(1));
+        assert!(!coverage_present(&conn).unwrap());
+        assert_eq!(capture_status(&cfg,"legacy").unwrap()["source_order_complete"],false);
+        assert_eq!(read(&cfg,json!({"conversation":"legacy","source_order":true}))["messages"],json!([]));
+        assert!(!coverage_present(&conn).unwrap(),"legacy status and cursor reads leave the archive untouched");
+
+        assert_eq!(capture_frame(&mut conn,"legacy",&frame(1),"now").unwrap()["replayed"],true);
+        assert_eq!(coverage_row(&conn,"legacy").unwrap(),Some((1,1,1)));
+        legacy_receipt(&conn,&frame(2));
+        assert_eq!(coverage_row(&conn,"legacy").unwrap(),Some((2,2,1)));
+        assert_eq!(read(&cfg,json!({"conversation":"legacy","source_order":true}))["source_order_complete"],false);
+        assert_eq!(capture_frame(&mut conn,"legacy",&frame(2),"now").unwrap()["replayed"],true);
+        assert_eq!(coverage_row(&conn,"legacy").unwrap(),Some((2,2,2)));
+        capture_frame(&mut conn,"legacy",&frame(2),"now").unwrap();
+        assert_eq!(coverage_row(&conn,"legacy").unwrap(),Some((2,2,2)), "idempotent replay");
+
+        conn.execute("UPDATE transcript_capture_order SET message_id=message_id WHERE conversation='legacy'",[]).unwrap();
+        assert_eq!(coverage_row(&conn,"legacy").unwrap(),None);
+        let status=capture_status(&cfg,"legacy").unwrap();
+        assert_eq!(status["submitted_records"],2);
+        assert_eq!(status["ordered_records"],2);
+        assert_eq!(status["committed_batches"],2);
+        capture_frame(&mut conn,"legacy",&frame(2),"now").unwrap();
+        assert_eq!(coverage_row(&conn,"legacy").unwrap(),Some((2,2,2)));
+        delete(&cfg,"legacy").unwrap();
+        assert_eq!(coverage_row(&conn,"legacy").unwrap(),None);
     }
 
     #[test]

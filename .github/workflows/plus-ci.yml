@@ -43,13 +43,10 @@ jobs:
       matrix:
         os: ${{ fromJSON(inputs.release_targets && '["ubuntu-24.04", "ubuntu-24.04-arm", "windows-2025", "macos-15", "macos-15-intel"]' || '["ubuntu-24.04", "windows-2025", "macos-15"]') }}
     runs-on: ${{ matrix.os }}
-    # Cold release builds compile both default and native-git variants.
-    # The previous 45-minute limit canceled all four completed v1.3.30
-    # native jobs before packaging. Keep the full verification matrix.
     timeout-minutes: 120
     env:
-      # Keep the entire test matrix but avoid release LTO for every test binary.
-      # Production packages still use the unchanged release profile and smoke tests.
+      # Compile test executables without release LTO. The native package
+      # is still built and smoke-tested with the real release profile.
       CARGO_PROFILE_TEST_OPT_LEVEL: "1"
     steps:
       - uses: actions/checkout@v4
@@ -62,27 +59,43 @@ jobs:
           rustup default stable
           rustc --version
           cargo --version
-      - name: Unit and integration tests
-        run: cargo test --locked -j 4
-      - name: Mandatory native asynchronous I/O parity and completion ownership
+      - name: Restore Cargo dependencies and compiled dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.os }}-native
+          workspaces: |
+            . -> target/cargo-ci
+            tools/arch-check -> ../../target/arch-check
+          cache-bin: "false"
+          cache-workspace-crates: "false"
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Unit and integration tests with mandatory native asynchronous I/O
         env:
           CODEX_FREE_REQUIRE_NATIVE_IO: "1"
-        run: |
-          cargo test --locked --lib native_async_byte_windows_match_portable_and_validate_arguments -j 4
-          cargo test --locked --lib dropping_receivers_does_not_leak_admission_permits -j 4
-          cargo test --locked --lib native_parallel_offsets_and_short_reads -j 4
+        run: cargo test --locked --target-dir target/cargo-ci -j 4
       - name: Optional native Git compatibility
-        run: cargo test --locked --features native-git -j 4
+        run: cargo test --locked --features native-git --target-dir target/cargo-ci -j 4
       - name: Architecture accounting parity
         run: cargo test --release --locked --manifest-path tools/arch-check/Cargo.toml --target-dir target/arch-check --lib
       - name: Release executable
-        run: cargo build --release --locked -j 4
+        id: release_executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target-dir target/cargo-ci -j 4
+          binary=codex-free
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            binary+=.exe
+          fi
+          mkdir -p target/release
+          cp "target/cargo-ci/release/$binary" "target/release/$binary"
+          printf 'path=target/release/%s\n' "$binary" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Portable settings panel tests
+      - name: Portable Python regression tests
         working-directory: packaging
-        run: python -B -m unittest -v test_control_panel test_managed_bridge test_workspace_sync test_development_tools test_desktop_style test_package_windows_installer test_package_unix_installer test_retire_macos_preview
+        run: python -B -m unittest -v test_control_panel test_managed_bridge test_workspace_sync test_development_tools test_desktop_style test_package_windows_installer test_package_unix_installer test_retire_macos_preview test_bench_measure
       - name: Browser native messaging integration
         if: runner.os != 'Windows'
         env:
@@ -111,6 +124,21 @@ jobs:
       - name: Authenticated concurrent MCP workload smoke test
         if: runner.os != 'Windows'
         run: python -B packaging/bench_mcp_workload.py
+      - name: Verify synthetic catalogue, startup, and engineering recall workloads
+        shell: bash
+        env:
+          RELEASE_BINARY: ${{ steps.release_executable.outputs.path }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/performance-smoke
+          workloads=(mcp-catalog-sparse mcp-catalog-substring mcp-catalog-common
+                     mcp-upstream-startup mcp-upstream-startup-skewed mcp-deferred-catalog-first-use)
+          for workload in "${workloads[@]}"; do
+            python -B packaging/bench_measure.py "$workload" --binary "$RELEASE_BINARY" --trials 1 --warmups 0 \
+              > "target/performance-smoke/$workload.json"
+          done
+          python -B packaging/eval_engineering_recall.py --binary "$RELEASE_BINARY" --check-invariants \
+            > target/performance-smoke/engineering-recall.json
       - name: Isolated managed compiler cache smoke test
         if: runner.os != 'Windows'
         run: python -B packaging/test_managed_cache.py
@@ -187,5 +215,12 @@ jobs:
             target/plus-dist/*.zip
             target/plus-dist/*.exe
             target/plus-dist/*.sha256
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload performance smoke reports for this runner
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-smoke-${{ matrix.os }}-${{ runner.arch }}
+          path: target/performance-smoke/*.json
           if-no-files-found: error
           retention-days: 7

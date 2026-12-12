@@ -118,6 +118,20 @@ struct CoreTests {
         if CommandLine.arguments.dropFirst().first == "--bench-listener" { try await benchManager(false); return }
         if CommandLine.arguments.dropFirst().first == "--bench-events" { try await benchManager(true); return }
         try processOwnership()
+        check(explicitBridgeConfiguration(["bridge", "--config", "/tmp/a config.json", "--port", "8766"]) ==
+              URL(fileURLWithPath: "/tmp/a config.json").resolvingSymlinksInPath().path, "config identity with spaces and override")
+        check(explicitBridgeConfiguration(["bridge", "--config=/tmp/example.json"]) != nil, "equals config argument")
+        check(explicitBridgeConfiguration(["bridge", "--config", "relative.json"]) == nil, "ambiguous relative path")
+        check(explicitBridgeConfiguration(["bridge", "--config", "/tmp/a", "--config", "/tmp/b"]) == nil, "ambiguous repeated config")
+        let processList = "12345 /opt/bin/codex-free\n12346 /usr/bin/unrelated\n"
+        let otherArgs: (pid_t) -> [String]? = { _ in ["codex-free", "--config", "/tmp/development.json", "--port", "3000"] }
+        check(bridgeConfigurationActivity("/tmp/roblox.json", executables: [], processList: processList,
+                                          arguments: otherArgs) == .stopped, "unrelated development bridge does not block Roblox permission review")
+        check(bridgeConfigurationActivity("/tmp/development.json", executables: [], processList: processList,
+                                          arguments: otherArgs) == .running, "same config blocks regardless of launch port")
+        check(bridgeConfigurationActivity("/tmp/roblox.json", executables: [], processList: processList,
+                                          arguments: { _ in nil }) == .uncertain, "unreadable bridge arguments remain blocked")
+        check(bridgeProcessArguments(getpid())?.first != nil, "read real argv without environment")
         check(portArguments("") == [], "blank port uses profile")
         check(portArguments("3002") == ["--port", "3002"], "explicit port")
         check(portArguments("65535") == ["--port", "65535"], "upper bound")
@@ -159,6 +173,12 @@ struct CoreTests {
         """
         check(MCPInventory.parse(integrations)?.rows.first?.allowCount == 2, "redacted integration inventory decoded")
         check(MCPInventory.parse(integrations)?.rows.first?.displayState == "Enabled", "valid integration shown as enabled")
+        let localIntegrations = integrations.replacingOccurrences(of: "\"total\":1", with: "\"names\":[\"Example\"],\"total\":1")
+        if let local = MCPInventory.parse(localIntegrations), let row = local.rows.first {
+            check(local.localName(row) == "Example", "local inventory exposes editable name")
+        } else { check(false, "local inventory decoded") }
+        check(MCPInventory.parse(localIntegrations.replacingOccurrences(of: "[\"Example\"]", with: "[]")) == nil,
+              "misaligned local names rejected")
         let invalidIntegration = integrations.replacingOccurrences(of: "\"issue\":null}],", with: "\"issue\":\"Invalid configuration\"}],")
         check(MCPInventory.parse(invalidIntegration)?.rows.first?.displayState == "Invalid", "invalid integration is not shown as enabled")
         let preset = integrations.replacingOccurrences(of: "\"index\":1", with: "\"index\":1,\"preset\":\"Roblox Studio\"")
@@ -171,6 +191,17 @@ struct CoreTests {
         let paths = BridgePaths(root: root, home: root)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: paths.debugCache, withIntermediateDirectories: true)
+        let revealRoot = root.resolvingSymlinksInPath()
+        let revealConfig = revealRoot.appendingPathComponent("reveal.json")
+        let revealKey = revealRoot.appendingPathComponent("fixture.key")
+        let revealID = "tunnel_" + String(repeating: "a", count: 32)
+        try Data("synthetic_key\n".utf8).write(to: revealKey)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: revealKey.path)
+        try JSONSerialization.data(withJSONObject: ["openaiTunnel": ["tunnelId": revealID, "apiKeyRef": "file:" + revealKey.path]]).write(to: revealConfig)
+        check(localConnectionKey(revealConfig.path, expectedTunnel: revealID) == "synthetic_key", "local reveal resolves private fixture")
+        check(localConnectionKey(revealConfig.path, expectedTunnel: "other") == nil, "stale connection rejected")
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: revealKey.path)
+        check(localConnectionKey(revealConfig.path, expectedTunnel: revealID) == nil, "insecure fixture rejected")
         let listenerConfig = root.appendingPathComponent("listener.json")
         let snapshot = BridgeListenerSnapshot()
         try Data("{\"port\":4101}".utf8).write(to: listenerConfig)
@@ -287,6 +318,13 @@ struct CoreTests {
         check(arguments.count == 2 && arguments[0] == "--performance-overrides", "typed override arguments")
         let json = try JSONSerialization.jsonObject(with: Data(arguments[1].utf8)) as! [String: Any]
         check(json["scanSlots"] as? Int == 4 && json["literalIndexFiles"] as? Int == 512, "lightweight preset")
+        check(json["deferCatalogStartup"] == nil, "inherits catalogue startup from configuration by default")
+        tuning.deferCatalogStartup = true
+        let deferred = try JSONSerialization.jsonObject(with: Data(tuning.arguments()[1].utf8)) as! [String: Any]
+        check(deferred["deferCatalogStartup"] as? Bool == true, "serializes on-demand catalogue startup")
+        tuning.deferCatalogStartup = false
+        let eager = try JSONSerialization.jsonObject(with: Data(tuning.arguments()[1].utf8)) as! [String: Any]
+        check(eager["deferCatalogStartup"] as? Bool == false, "explicit eager startup overrides configuration")
         tuning.preset("heavy")
         check(tuning.scanSlots == 10 && tuning.maxToolOutputTokens == 65536, "heavy preset")
         let report = BridgeReport.parse("""

@@ -6,11 +6,12 @@ import vm from "node:vm";
 const source = readFileSync(new URL("extension/history-sweep.js", import.meta.url), "utf8");
 const conversation = "01234567-89ab-cdef-0123-456789abcdef";
 
-function fixture(initialTop = 300, nested = false, earlyMarker = false) {
+function fixture(initialTop = 300, nested = false, earlyMarker = false, scrollableShell = false) {
   let now = 0, visible = true, active = true, busy = false, completedSweeps = 0, limitedSweeps = 0;
+  let renderedAnchor = true;
   let explicitStartedAt, lastFullSweepStartedAt;
   let listener;
-  const timers = new Map(), events = new Map(), scrolls = [], scanned = [];
+  const timers = new Map(), events = new Map(), scrolls = [], scanned = [], shellScrolls = [];
   const makeScroller = top => ({
     clientHeight: 200, scrollHeight: 2500, scrollTop: top, overflowY: "auto",
     contains(node) { return !nested && node.parentElement === this; },
@@ -25,15 +26,20 @@ function fixture(initialTop = 300, nested = false, earlyMarker = false) {
   let row = {parentElement: scroller, matches: () => true};
   const marker = earlyMarker ? {parentElement: null} : undefined;
   const makeRoot = () => nested
-    ? {querySelector: () => marker ?? row, contains(node) { return node.parentElement === this; }}
-    : {parentElement: scroller, get clientHeight(){return scroller.clientHeight;},get scrollHeight(){return scroller.scrollHeight;}};
+    ? {querySelector: () => marker ?? row, contains(node) { return node === this || node.parentElement === this; },
+      ...(scrollableShell ? {
+        clientHeight: 400, scrollHeight: 1800, scrollTop: 450, overflowY: "auto",
+        scrollTo({top}) { this.scrollTop = top; shellScrolls.push(top); }
+      } : {})}
+    : {parentElement: scroller, contains(node) { return node === this; },
+      get clientHeight(){return scroller.clientHeight;},get scrollHeight(){return scroller.scrollHeight;}};
   let root = makeRoot();
   if (nested) scroller.parentElement = root;
   const context = vm.runInNewContext(`${source}\nglobalThis`, {
     location: {href: "fixture-route"}, performance: {now: () => now},
     codexFreeCaptureProtocol: {conversationId: route => route === "fixture-route" ? conversation : "other",
       messageSelector: "[data-message-author-role]", messageMarker: element => element === row ? {id: conversation} : null,
-      hasVisibleMessageAnchor: element => element === row},
+      hasVisibleMessageAnchor: element => renderedAnchor && element === row},
     codexFreeHistoryAccess: {
       inspect: route => route === conversation && active && visible
         ? {root, busy, completedSweeps, limitedSweeps, lastFullSweepStartedAt} : null,
@@ -57,13 +63,13 @@ function fixture(initialTop = 300, nested = false, earlyMarker = false) {
       addEventListener: (type, fn) => events.set(type, fn),
       removeEventListener: (type, fn) => { if (events.get(type) === fn) events.delete(type); }
     },
-    NodeFilter: {SHOW_ELEMENT: 1}, getComputedStyle: node => ({overflowY: node === scroller ? node.overflowY : "visible"}),
+    NodeFilter: {SHOW_ELEMENT: 1}, getComputedStyle: node => ({overflowY: node.overflowY ?? "visible"}),
     chrome: {runtime: {id: "extension", onMessage: {addListener: handler => { listener = handler; }}}},
     setTimeout(fn, delay) { const token = Symbol(); timers.set(token, {at: now + delay, fn}); return token; },
     clearTimeout: token => timers.delete(token)
   });
   return {
-    scrolls, scanned, events, timers, get scroller() { return scroller; },
+    scrolls, shellScrolls, scanned, events, timers, get scroller() { return scroller; },
     status: () => context.codexFreeHistorySweep.status(conversation),
     send(type, sender = "extension", route = conversation, mode) {
       let reply;
@@ -79,6 +85,7 @@ function fixture(initialTop = 300, nested = false, earlyMarker = false) {
       }
     },
     waitForObserver() { busy = true; },
+    setAnchorRendered(value) { renderedAnchor = value; },
     finish({limited = false, fullStartedAt = explicitStartedAt} = {}) {
       completedSweeps++;
       if (limited) {
@@ -252,6 +259,38 @@ test("a legacy main region scrolls the nested transcript that encloses a support
   assert.deepEqual(page.scanned, [300, 150]);
   assert.equal(page.send("stopCaptureHistory"), true);
   assert.equal(page.timers.size + page.events.size, 0);
+});
+
+test("history moves the rendered transcript inside a separately scrollable page shell", () => {
+  for (const earlyMarker of [false, true]) {
+    const page = fixture(300, true, earlyMarker, true);
+    assert.equal(page.send("startCaptureHistory"), true);
+    page.tick();
+    page.finish();
+    page.tick(3);
+    assert.deepEqual(page.shellScrolls, []);
+    assert.deepEqual(page.scrolls, [150]);
+    assert.deepEqual(page.scanned, [300, 150]);
+    assert.equal(page.send("stopCaptureHistory"), true);
+    assert.equal(page.timers.size + page.events.size, 0);
+  }
+});
+
+test("a transcript that renders during the first sweep is captured before the shell can move", () => {
+  const page = fixture(300, true, false, true);
+  page.setAnchorRendered(false);
+  assert.equal(page.send("startCaptureHistory"), true);
+  page.tick();
+  page.setAnchorRendered(true);
+  page.finish();
+  page.tick();
+  assert.deepEqual(page.scanned, [300, 300]);
+  assert.deepEqual(page.shellScrolls, []);
+  assert.deepEqual(page.scrolls, []);
+  page.finish();
+  page.tick();
+  assert.deepEqual(page.scrolls, [150]);
+  assert.equal(page.send("stopCaptureHistory"), true);
 });
 
 test("history discovers a later eligible nested transcript after a marker without a source ID", () => {

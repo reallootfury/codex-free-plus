@@ -151,8 +151,41 @@ func configuredTunnelIdentity(_ path: String) -> String? {
           let config = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
           let tunnel = config["openaiTunnel"] as? [String: Any], let id = tunnel["tunnelId"] as? String,
           id.hasPrefix("tunnel_"), id.utf8.count == 39,
-          id.dropFirst(7).utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+          id.dropFirst(7).utf8.allSatisfy({ (48...57).contains($0) || (97...122).contains($0) }) else { return nil }
     return id
+}
+
+// Only the local UI calls this after a reveal confirmation. No CLI or logs.
+func localConnectionKey(_ path: String, expectedTunnel: String, environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
+    func readOwned(_ path: String, limit: Int, privateFile: Bool) -> Data? {
+        let url = URL(fileURLWithPath: path)
+        guard path.hasPrefix("/"), url.resolvingSymlinksInPath().path == url.standardizedFileURL.path else { return nil }
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == getuid(), info.st_size <= limit,
+              !privateFile || (info.st_mode & 0o077) == 0,
+              let raw = try? file.read(upToCount: limit + 1), raw.count <= limit else { return nil }
+        return raw
+    }
+    guard !expectedTunnel.isEmpty, let raw = readOwned(path, limit: 1024 * 1024, privateFile: false),
+          let config = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+          let tunnel = config["openaiTunnel"] as? [String: Any],
+          tunnel["tunnelId"] as? String == expectedTunnel else { return nil }
+    guard let reference = (tunnel["apiKeyRef"] ?? "env:CONTROL_PLANE_API_KEY") as? String else { return nil }
+    let key: String?
+    if reference.hasPrefix("env:") {
+        key = environment[String(reference.dropFirst(4))]
+    } else if reference.hasPrefix("file:") {
+        key = readOwned(String(reference.dropFirst(5)), limit: 65536, privateFile: true)
+            .flatMap { String(data: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines)
+    } else { return nil }
+    guard let key, !key.isEmpty, key.utf8.count <= 65536,
+          key.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95 }) else { return nil }
+    return key
 }
 
 // Non-secret bounded discovery of the configured loopback endpoint.
@@ -197,6 +230,89 @@ func portOccupied(_ port: Int?) -> Bool {
     return getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0 && error == 0
 }
 
+// A busy port prevents launching, but does not identify which configuration
+// a running bridge owns. Permission review must check process identity instead.
+func explicitBridgeConfiguration(_ arguments: [String]) -> String? {
+    var configuration: String?
+    var index = 1
+    while index < arguments.count {
+        let arg = arguments[index]
+        if arg == "--" { break }
+        var value: String?
+        if arg == "--config" {
+            index += 1
+            guard index < arguments.count else { return nil }
+            value = arguments[index]
+        } else if arg.hasPrefix("--config=") {
+            value = String(arg.dropFirst("--config=".count))
+        }
+        if let value {
+            guard configuration == nil, value.hasPrefix("/") else { return nil }
+            configuration = URL(fileURLWithPath: value).resolvingSymlinksInPath().standardizedFileURL.path
+        }
+        index += 1
+    }
+    return configuration
+}
+
+func bridgeProcessArguments(_ pid: pid_t) -> [String]? {
+    var maximum: Int32 = 0
+    var size = MemoryLayout<Int32>.size
+    guard sysctlbyname("kern.argmax", &maximum, &size, nil, 0) == 0,
+          (4096...4_194_304).contains(Int(maximum)) else { return nil }
+    var bytes = [UInt8](repeating: 0, count: Int(maximum))
+    var mib = [CTL_KERN, KERN_PROCARGS2, pid]
+    size = bytes.count
+    guard sysctl(&mib, UInt32(mib.count), &bytes, &size, nil, 0) == 0,
+          size > MemoryLayout<Int32>.size, size <= bytes.count else { return nil }
+    let argc = Int(bytes.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) })
+    guard (1...4096).contains(argc) else { return nil }
+    // Skip the executable path and its padding. Read argv only, never env.
+    var index = MemoryLayout<Int32>.size
+    while index < size && bytes[index] != 0 { index += 1 }
+    while index < size && bytes[index] == 0 { index += 1 }
+    var result = [String]()
+    for _ in 0..<argc {
+        let start = index
+        while index < size && bytes[index] != 0 { index += 1 }
+        guard index < size, let arg = String(bytes: bytes[start..<index], encoding: .utf8) else { return nil }
+        result.append(arg)
+        index += 1
+    }
+    return result
+}
+
+enum BridgeConfigurationActivity: Equatable {
+    case stopped, running, uncertain
+}
+
+func bridgeConfigurationActivity(_ target: String, executables: [String],
+                                 processList: String,
+                                 arguments: (pid_t) -> [String]?) -> BridgeConfigurationActivity {
+    let path = URL(fileURLWithPath: target).resolvingSymlinksInPath().standardizedFileURL.path
+    let names = Set(executables.map { URL(fileURLWithPath: $0).lastPathComponent } + ["codex-free", "codex-free-plus"])
+    var uncertain = false
+    for line in processList.split(separator: "\n") {
+        let fields = line.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
+        guard fields.count == 2, let pid = pid_t(fields[0]) else { return .uncertain }
+        guard pid != getpid(), names.contains(URL(fileURLWithPath: String(fields[1])).lastPathComponent) else { continue }
+        guard let args = arguments(pid), let config = explicitBridgeConfiguration(args) else {
+            uncertain = true
+            continue
+        }
+        if config == path { return .running }
+    }
+    return uncertain ? .uncertain : .stopped
+}
+
+func externalBridgeConfigurationActivity(_ target: String, executables: [String]) -> BridgeConfigurationActivity {
+    guard let listing = try? runUtility("/bin/ps", arguments: ["-axww", "-o", "pid=,comm="],
+                                       retainedOutputLimit: 65_536),
+          listing.status == 0, listing.text.utf8.count < 65_536 else { return .uncertain }
+    return bridgeConfigurationActivity(target, executables: executables, processList: listing.text,
+                                       arguments: bridgeProcessArguments)
+}
+
 // Settings are launch-time overrides only. Never persist credential material
 // or change the selected configuration file.
 struct BridgeTuning: Codable, Equatable {
@@ -212,6 +328,7 @@ struct BridgeTuning: Codable, Equatable {
     var maxToolOutputTokens = 32768
     var adaptiveWorkers = true
     var telemetry = false
+    var deferCatalogStartup: Bool?
 
     mutating func preset(_ name: String) {
         profile = name
@@ -235,7 +352,7 @@ struct BridgeTuning: Codable, Equatable {
 
     func arguments() -> [String] {
         guard enabled else { return [] }
-        let values: [String: Any] = [
+        var values: [String: Any] = [
             "workloadProfile": profile, "scanSlots": scanSlots,
             "batchJobs": batchJobs, "readJobs": readJobs,
             "literalIndexFiles": literalIndexFiles, "repositoryIndexMib": repositoryIndexMib,
@@ -243,6 +360,7 @@ struct BridgeTuning: Codable, Equatable {
             "maxToolOutputTokens": maxToolOutputTokens, "adaptiveWorkers": adaptiveWorkers,
             "telemetry": telemetry
         ]
+        if let deferCatalogStartup { values["deferCatalogStartup"] = deferCatalogStartup }
         guard let data = try? JSONSerialization.data(withJSONObject: values, options: [.sortedKeys]),
               let json = String(data: data, encoding: .utf8) else { return [] }
         return ["--performance-overrides", json]
@@ -289,6 +407,7 @@ struct BridgeReport: Codable, Equatable {
     let literalIndexFiles: Int
     let repositoryIndexMib: Int
     let adaptiveWorkers: Bool
+    let deferCatalogStartup: Bool?
     let maxToolOutputTokens: Int?
     let transcriptAccess: Bool?
     let automaticSemanticRecall: Bool?
@@ -643,6 +762,7 @@ struct CommandInventoryRow: Decodable, Identifiable {
     var package: String? = nil
     var action: String? = nil
     var id: String { command }
+    var canGrant: Bool { availability == "Found on PATH" && permission == "Not granted" }
     var status: CommandInventoryStatus {
         if availability == "Not found" { return .missing }
         if availability == "Found on PATH" && permission == "Allowed" { return .ready }
@@ -707,14 +827,24 @@ struct MCPInventory: Decodable {
     let total: Int
     let truncated: Bool
     let issue: String?
+    let names: [String?]?
+
+    func localName(_ entry: Entry) -> String? {
+        guard let names, names.indices.contains(entry.index - 1) else { return nil }
+        return names[entry.index - 1]
+    }
+
+    var isValid: Bool {
+        rows.count <= 128 && total >= rows.count &&
+            (names == nil || names?.count == rows.count) &&
+            truncated == (total > rows.count) &&
+            rows.enumerated().allSatisfy { index, row in row.index == index + 1 && row.isValid }
+    }
 
     static func parse(_ text: String) -> MCPInventory? {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        guard let report = try? decoder.decode(Self.self, from: Data(text.utf8)),
-              report.rows.count <= 128, report.total >= report.rows.count,
-              report.truncated == (report.total > report.rows.count),
-              report.rows.enumerated().allSatisfy({ index, row in row.index == index + 1 && row.isValid }) else { return nil }
+        guard let report = try? decoder.decode(Self.self, from: Data(text.utf8)), report.isValid else { return nil }
         return report
     }
 }
@@ -735,7 +865,7 @@ struct BrewProvisionPlan: Decodable, Equatable {
     }
 
     var installStep: [String]? {
-        guard platform == "Darwin", ["essential", "build", "performance"].contains(profile),
+        guard platform == "Darwin", ["essential", "build", "performance", "roblox", "web", "all"].contains(profile),
               manager == "brew", blocked == nil,
               selected.map({ !$0.isEmpty && $0.count <= 64 && $0 == requested_commands }) ?? true,
               !packages.isEmpty, packages.count <= 64, steps.count == 1,
