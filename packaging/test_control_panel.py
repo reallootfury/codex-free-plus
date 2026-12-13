@@ -339,8 +339,11 @@ class PreferenceTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.path = Path(tmp.name) / "panel.json"
-        self.defaults = default_preferences(Path(tmp.name) / "control_panel.py")
+        # Helpers reject linked config paths. macOS may spell its temporary
+        # directory through /var even though that directory lives in /private.
+        directory = Path(tmp.name).resolve(strict=True)
+        self.path = directory / "panel.json"
+        self.defaults = default_preferences(directory / "control_panel.py")
 
     def test_persistence_and_unchanged_write_elision(self):
         store = PreferenceStore(self.path, self.defaults)
@@ -1019,8 +1022,13 @@ class PreferenceTests(unittest.TestCase):
                 self.assertFalse(dialog.winfo_exists())
             with patch.dict(os.environ, {"FIXTURE_ROBLOX_KEY": "synthetic_reveal_key"}), \
                     patch("tkinter.messagebox.askyesno", return_value=True), \
-                    patch.object(root, "wait_window", side_effect=inspect_and_close):
+                    patch("tkinter.messagebox.showwarning") as warning, \
+                    patch.object(tk.Toplevel, "grab_set", autospec=True) as grab, \
+                    patch.object(root, "wait_window", side_effect=inspect_and_close) as wait_for_dialog:
                 reveal.invoke()
+            warning.assert_not_called()
+            grab.assert_called_once()
+            wait_for_dialog.assert_called_once()
             self.assertNotIn("synthetic_reveal_key", str(visible_values()))
             ui["tunnel_buttons"][0].invoke()
             wait()
