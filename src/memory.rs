@@ -276,10 +276,19 @@ const LOCK_RETRY: Duration = Duration::from_millis(10);
 
 static ATOMIC_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+struct MemoryLock(std::fs::File);
+
+impl Drop for MemoryLock {
+    fn drop(&mut self) {
+        // Windows may defer releasing locks when a handle is merely closed.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Keep the lock inode permanently. OS advisory locks are released on close
 /// or process death; unlinking it would allow two writers to lock different
 /// inodes. Never write when admission fails.
-fn acquire_lock(config: &AppConfig) -> Option<std::fs::File> {
+fn acquire_lock(config: &AppConfig) -> Option<MemoryLock> {
     let lock = lock_path(config);
     std::fs::create_dir_all(memory_dir(config)).ok()?;
     let mut options = std::fs::OpenOptions::new();
@@ -294,7 +303,7 @@ fn acquire_lock(config: &AppConfig) -> Option<std::fs::File> {
     let deadline = Instant::now() + LOCK_TIMEOUT;
     loop {
         match file.try_lock() {
-            Ok(()) => return Some(file),
+            Ok(()) => return Some(MemoryLock(file)),
             Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                 std::thread::sleep(LOCK_RETRY);
             }
@@ -310,6 +319,27 @@ fn with_memory_lock<T>(config: &AppConfig, f: impl FnOnce() -> T) -> Option<T> {
     }
     let _guard = acquire_lock(config)?;
     Some(f())
+}
+
+#[cfg(windows)]
+fn replace_memory_file(source: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+
+    // Other readers and scanners can temporarily reject a replacement on
+    // Windows. Keep the write lock and retry publication of the same synced
+    // temporary file so another mutation cannot slip into the transaction.
+    for retry in 0..6 {
+        match std::fs::rename(source, target) {
+            Err(error) if matches!(
+                error.raw_os_error().map(|code| code as u32),
+                Some(ERROR_ACCESS_DENIED | ERROR_LOCK_VIOLATION | ERROR_SHARING_VIOLATION)
+            ) => std::thread::sleep(Duration::from_millis(5 << retry)),
+            result => return result,
+        }
+    }
+    std::fs::rename(source, target)
 }
 
 /// Write memory back atomically. Returns false when persistence failed, never
@@ -341,8 +371,10 @@ pub fn save_memory(config: &AppConfig, memory: &Memory) -> bool {
             file.write_all(b"\n")?;
             file.sync_all()?;
         }
-        std::fs::rename(&tmp, &target)?;
-        Ok(())
+        #[cfg(windows)]
+        return replace_memory_file(&tmp, &target);
+        #[cfg(not(windows))]
+        std::fs::rename(&tmp, &target)
     };
 
     match write() {

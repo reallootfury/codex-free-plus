@@ -330,13 +330,49 @@ fn corrupt_memory_is_not_overwritten_by_mutations() {
 fn concurrent_notes_do_not_lose_updates() {
     let root=TempDir::new().unwrap();
     let config=make_config(&root);
+    let ready=std::sync::Barrier::new(16);
     std::thread::scope(|scope|{
         for i in 0..16 {
             let config=&config;
-            scope.spawn(move || assert!(remember(config,&format!("key-{i}"),"value",NOW).ok));
+            let ready=&ready;
+            scope.spawn(move || {
+                ready.wait();
+                let result=remember(config,&format!("key-{i}"),"value",NOW);
+                assert!(result.ok,"working note {i}: {}",result.message);
+            });
         }
     });
     assert_eq!(load_memory(&config).notes.len(),16);
+}
+
+#[cfg(windows)]
+#[test]
+fn working_note_survives_a_transient_windows_reader() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let root=TempDir::new().unwrap();
+    let config=make_config(&root);
+    assert!(remember(&config,"prior","retained",NOW).ok);
+    // Permit ordinary reads and writes but prevent replacing this file
+    // until the reader closes its handle.
+    let blocker=std::fs::OpenOptions::new().read(true).share_mode(3)
+        .open(memory_path(&config)).unwrap();
+    let start=std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let writer=scope.spawn(|| {
+            start.wait();
+            remember(&config,"next","new value",NOW)
+        });
+        start.wait();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(blocker);
+        let result=writer.join().unwrap();
+        assert!(result.ok,"{}",result.message);
+    });
+    let state=load_memory(&config);
+    assert_eq!(state.notes["prior"].value,"retained");
+    assert_eq!(state.notes["next"].value,"new value");
+    assert_eq!(std::fs::read_dir(memory_dir(&config)).unwrap().count(),2);
 }
 
 // ─── render_memory ─────────────────────────────────────────────────────
