@@ -18,7 +18,14 @@ pub(super) fn anchor(term:&str,goal:Option<&str>)->bool{
         has_letter|=b.is_ascii_alphabetic();
         has_digit|=b.is_ascii_digit();
     }
+    // Paths can have entirely non-ASCII components or consist of digits.
+    // Only a rooted numeric path is unambiguous enough to be an anchor;
+    // a bare number with a slash could be a date or a ratio.
     (has_letter&&has_digit)||(has_letter&&term.bytes().any(|b|matches!(b,b'/'|b'\\'|b'_'|b':'|b'+'|b'#'|b'.'|b'-')))
+        || (term.contains(['/', '\\']) &&
+            (term.chars().any(char::is_alphabetic) ||
+                term.trim_start_matches(['.', '~']).starts_with(['/', '\\'])
+                    && term.chars().any(char::is_numeric)))
         ||goal.is_some_and(|text|{
             ['"','`'].iter().any(|d|text.split(*d).skip(1).step_by(2).any(|p|p.trim().to_lowercase()==term))
         })
@@ -409,23 +416,27 @@ pub(super) fn rank(conn:&Connection,conversation:Option<&str>,terms:&[String],go
         scored.extend(rescued);
         clipped = capped || byte_capped;
     }
-    if conversation.is_none() && anchored == 0 && limit > 1 && clipped {
-        // Both initial pools rank messages. Repetitions from the same
-        // conversation can fill those pools before diversity runs. Probe
-        // for equally complete evidence outside the represented sources.
-        let full = terms.len();
-        let complete = scored.iter().filter(|hit| usize::from(hit.terms) == full);
-        let represented: BTreeSet<_> = complete.clone().map(|hit| hit.conversation.as_str()).collect();
-        if complete.count() >= limit as usize && represented.len() < limit as usize {
+    if conversation.is_none() && anchored == 0 && limit > 1 && clipped
+        && let Some(best) = scored.iter().map(|hit| usize::from(hit.terms)).max()
+        && best >= terms.len().div_ceil(2).max(2)
+    {
+        // Repeats from one conversation can fill both candidate pools.
+        // Give other conversations a chance at the strongest evidence tier,
+        // including a useful partial match when no full co-occurrence fits.
+        let tier = scored.iter().filter(|hit| usize::from(hit.terms) == best);
+        let represented: BTreeSet<_> = tier.clone().map(|hit| hit.conversation.as_str()).collect();
+        if tier.count() >= limit as usize && represented.len() < limit as usize {
+            let phrase = if best == terms.len() { fts_phrase(terms, " AND ") }
+                else { joint_phrase(terms) };
             let sql = format!("{filtered} AND n.conversation NOT IN (SELECT value FROM json_each(?4)) {order}");
             let mut probe = conn.prepare_cached(&sql).map_err(err)?;
             let sources = serde_json::to_string(&represented).map_err(err)?;
-            let next = probe.query_map(params![fts_phrase(terms, " AND "), conversation,
+            let next = probe.query_map(params![phrase, conversation,
                 SOURCE_PROBE_ROWS, sources], |row| row.get::<_,i64>(0)).map_err(err)?
                 .collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
             if !next.is_empty() {
                 let (rescued, _) = score(&next, ids.len(), SOURCE_PROBE_BYTES)?;
-                scored.extend(rescued.into_iter().filter(|hit| usize::from(hit.terms) == full));
+                scored.extend(rescued.into_iter().filter(|hit| usize::from(hit.terms) >= best));
             }
         }
     }
@@ -498,6 +509,59 @@ mod tests{
     }
 
     #[test]
+    fn crowded_partial_literal_pool_recovers_equal_older_evidence() {
+        let (_root, cfg) = super::super::tests::fixture();
+        let message = |id: &str, text: String| super::super::Message {
+            message_id: id.into(), role: "assistant".into(), text,
+        };
+        let filler = "Routine logs listed the stable firmware revision used for qualification. ";
+        for (source, text) in [
+            ("earlier", format!("The atlas texture measured around 33 MB. {}", filler.repeat(60))),
+            ("middle", format!("Texture rollover temporarily copied the image. {}", filler.repeat(68))),
+            ("weak", "The atlas output was written to a scratch file.".into()),
+            ("superseded", "Texture rollover.".into()),
+            ("export-alternates:earlier", "Texture rollover.".into()),
+        ] {
+            super::super::import(&cfg, source, &[message("answer", text)], "earlier").unwrap();
+        }
+        let repeats = (0..100).map(|i| message(&format!("copy-{i}"), "atlas texture.".into()))
+            .collect::<Vec<_>>();
+        super::super::import(&cfg, "repeated", &repeats, "recent").unwrap();
+        super::super::policy::declare(&cfg, ("superseded", "answer"), Some(("earlier", "answer"))).unwrap();
+
+        let goal = "atlas texture rollover";
+        for scope in ["hybrid", "transcript"] {
+            let lookup = |source: Option<&str>| {
+                let mut args = serde_json::json!({"scope":scope,"goal":goal,"limit":3});
+                if let Some(source) = source {
+                    args["conversation"] = serde_json::json!(source);
+                }
+                let result = if scope == "hybrid" {
+                    super::super::hybrid::recall(&cfg, &args)
+                } else {
+                    args["ranked"] = serde_json::json!(true);
+                    args["coverage_ranked"] = serde_json::json!(true);
+                    args["current_only"] = serde_json::json!(true);
+                    super::super::recall(&cfg, &args)
+                };
+                let (body, clipped) = result.unwrap();
+                assert!(clipped);
+                serde_json::from_str::<serde_json::Value>(&body).unwrap()
+            };
+            let page = lookup(None);
+            let matches = page["messages"].as_array().unwrap();
+            assert_eq!(matches.len(), 3);
+            assert!(matches.iter().all(|row| row["matched_terms"] == 2));
+            let sources = matches.iter().map(|row| row["conversation"].as_str().unwrap())
+                .collect::<BTreeSet<_>>();
+            assert_eq!(sources, BTreeSet::from(["earlier", "middle", "repeated"]));
+            let scoped = lookup(Some("repeated"));
+            assert!(scoped["messages"].as_array().unwrap().iter()
+                .all(|row| row["conversation"] == "repeated"));
+        }
+    }
+
+    #[test]
     fn crowded_prefix_hits_do_not_hide_older_exact_identifiers() {
         let (_root, cfg) = super::super::tests::fixture();
         let message = |id: &str, text: String| super::super::Message {
@@ -526,6 +590,109 @@ mod tests{
         assert_eq!(absent["messages"], serde_json::json!([]));
         assert_eq!(absent["semantic_status"], "exact_required");
         assert_eq!(absent["more_matches"], false);
+    }
+
+    #[test]
+    fn path_goals_recover_only_the_exact_current_evidence() {
+        let (_root, cfg) = super::super::tests::fixture();
+        let insert = |conversation: &str, text: String| {
+            let message = super::super::Message {
+                message_id: "result".into(), role: "assistant".into(), text,
+            };
+            super::super::import(&cfg, conversation, &[message], "recorded").unwrap();
+        };
+        for (kind, path) in [
+            ("absolute", "/opt/Build/receipt.txt"),
+            ("relative", "../staging/out/"),
+            ("unc", r"\\buildnas\leases\cache.bin"),
+        ] {
+            let active = format!("current-{kind}");
+            let stale = format!("stale-{kind}");
+            let other = format!("other-{kind}");
+            insert(&active, format!("The checked result was recorded at {path}."));
+            insert(&stale, format!("The invalidated result referred to {path}."));
+            insert(&other, format!("The fixture compared host{path} and {path}suffix."));
+            super::super::policy::declare(&cfg, (&stale, "result"), Some((&active, "result"))).unwrap();
+            let goal = format!("Find \"{path}\"");
+            for scope in ["hybrid", "transcript"] {
+                let lookup = |conversation| {
+                    let mut args = serde_json::json!({"scope":scope,"goal":goal,"limit":3});
+                    if let Some(source) = conversation { args["conversation"] = serde_json::json!(source); }
+                    let result = if scope == "hybrid" {
+                        super::super::hybrid::recall(&cfg, &args)
+                    } else {
+                        args["ranked"] = serde_json::json!(true);
+                        args["coverage_ranked"] = serde_json::json!(true);
+                        args["current_only"] = serde_json::json!(true);
+                        super::super::recall(&cfg, &args)
+                    };
+                    serde_json::from_str::<serde_json::Value>(&result.unwrap().0).unwrap()
+                };
+                for source in [None, Some(active.as_str())] {
+                    let page = lookup(source);
+                    let rows = page["messages"].as_array().unwrap();
+                    assert_eq!(rows.len(), 1, "{scope}, {path}: {page}");
+                    assert_eq!(rows[0]["conversation"], active.as_str());
+                }
+                assert_eq!(lookup(Some(other.as_str()))["messages"], serde_json::json!([]));
+            }
+        }
+    }
+
+    #[test]
+    fn unicode_and_numeric_paths_require_whole_matches() {
+        let (_root, cfg) = super::super::tests::fixture();
+        let insert = |conversation: &str, text: String| {
+            let message = super::super::Message {
+                message_id: "answer".into(), role: "assistant".into(), text,
+            };
+            super::super::import(&cfg, conversation, &[message], "now").unwrap();
+        };
+        assert!(!anchor("2026/12", None));
+        assert!(!anchor("資料", None));
+        for (kind, path) in [
+            ("absolute", "/資料/設定"),
+            ("relative", "目录/文件"),
+            ("network", r"\\資料\設定"),
+            ("numeric", "/2026/12"),
+            ("parent", "../90/03/"),
+        ] {
+            let wanted = format!("current-{kind}");
+            let prefix = format!("prefix-{kind}");
+            let suffix = format!("suffix-{kind}");
+            let old = format!("old-{kind}");
+            insert(&wanted, format!("The validated receipt was filed at {path}."));
+            insert(&prefix, format!("An earlier ordering used archive/{path}."));
+            insert(&suffix, format!("Another result used {path}backup."));
+            insert(&old, format!("The rejected output was filed at {path}."));
+            super::super::policy::declare(&cfg, (&old, "answer"), Some((&wanted, "answer"))).unwrap();
+            for scope in ["hybrid", "transcript"] {
+                let lookup = |source: Option<&str>| {
+                    let mut args = serde_json::json!({"scope":scope,"goal":path,"limit":3});
+                    if let Some(source) = source {
+                        args["conversation"] = serde_json::json!(source);
+                    }
+                    let result = if scope == "hybrid" {
+                        super::super::hybrid::recall(&cfg, &args)
+                    } else {
+                        args["ranked"] = serde_json::json!(true);
+                        args["coverage_ranked"] = serde_json::json!(true);
+                        args["current_only"] = serde_json::json!(true);
+                        super::super::recall(&cfg, &args)
+                    };
+                    serde_json::from_str::<serde_json::Value>(&result.unwrap().0).unwrap()
+                };
+                for source in [None, Some(wanted.as_str())] {
+                    let page = lookup(source);
+                    let rows = page["messages"].as_array().unwrap();
+                    assert_eq!(rows.len(), 1, "{scope}, {path}: {page}");
+                    assert_eq!(rows[0]["conversation"], wanted.as_str());
+                }
+                for source in [&prefix, &suffix, &old] {
+                    assert_eq!(lookup(Some(source.as_str()))["messages"], serde_json::json!([]));
+                }
+            }
+        }
     }
 
     #[test]

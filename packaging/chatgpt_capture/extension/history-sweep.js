@@ -27,7 +27,7 @@
       }
       return outer;
     };
-    const first = root.querySelector?.(protocol.messageSelector);
+    const first = protocol.firstUnmaskedElement(root, `:is(${protocol.messageSelector})`);
     if (first) {
       const match = scrollerForRow(first);
       if (match) return match;

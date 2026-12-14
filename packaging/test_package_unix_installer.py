@@ -37,7 +37,7 @@ class UnixInstallerTests(unittest.TestCase):
             self.assertTrue((stage / "usr/bin/codex-free").is_file())
             self.assertTrue((stage / "usr/share/applications/codex-free-plus.desktop").is_file())
 
-    def test_reject_unknown_and_duplicate_entries_before_writing(self):
+    def test_reject_unknown_and_duplicate_entries_without_leaving_partial_payload(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             for extra in ["../outside", "codex-free"]:
@@ -46,6 +46,21 @@ class UnixInstallerTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "inventory"):
                     stage_linux(archive, stage, "amd64")
                 self.assertFalse(stage.exists())
+                self.assertFalse(list(root.glob(".linux-payload-*")))
+
+    def test_preserve_existing_destination(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            archive, _ = self.fixture(root)
+            stage = root / "stage"
+            stage.mkdir()
+            marker = stage / "previous"
+            marker.write_text("retained", encoding="ascii")
+            with self.assertRaises(FileExistsError):
+                stage_linux(archive, stage, "amd64")
+            self.assertEqual(list(stage.iterdir()), [marker])
+            self.assertEqual(marker.read_text(encoding="ascii"), "retained")
+            self.assertFalse(list(root.glob(".linux-payload-*")))
 
     def test_reject_checksum_mismatch(self):
         with tempfile.TemporaryDirectory() as folder:

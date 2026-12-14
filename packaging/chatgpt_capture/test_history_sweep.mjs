@@ -4,10 +4,13 @@ import test from "node:test";
 import vm from "node:vm";
 
 const source = readFileSync(new URL("extension/history-sweep.js", import.meta.url), "utf8");
+const protocolSource = readFileSync(new URL("extension/protocol.js", import.meta.url), "utf8");
+const protocol = vm.runInNewContext(`${protocolSource}\nglobalThis.codexFreeCaptureProtocol`, {TextEncoder});
 const conversation = "01234567-89ab-cdef-0123-456789abcdef";
 
 function fixture(initialTop = 300, nested = false, earlyMarker = false, scrollableShell = false) {
   let now = 0, visible = true, active = true, busy = false, completedSweeps = 0, limitedSweeps = 0;
+  let visits = 0;
   let renderedAnchor = true;
   let explicitStartedAt, lastFullSweepStartedAt;
   let listener;
@@ -25,8 +28,15 @@ function fixture(initialTop = 300, nested = false, earlyMarker = false, scrollab
   let scroller = makeScroller(initialTop);
   let row = {parentElement: scroller, matches: () => true};
   const marker = earlyMarker ? {parentElement: null} : undefined;
+  const masked = earlyMarker === "masked";
+  const parked = masked ? Array.from({length:513},()=>({matches:()=>false})) : [];
+  if (masked) marker.closest = selector => selector.includes("[hidden]") ? marker : null;
   const makeRoot = () => nested
-    ? {querySelector: () => marker ?? row, contains(node) { return node === this || node.parentElement === this; },
+    ? {querySelector(selector) {
+        if (masked && selector.startsWith(`:is(${protocol.messageSelector}):not(`)) return row;
+        return marker ?? row;
+      },
+      contains(node) { return node === this || node.parentElement === this; },
       ...(scrollableShell ? {
         clientHeight: 400, scrollHeight: 1800, scrollTop: 450, overflowY: "auto",
         scrollTo({top}) { this.scrollTop = top; shellScrolls.push(top); }
@@ -37,8 +47,8 @@ function fixture(initialTop = 300, nested = false, earlyMarker = false, scrollab
   if (nested) scroller.parentElement = root;
   const context = vm.runInNewContext(`${source}\nglobalThis`, {
     location: {href: "fixture-route"}, performance: {now: () => now},
-    codexFreeCaptureProtocol: {conversationId: route => route === "fixture-route" ? conversation : "other",
-      messageSelector: "[data-message-author-role]", messageMarker: element => element === row ? {id: conversation} : null,
+    codexFreeCaptureProtocol: {...protocol, conversationId: route => route === "fixture-route" ? conversation : "other",
+      messageMarker: element => element === row ? {id: conversation} : null,
       hasVisibleMessageAnchor: element => renderedAnchor && element === row},
     codexFreeHistoryAccess: {
       inspect: route => route === conversation && active && visible
@@ -53,8 +63,9 @@ function fixture(initialTop = 300, nested = false, earlyMarker = false, scrollab
     document: {
       body: {}, get visibilityState() { return visible ? "visible" : "hidden"; },
       createTreeWalker(scope) {
-        const rows = marker ? [marker, row] : [row];
+        const rows = marker ? [marker, ...parked, row] : [row];
         return {currentNode: scope, nextNode() {
+          visits++;
           const next = rows[rows.indexOf(this.currentNode) + 1];
           if (next) this.currentNode = next;
           return next ?? null;
@@ -70,6 +81,7 @@ function fixture(initialTop = 300, nested = false, earlyMarker = false, scrollab
   });
   return {
     scrolls, shellScrolls, scanned, events, timers, get scroller() { return scroller; },
+    get visits() { return visits; },
     status: () => context.codexFreeHistorySweep.status(conversation),
     send(type, sender = "extension", route = conversation, mode) {
       let reply;
@@ -302,6 +314,19 @@ test("history discovers a later eligible nested transcript after a marker withou
   assert.deepEqual(page.scrolls, [150]);
   assert.deepEqual({...page.status()}, {phase: "running", steps: 1, limited: false});
   assert.equal(page.send("stopCaptureHistory"), true);
+});
+
+test("history finds a rendered transcript beyond the parked transcript's walk limit", t => {
+  const page = fixture(300,true,"masked",true);
+  assert.equal(page.send("startCaptureHistory"),true);
+  page.tick();
+  page.finish();
+  page.tick();
+  t.diagnostic(`parked node visits: ${page.visits}; outer shell moves: ${page.shellScrolls.length}`);
+  assert.deepEqual(page.shellScrolls,[]);
+  assert.deepEqual(page.scrolls,[150]);
+  assert.equal(page.visits,0);
+  assert.equal(page.send("stopCaptureHistory"),true);
 });
 
 test("late older-message loading restarts the top quiet window",()=>{

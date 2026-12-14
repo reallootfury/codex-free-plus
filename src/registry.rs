@@ -58,9 +58,10 @@ fn load_tools_with_options(
     all.push(Box::new(tools::read_files::ReadFiles));
     all.push(Box::new(tools::write_file::WriteFile));
     if artifact_ingress_enabled {
-        all.push(Box::new(tools::import_host_file::ImportHostFile::new(
-            max_concurrent_downloads,
-        )));
+        let importer = tools::import_host_file::ImportHostFile::new(max_concurrent_downloads);
+        let batch = importer.batch_tool();
+        all.push(Box::new(importer));
+        all.push(Box::new(batch));
     }
     if artifact_egress_enabled {
         all.push(Box::new(tools::export_host_file::ExportHostFile));

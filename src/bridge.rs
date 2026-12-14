@@ -1626,12 +1626,13 @@ mod tests {
         let filtered_sources = call_bridge_tool(
             &bridge,
             MCP_LIST_SOURCES,
-            json!({ "query": "semantic analysis" }),
+            json!({ "query": "semantic renaming streamable" }),
         )
         .await
         .structured_content
         .unwrap();
         assert_eq!(filtered_sources["total"], 1);
+        assert_eq!(filtered_sources["sources"], listed["sources"]);
         let missing_sources = call_bridge_tool(
             &bridge,
             MCP_LIST_SOURCES,
@@ -1668,9 +1669,13 @@ mod tests {
         let common_one = call_bridge_tool(&bridge, MCP_SEARCH_TOOLS, json!({
             "query": "catalog", "source": source_id, "limit": 1
         })).await.structured_content.unwrap();
-        assert!(common["total"].as_u64().unwrap() > 3);
+        assert_eq!(common["total"], listed["sources"][0]["toolCount"]);
         assert_eq!(common_one["total"], common["total"]);
         assert_eq!(common_one["matches"][0], common["matches"][0]);
+        let source_instruction = call_bridge_tool(&bridge, MCP_SEARCH_TOOLS, json!({
+            "query": "renaming", "source": source_id, "limit": 3
+        })).await.structured_content.unwrap();
+        assert_eq!(source_instruction["total"], listed["sources"][0]["toolCount"]);
         let decompile_id = searched["matches"][0]["toolId"]
             .as_str()
             .unwrap()

@@ -28,11 +28,22 @@ pub(crate) fn terms(goal:&str)->Result<Vec<String>,String>{
         }
     }
     let token_char=|c:char|c.is_alphanumeric()||matches!(c,'_'|'-'|'.'|'/'|'\\'|':'|'+'|'#');
+    let word_edge=|c:char|c.is_alphanumeric()||matches!(c,'_'|'+'|'#');
+    let separator=|c|matches!(c,'/'|'\\');
     let mut start=None;
     for (i,c) in goal.char_indices().chain(std::iter::once((goal.len(),' '))){
-        if token_char(c){if start.is_none(){start=Some(i);}}
-        else if let Some(s)=start.take(){
-            let token=goal[s..i].trim_matches(|c:char|!c.is_alphanumeric()&&!matches!(c,'_'|'+'|'#'));
+        if token_char(c)||(c=='~'&&goal[i+1..].starts_with(separator)){
+            if start.is_none(){start=Some(i);}
+        }else if let Some(s)=start.take(){
+            let raw=&goal[s..i];
+            // These path edges are part of the identifier. Removing them
+            // would also make the exact matcher reject the real path as a suffix.
+            let token=if raw.contains(separator){
+                raw.trim_start_matches(|c|!word_edge(c)&&!separator(c)&&!matches!(c,'.'|'~'))
+                    .trim_end_matches(|c|!word_edge(c)&&!separator(c))
+            }else{
+                raw.trim_matches(|c|!word_edge(c))
+            };
             let technical=token.chars().any(|c|matches!(c,'_'|'-'|'.'|'/'|'\\'|':'|'+'|'#')||c.is_ascii_digit())
                 || token.len()>=3&&token.bytes().all(|b|b.is_ascii_uppercase()||b.is_ascii_digit());
             offer(token,if technical{2}else{1},s);
@@ -71,5 +82,17 @@ mod tests{
         assert!(terms("abc\0def").is_err());
         assert_eq!(terms(goal).unwrap(),words);
         assert!(terms("C++ and C# runtime").unwrap().contains(&"c++".to_owned()));
+    }
+
+    #[test]
+    fn preserves_exact_path_edges_in_goals(){
+        for path in ["/opt/Build/receipt.txt", "./build/receipt.txt", "../output/",
+            "~/out/results.tsv", "out/results/", r"\\buildnas\leases\current.bin",
+            r".\out\receipt.txt", r"D:\project\work\state.txt"]{
+            let expected=vec![path.to_lowercase()];
+            assert_eq!(terms(&format!("({path}).")).unwrap(),expected);
+            assert_eq!(terms(&format!("Find \"{path}\"")).unwrap(),expected);
+        }
+        assert_eq!(terms(".staging. alpha~beta").unwrap(),vec!["alpha","beta","staging"]);
     }
 }

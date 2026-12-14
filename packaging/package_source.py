@@ -76,6 +76,7 @@ REQUIRED = ROOT_FILES - {"codspeed.yml"} | {
     "packaging/package_unix_installer.py",
     "packaging/verify_installed_release.py",
     "packaging/bench_measure.py", "packaging/bench_mcp_catalog.py", "packaging/test_bench_measure.py",
+    "packaging/bench_workspace_sync.py",
     "packaging/eval_engineering_recall.py", "packaging/fixtures/engineering_recall.txt",
     "packaging/synthetic_vision.py",
     "packaging/chatgpt_capture/native_host.py", "packaging/chatgpt_capture/extension/manifest.json",

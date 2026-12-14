@@ -1186,10 +1186,21 @@
       state.scrollListener=event=>{
         if (!checkRoute(state) || !canObserve(state)) return;
         const root=captureRoot();
-        if(!root||
-            (event.target!==document&&event.target!==root&&!root.contains(event.target)&&
-              !event.target?.contains?.(root)))return;
-        state.dirty=true;
+        if(!root)return;
+        const {target}=event;
+        const inside=target!==document&&target!==root&&root.contains(target);
+        if(!inside&&target!==document&&target!==root&&!target?.contains?.(root))return;
+        const owner=inside?protocol.containingMessage(target):null;
+        const marker=owner&&protocol.messageMarker(owner);
+        // A code block or another scroller inside an identified message
+        // can change its rendered text without changing the transcript's
+        // viewport. Revisit that owner and any independent nested rows.
+        // Keep the full sweep for ambiguous ownership and page scrolling.
+        if(marker?.id&&(marker.role==="user"||marker.role==="assistant")&&
+            owner!==root&&root.contains(owner)&&!protocol.containingMessage(owner.parentElement)){
+          focusOn(state,owner,false);
+          if(target.firstElementChild&&target.querySelector?.(protocol.messageSelector))focusOn(state,target,true);
+        }else state.dirty=true;
         state.emptyRetries=0;
         schedule(state);
       };

@@ -204,14 +204,26 @@ function readPreferences() {
   return preferencesRequest;
 }
 function requestMetadata(request) {
-  if(!(request && typeof request === "object" &&
-    protocol.isCanonicalConversationId(request.conversation) &&
-    Array.isArray(request.messages) && request.messages.length > 0 &&
-    request.messages.length <= protocol.maxMessages && request.messages.every(protocol.validMessage) &&
-    new Set(request.messages.map(m => m.message_id)).size === request.messages.length))return null;
-  const wireBytes=protocol.requestWireSize(request);
-  const large=protocol.largeRequest(request,wireBytes);
-  if(large?(request.messages.length!==1||wireBytes>protocol.maxLargeFrameBytes):wireBytes>protocol.maxFrameBytes)return null;
+  if(!request||typeof request!=="object")return null;
+  const {conversation,messages}=request;
+  if(!protocol.isCanonicalConversationId(conversation)||!Array.isArray(messages)||
+    !messages.length||messages.length>protocol.maxMessages)return null;
+  const multiple=messages.length>1;
+  const seen=multiple?new Set():null;
+  const frameLimit=multiple?protocol.maxFrameBytes:protocol.maxLargeFrameBytes;
+  let wireBytes=protocol.emptyRequestWireSize(conversation);
+  for(let i=0;i<messages.length;i++){
+    const message=messages[i];
+    if(seen?.has(message?.message_id)||!protocol.validMessage(message))return null;
+    const size=protocol.messageWireSize(message);
+    wireBytes+=size+Number(i>0);
+    if(wireBytes>frameLimit)return null;
+    // A single record's exact wire size upper-bounds its raw UTF-8 body.
+    // Only a larger record needs the raw limit checked separately.
+    if(multiple&&size>protocol.normalTextBytes&&protocol.largeMessage(message))return null;
+    seen?.add(message.message_id);
+  }
+  const large=!multiple&&protocol.largeRequest(request,wireBytes);
   const extended=large&&protocol.extendedRequest(request,wireBytes);
   return {wireBytes,large,extended};
 }
@@ -258,8 +270,9 @@ async function storageKeys(){
   }catch{return null;}
 }
 
-async function queueState() {
-  let free, oldest, newest = 0;
+async function queueState(reuseSingleBody = false) {
+  let free, oldest, loaded, newest = 0;
+  const epoch = approvalEpoch;
   const ordered = [];
   // Chrome 130+ can enumerate storage keys without materializing their
   // values. Most successful captures leave the durable queue empty.
@@ -276,6 +289,9 @@ async function queueState() {
       if(bytes===0&&!pendingMetadata.size)occupied=new Set();
     }catch{}
   }
+  // A cold one-slot queue needs this body to rebuild ordering metadata.
+  // Reuse it for replay without retaining bodies in the multi-slot case.
+  const retainBody = reuseSingleBody && occupied && pendingKeys.filter(key=>occupied.has(key)).length===1;
   for (const key of pendingKeys) {
     if (occupied && !occupied.has(key)) {
       pendingMetadata.delete(key);
@@ -289,6 +305,7 @@ async function queueState() {
       const item = (await chrome.storage.local.get(key))[key];
       if (item === undefined) { if (key !== inFlightKey) free ??= key; continue; }
       metadata = indexPending(key, item);
+      if (retainBody) loaded = {slot:metadata,item,epoch};
     }
     lastSequence = Math.max(lastSequence, metadata.sequence);
     ordered.push(metadata);
@@ -296,7 +313,7 @@ async function queueState() {
     newest = Math.max(newest, metadata.sequence);
   }
   ordered.sort((a,b)=>a.sequence-b.sequence);
-  return {free, oldest, newest, ordered};
+  return {free, oldest, newest, ordered, loaded};
 }
 async function alreadyQueued(ordered, request) {
   const ids=request.messages.map(m=>m.message_id).join(",");
@@ -350,15 +367,15 @@ async function retireCapture(conversation) {
 // Called only under importBusy. A successful archive acknowledgement is
 // required before discarding a still-approved pending batch. A failed
 // acknowledgement is safe to replay with the same content revision IDs.
-async function drainOne(metadata, admitted) {
+async function drainOne(metadata, loaded, validated) {
   inFlightKey=metadata.key;
-  try{return await drainReserved(metadata, admitted);}
+  try{return await drainReserved(metadata, loaded, validated);}
   finally{inFlightKey=undefined;}
 }
-async function drainReserved({key, sequence, conversation}, admitted) {
+async function drainReserved({key, sequence, conversation}, loaded, validated) {
   const epoch = approvalEpoch;
   if (selectionChange) { await armRetry(); return false; }
-  const pending = admitted ?? (await chrome.storage.local.get(key))[key];
+  const pending = loaded ?? (await chrome.storage.local.get(key))[key];
   if (pending === undefined) {
     pendingMetadata.delete(key);
     return "progress";
@@ -374,7 +391,7 @@ async function drainReserved({key, sequence, conversation}, admitted) {
   // Replay validates the stored frame. Immediate delivery already holds
   // the exact validated payload that this worker just persisted.
   const wire={conversation:pending.conversation,messages:pending.messages};
-  if (!admitted && !validRequest(wire)) {
+  if (!validated && !validRequest(wire)) {
     if (selectionChange || epoch !== approvalEpoch) { await armRetry(); return false; }
     await removePending(key);
     return "progress";
@@ -407,11 +424,13 @@ async function drainPending(staged) {
     // slot. Use that snapshot only while its approval and metadata are current.
     const immediate = pass===0 && staged && staged.epoch===approvalEpoch &&
       pendingMetadata.get(staged.slot.key)===staged.slot;
-    const ordered = immediate ? [staged.slot] : (await queueState()).ordered;
+    const {ordered, loaded} = immediate ? {ordered:[staged.slot],loaded:staged} : await queueState(true);
     for (const metadata of ordered) {
       if(stageBusy||remaining===0){await armRetry();return false;}
       remaining--;
-      const result = await drainOne(metadata, immediate ? staged.item : undefined);
+      const currentBody = loaded?.slot===metadata && loaded.epoch===approvalEpoch &&
+        pendingMetadata.get(metadata.key)===metadata;
+      const result = await drainOne(metadata, currentBody ? loaded.item : undefined, immediate && currentBody);
       if (result !== "progress") return false;
     }
     if(stageBusy){await armRetry();return true;}

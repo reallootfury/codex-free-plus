@@ -1590,17 +1590,17 @@ fn source_order_in(cfg:&AppConfig,args:&Value,conn:Option<&Connection>,conversat
     if json_payload_bytes(&text)>ceiling{return Err("Source order page exceeds output budget".into());}
     Ok((text,more))
 }
-// Exact original-text excerpts. Prefer the longest matching search term
-// over a generic earlier match. Map folded UTF-8 offsets to original
-// codepoint boundaries, including expanding lowercase mappings.
-fn excerpt_span(body:&str,terms:&[String],literal:Option<&str>)->Option<(usize,usize)>{
+// Exact original-text excerpts. Prefer exact anchors, then longer terms.
+// Map folded UTF-8 offsets to original codepoint boundaries, including
+// expanding lowercase mappings.
+fn excerpt_span(body:&str,terms:&[String],literal:Option<&str>,quoted_goal:Option<&str>)->Option<(usize,usize)>{
     let mut found=None;
     if !terms.is_empty()||literal.is_some(){
         let ascii=body.is_ascii();
         let folded=transcript_rank::fold_excerpt(body,ascii);
         let hit=terms.iter().map(String::as_str).chain(literal)
             .filter_map(|t|{
-                let anchor=transcript_rank::anchor(t,None);
+                let anchor=transcript_rank::anchor(t,quoted_goal);
                 let exact=if anchor{folded.match_indices(t).find(|(i,_)|transcript_rank::anchor_boundary(&folded,*i,*i+t.len())).map(|(i,_)|i)}
                     else{None};
                 exact.map(|i|(true,t.len(),i)).or_else(||folded.find(t).map(|i|(false,t.len(),i)))
@@ -1628,7 +1628,7 @@ fn excerpt_span(body:&str,terms:&[String],literal:Option<&str>)->Option<(usize,u
 const EXCERPT_BYTES: usize = 256;
 
 fn excerpt<'a>(body:&'a str,terms:&[String],literal:Option<&str>)->(&'a str,usize,bool){
-    bounded_excerpt(body,excerpt_span(body,terms,literal))
+    bounded_excerpt(body,excerpt_span(body,terms,literal,None))
 }
 
 fn bounded_excerpt(body: &str, found: Option<(usize, usize)>) -> (&str, usize, bool) {
@@ -1756,8 +1756,9 @@ fn recall_in_role(cfg:&AppConfig,args:&Value,conn:Option<&Connection>,assistant_
             if assistant_only{revisions.push_str(" AND n.role='assistant'");}
             let revisions=revisions.as_str();
             let mut alias_terms=Vec::new();
-            let quoted_goal=args["goal"].as_str().is_some_and(|s|s.contains(['"','`']));
-            if let Some(anchors)=(concept_fallback&&!quoted_goal).then(||policy::concept(&terms)).flatten(){
+            let goal=args["goal"].as_str();
+            let quoted_goal=goal.filter(|s|s.contains(['"','`']));
+            if let Some(anchors)=(concept_fallback&&quoted_goal.is_none()).then(||policy::concept(&terms)).flatten(){
                 let sql=format!("SELECT EXISTS(SELECT 1 FROM transcript_fts JOIN transcript_messages n ON n.id=transcript_fts.rowid WHERE transcript_fts MATCH ?1 AND {scope} AND n.id<?3{revisions})");
                 let mut probe=conn.prepare_cached(&sql).map_err(err)?;
                 let exact:bool=probe.query_row(params![phrase,conversation,before],|r|r.get(0)).map_err(err)?;
@@ -1771,20 +1772,19 @@ fn recall_in_role(cfg:&AppConfig,args:&Value,conn:Option<&Connection>,assistant_
                 }
             }
             let mut coverage_matches=None;
-            let stem_ids=if stem_fallback&&alias_terms.is_empty()&&stem::suitable(&terms,args["goal"].as_str()){
+            let (stem_ids,stem_status)=if stem_fallback&&alias_terms.is_empty()&&stem::suitable(&terms,goal){
                 match stem::candidates(conn,&terms,conversation,scope,revisions,limit){
-                    Ok(ids)=>ids,
-                    Err(_)=>{
-                        // The derived word index is optional. Preserve original
-                        // transcript evidence and expose degraded retrieval;
-                        // failures in the original search still propagate.
-                        text.truncate(text.len()-",\"messages\":[".len());
-                        text.push_str(",\"stem_status\":\"unavailable\",\"messages\":[");
-                        units=json_payload_bytes(&text);
-                        None
-                    }
+                    Ok((ids,dirty))=>(ids,dirty.then_some("pending_updates")),
+                    // Preserve original transcript evidence when the
+                    // optional derived word index cannot be searched.
+                    Err(_)=>(None,Some("unavailable")),
                 }
-            }else{None};
+            }else{(None,None)};
+            if let Some(status)=stem_status{
+                text.truncate(text.len()-",\"messages\":[".len());
+                text.push_str(&format!(",\"stem_status\":\"{status}\",\"messages\":["));
+                units=json_payload_bytes(&text);
+            }
             let stem_used=stem_ids.is_some();
             let sql=if forward.is_some() {
                 format!("SELECT {columns} FROM transcript_messages n
@@ -1793,7 +1793,7 @@ fn recall_in_role(cfg:&AppConfig,args:&Value,conn:Option<&Connection>,assistant_
                 phrase=serde_json::to_string(&ids).map_err(err)?;
                 format!("SELECT {columns} FROM json_each(?1) pool JOIN transcript_messages n ON n.id=pool.value ORDER BY pool.key")
             }else if coverage&&alias_terms.is_empty(){
-                let result=transcript_rank::rank(conn,conversation,&terms,args["goal"].as_str(),revisions,limit)?;
+                let result=transcript_rank::rank(conn,conversation,&terms,goal,revisions,limit)?;
                 more=result.clipped;
                 phrase=serde_json::to_string(&result.ids).map_err(err)?;
                 coverage_matches=Some(result.matches);
@@ -1816,7 +1816,7 @@ fn recall_in_role(cfg:&AppConfig,args:&Value,conn:Option<&Connection>,assistant_
             };
             let mut stmt=conn.prepare_cached(&sql).map_err(err)?;
             let evidence = (coverage_matches.is_some() && !keys_only && terms.len() > 1)
-                .then(|| transcript_rank::EvidenceWindows::new(&terms, args["goal"].as_str()))
+                .then(|| transcript_rank::EvidenceWindows::new(&terms, goal))
                 .transpose()?;
             let indexed_literal=terms.is_empty()&&!alternate&&literal.as_ref().is_some_and(|s|s.chars().take(3).count()==3);
             let mut result=if indexed_literal{
@@ -1849,7 +1849,7 @@ fn recall_in_role(cfg:&AppConfig,args:&Value,conn:Option<&Connection>,assistant_
                     let excerpt_terms=if alias_terms.is_empty(){&terms}else{&alias_terms};
                     let joint = evidence.as_ref().filter(|_| matched_terms.is_some_and(|&n| n > 1))
                         .and_then(|windows| windows.best_span_ranked(body, EXCERPT_BYTES,matched_terms.copied()));
-                    evidence_span=joint.or_else(||excerpt_span(body,excerpt_terms,literal.as_deref()));
+                    evidence_span=joint.or_else(||excerpt_span(body,excerpt_terms,literal.as_deref(),quoted_goal));
                     let (part,offset,matched)=bounded_excerpt(body,evidence_span);
                     item["excerpt"]=json!(part);
                     item["excerpt_offset"]=json!(offset);
@@ -2577,6 +2577,35 @@ mod tests{
         assert_eq!(&body[offset..offset+part.len()],part);
     }
     #[test]
+    fn quoted_search_excerpt_uses_the_validated_whole_term() {
+        let (_root, cfg) = fixture();
+        let evidence = "The thumbnail was accepted and the payload digest verified.";
+        let body = format!("İstanbul recorded a prethumbnail trace marker. {}{evidence}",
+            "A neutral archive line retained a measurement receipt. ".repeat(80));
+        import(&cfg, "current", &[message("answer", "assistant", &body)], "now").unwrap();
+        import(&cfg, "collision", &[message("log", "assistant", "A prethumbnail trace arrived.")], "now").unwrap();
+
+        for goal in ["\"thumbnail\"", "\u{0060}thumbnail\u{0060}"] {
+            let transcript = read(&cfg, json!({"goal":goal,"ranked":true,"coverage_ranked":true,
+                "current_only":true,"keys_only":false}));
+            let hybrid: Value = serde_json::from_str(&hybrid::recall(&cfg,
+                &json!({"scope":"hybrid","goal":goal})).unwrap().0).unwrap();
+            for page in [transcript, hybrid] {
+                let rows = page["messages"].as_array().unwrap();
+                assert_eq!(rows.len(), 1);
+                let row = &rows[0];
+                assert_eq!(row["message_id"], "answer");
+                let part = row["excerpt"].as_str().unwrap();
+                let offset = row["excerpt_offset"].as_u64().unwrap() as usize;
+                assert!(part.contains(evidence), "{part:?}");
+                assert_eq!(&body[offset..offset + part.len()], part);
+                assert_eq!(row["excerpt_contains_literal"], true);
+            }
+        }
+        let substring = read(&cfg, json!({"conversation":"current","query":"thumbnail","keys_only":false}));
+        assert!(substring["messages"][0]["excerpt"].as_str().unwrap().contains("prethumbnail"));
+    }
+    #[test]
     fn word_form_index_queries_resume_without_stale_results_or_hidden_branches(){
         let(_root,cfg)=fixture();
         import(&cfg,"work",&[message("a","assistant","The checker compiles modules."),
@@ -2612,6 +2641,47 @@ mod tests{
         assert_eq!(stem::drop_index(&cfg).unwrap()["dropped"],true);
         assert_eq!(read(&cfg,json!({"conversation":"work","message_id":"a"}))["value"],"The checker compiles modules.");
     }
+    #[test]
+    fn pending_stem_updates_do_not_hide_unchanged_cross_chat_evidence() {
+        let (_root,cfg)=fixture();
+        import(&cfg,"older",&[message("answer","assistant","The checker compiles modules.")],"earlier").unwrap();
+        import(&cfg,"changed",&[message("edited","assistant","The builder compiles modules.")],"earlier").unwrap();
+        import(&cfg,"retired",&[message("obsolete","assistant","The prototype compiles modules.")],"earlier").unwrap();
+        assert_eq!(stem::build_pages(&cfg,16,4).unwrap()["ready"],true);
+        policy::declare(&cfg,("retired","obsolete"),Some(("older","answer"))).unwrap();
+        import(&cfg,"unbuilt",&[message("new","assistant","A later checker compiles modules.")],"now").unwrap();
+        let conn=archive::open(&cfg,true).unwrap().unwrap();
+        // Retain the old derived posting, like an interrupted index
+        // writer. The canonical edit marks its ID pending.
+        conn.execute("UPDATE transcript_messages SET body='Different output.',body_fold='different output.'
+            WHERE conversation='changed'",[]).unwrap();
+        assert_eq!(stem::status(&cfg).unwrap()["ready"],false);
+
+        let lookup=|conversation| {
+            let mut args=json!({"scope":"hybrid","goal":"compiling module","limit":3});
+            if let Some(source)=conversation{args["conversation"]=json!(source);}
+            serde_json::from_str::<Value>(&hybrid::recall(&cfg,&args).unwrap().0).unwrap()
+        };
+        let page=lookup(None);
+        assert_eq!(page["stem_status"],"pending_updates");
+        let messages=page["messages"].as_array().unwrap();
+        assert_eq!(messages.len(),1);
+        assert_eq!(messages[0]["conversation"],"older");
+        assert_eq!(messages[0]["match_kind"],"word_stem");
+        for source in ["changed","retired","unbuilt"] {
+            assert_eq!(lookup(Some(source))["messages"],json!([]));
+        }
+        assert_eq!(lookup(Some("older"))["messages"][0]["message_id"],"answer");
+        let exact=read(&cfg,json!({"goal":"compiles modules","ranked":true,
+            "coverage_ranked":true,"current_only":true,"stem_fallback":true}));
+        assert!(exact.get("stem_status").is_none(),"exact evidence takes priority");
+        assert!(exact["messages"].as_array().unwrap().iter().all(|row|row["match_kind"]!="word_stem"));
+        assert_eq!(stem::maintain(&cfg).unwrap(),Some(true));
+        let rebuilt=lookup(Some("unbuilt"));
+        assert!(rebuilt.get("stem_status").is_none());
+        assert_eq!(rebuilt["messages"][0]["message_id"],"new");
+    }
+
     #[test]
     fn source_order_tracks_frame_membership_not_insertion_order(){
         let(_root,cfg)=fixture();

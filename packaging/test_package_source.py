@@ -36,6 +36,13 @@ class SourcePackageTests(unittest.TestCase):
         self.write("src/new.rs", "essential untracked Rust source\n")
         self.write(".env", "private configuration")
         self.write("target/release/codex-free.exe", "build output")
+        artifact = "target/workspace-sync/artifacts/generated.py"
+        staged = "target/workspace-sync/staging/frozen.send"
+        request = "target/workspace-sync/requests/relay.json"
+        self.write(artifact, "operator-selected relay data")
+        self.write(staged, "frozen relay source")
+        self.write(request, '{"test":"synthetic relay request"}')
+        self.git("add", "--force", artifact, staged, request)
         self.write("src/local-archive.sqlite3", "private transcript archive")
         self.write("packaging/local-settings.json", "private capture settings")
         self.write("packaging/fixtures/engineering_recall.txt", "reviewed synthetic recall data\n")

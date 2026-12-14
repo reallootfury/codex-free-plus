@@ -27,10 +27,10 @@ pub struct OpenAiFileParam {
 
 impl OpenAiFileParam {
     pub fn parse(value: &Value) -> ArtifactIngressResult<Self> {
-        let parsed: Self = serde_json::from_value(value.clone()).map_err(|_| {
+        let parsed = Self::deserialize(value).map_err(|_| {
             ArtifactIngressError::new(
                 "invalid_file_reference",
-                "The host-provided file reference does not match the OpenAI native-file schema.",
+                "Pass a ChatGPT-authorized native file. If you only see a download link, download it and attach the file in the connector-enabled conversation.",
             )
         })?;
         parsed.validate()?;

@@ -10,8 +10,9 @@ use tokio_util::sync::CancellationToken;
 
 pub use error::{ArtifactIngressError, ArtifactIngressResult};
 pub use openai_file::OpenAiFileParam;
+pub(crate) use openai_file::ReqwestFileClient;
 
-use openai_file::{FileHttpClient, ReqwestFileClient, open_openai_file};
+use openai_file::{FileHttpClient, open_openai_file};
 use workspace_publish::{ArtifactDestination, PendingWorkspaceFile};
 
 use crate::types::{AppConfig, ArtifactIngressConfig};
@@ -27,6 +28,45 @@ pub struct ImportReceipt {
     pub mime_type: Option<String>,
 }
 
+pub(crate) struct ImportTarget {
+    destination: ArtifactDestination,
+    sha256: Option<String>,
+}
+
+impl ImportTarget {
+    pub(crate) fn parse(
+        path: &str,
+        sha256: Option<&serde_json::Value>,
+    ) -> ArtifactIngressResult<Self> {
+        let destination = ArtifactDestination::parse(path)?;
+        let sha256 = sha256
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(|digest| digest.strip_prefix("sha256:").unwrap_or(digest))
+                    .filter(|digest| {
+                        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                    .map(str::to_ascii_lowercase)
+                    .ok_or_else(|| {
+                        ArtifactIngressError::new(
+                            "invalid_file_sha256",
+                            "The expected SHA-256 must contain 64 hexadecimal characters.",
+                        )
+                    })
+            })
+            .transpose()?;
+        Ok(Self {
+            destination,
+            sha256,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        self.destination.display_path()
+    }
+}
+
 pub async fn import_openai_file_before(
     config: &AppConfig,
     file: &OpenAiFileParam,
@@ -34,13 +74,25 @@ pub async fn import_openai_file_before(
     deadline: Instant,
     cancellation: &CancellationToken,
 ) -> ArtifactIngressResult<ImportReceipt> {
+    let target = ImportTarget::parse(destination, None)?;
     let client = ReqwestFileClient::new(&config.artifact_ingress)?;
+    import_parsed_openai_file_before(&client, config, file, target, deadline, cancellation).await
+}
+
+pub(crate) async fn import_parsed_openai_file_before(
+    client: &ReqwestFileClient,
+    config: &AppConfig,
+    file: &OpenAiFileParam,
+    target: ImportTarget,
+    deadline: Instant,
+    cancellation: &CancellationToken,
+) -> ArtifactIngressResult<ImportReceipt> {
     import_openai_file_with_client_before(
-        &client,
+        client,
         &config.artifact_ingress,
         &config.work_dir,
         file,
-        destination,
+        target,
         deadline,
         cancellation,
     )
@@ -68,7 +120,7 @@ pub(crate) async fn import_openai_file_with_client(
         ingress,
         work_dir,
         file,
-        destination,
+        ImportTarget::parse(destination, None)?,
         deadline,
         &CancellationToken::new(),
     )
@@ -80,11 +132,10 @@ async fn import_openai_file_with_client_before(
     ingress: &ArtifactIngressConfig,
     work_dir: &std::path::Path,
     file: &OpenAiFileParam,
-    destination: &str,
+    target: ImportTarget,
     deadline: Instant,
     cancellation: &CancellationToken,
 ) -> ArtifactIngressResult<ImportReceipt> {
-    let destination = ArtifactDestination::parse(destination)?;
     let mut opened = tokio::select! {
         biased;
         _ = cancellation.cancelled() => return Err(cancellation_error()),
@@ -98,7 +149,7 @@ async fn import_openai_file_with_client_before(
     );
     let mut pending = PendingWorkspaceFile::create_before(
         work_dir.to_path_buf(),
-        destination,
+        target.destination,
         deadline,
         cancellation,
     )
@@ -174,10 +225,16 @@ async fn import_openai_file_with_client_before(
         ));
     }
 
+    let hex = crate::util::hex_lower(hasher.finish().as_ref());
+    if target.sha256.is_some_and(|expected| expected != hex) {
+        return Err(ArtifactIngressError::new(
+            "file_sha256_mismatch",
+            "The downloaded file did not match the expected SHA-256.",
+        ));
+    }
     let path = pending
         .publish_before(written, deadline, cancellation)
         .await?;
-    let hex = crate::util::hex_lower(hasher.finish().as_ref());
     Ok(ImportReceipt {
         path,
         bytes: written,
@@ -340,6 +397,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expected_file_sha256_is_checked_before_publication() {
+        let root = tempfile::tempdir().unwrap();
+        let config = ArtifactIngressConfig::default();
+        let cancellation = CancellationToken::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reference = reference();
+        let mismatch =
+            ImportTarget::parse("checked.bin", Some(&serde_json::json!("0".repeat(64)))).unwrap();
+        let error = import_openai_file_with_client_before(
+            &client(vec![BodyStep::Chunk(b"hello world")], Some(11)),
+            &config,
+            root.path(),
+            &reference,
+            mismatch,
+            deadline,
+            &cancellation,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "file_sha256_mismatch");
+        assert!(!root.path().join("checked.bin").exists());
+        wait_for_partial_cleanup(root.path()).await;
+
+        let digest = "sha256:B94D27B9934D3E08A52E52D7DA7DABFAC484EFE37A5380EE9088F7ACE2EFCDE9";
+        let target = ImportTarget::parse("checked.bin", Some(&serde_json::json!(digest))).unwrap();
+        let receipt = import_openai_file_with_client_before(
+            &client(vec![BodyStep::Chunk(b"hello world")], Some(11)),
+            &config,
+            root.path(),
+            &reference,
+            target,
+            deadline,
+            &cancellation,
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt.sha256, digest.to_ascii_lowercase());
+        assert_eq!(
+            std::fs::read(root.path().join("checked.bin")).unwrap(),
+            b"hello world"
+        );
+    }
+
+    #[tokio::test]
     async fn streamed_oversize_removes_the_partial_and_final() {
         let root = tempfile::tempdir().unwrap();
         let client = client(vec![BodyStep::Chunk(b"1234"), BodyStep::Chunk(b"56")], None);
@@ -442,7 +543,7 @@ mod tests {
                 &config,
                 root.path(),
                 &reference,
-                "cancelled.bin",
+                ImportTarget::parse("cancelled.bin", None).unwrap(),
                 deadline,
                 &cancellation,
             ),

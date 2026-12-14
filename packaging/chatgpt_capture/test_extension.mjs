@@ -534,6 +534,53 @@ test("worker rejects wrong origin, nested frame and oversized wire payloads", as
   assert.equal(sent.at(-1).request.messages[0].text_b64,packed.text_b64);
 });
 
+test("worker sizes multi-message batches from each record's exact wire size", async (t) => {
+  let receive, validated = 0;
+  const sent = [];
+  const text = "a界".repeat(90_000);
+  const context = runtime({payloadUnits:text.length,bodyCharReads:0,importScripts(){},chrome:{
+    runtime:{id:"extension-id",onMessage:{addListener:fn=>{receive=fn;}},sendNativeMessage:async (_,request)=>{
+      sent.push(request);
+      return {ok:true};
+    }},
+    action:{onClicked:{addListener(){}}},tabs:{onUpdated:{addListener(){}}}
+  }});
+  vm.runInContext(`{
+    const charCodeAt = String.prototype.charCodeAt;
+    String.prototype.charCodeAt = function(index) {
+      if (this.length === payloadUnits) bodyCharReads++;
+      return charCodeAt.call(this,index);
+    };
+  }`,context);
+  const protocol = context.codexFreeCaptureProtocol;
+  context.codexFreeCaptureProtocol = {...protocol,validMessage(message){
+    validated++;
+    return protocol.validMessage(message);
+  }};
+  vm.runInContext(source("service-worker.js"),context);
+  const sender = {id:"extension-id",frameId:0,url,tab:{id:1,url}};
+  const record = (suffix, body) => ({message_id:id+"-"+suffix.repeat(64),role:"user",text:body});
+  const frame = messages => ({type:"capture",conversation:id,messages});
+  const messages = [record("a",text),record("b",text)];
+  const fixturesBytes = Buffer.byteLength(JSON.stringify({conversation:id,messages}));
+  assert.ok(fixturesBytes>512*1024&&fixturesBytes<=protocol.maxFrameBytes);
+  const submit = messages => new Promise(resolve=>assert.equal(receive(frame(messages),sender,resolve),true));
+  assert.equal(await submit(messages),true);
+  assert.deepEqual(sent[0].messages,messages);
+  t.diagnostic(`${context.bodyCharReads} scalar reads to admit the ${fixturesBytes}-byte batch`);
+  assert.ok(context.bodyCharReads<=2*text.length,"each record only needs its wire-size scan");
+
+  validated = 0;
+  assert.equal(receive(frame([...messages,record("c",text),record("d","unneeded tail")]),sender,()=>{}),undefined);
+  assert.equal(validated,3,"reject an overflowing prefix before validating later records");
+  assert.equal(receive(frame([record("a","a".repeat(512*1024+1)),record("b","small")]),sender,()=>{}),undefined);
+  assert.equal(sent.length,1);
+
+  const escaped = [record("a","\t".repeat(270_000)+"valid"),record("b","small")];
+  assert.equal(await submit(escaped),true,"escaping alone does not make a record large");
+  assert.deepEqual(sent[1].messages,escaped);
+});
+
 test("toolbar actions are confined to the selected tab and archive checks send only its identifier", async () => {
   let receive;
   let active = false;
@@ -1815,6 +1862,49 @@ test("durable capture stages eight batches and replays in order after worker res
   assert.equal(await new Promise((resolve) => afterRetirement.receive(direct, sender, resolve)), "retired");
 });
 
+test("cold recovery reads a solitary durable batch once and still validates it", async (t) => {
+  const key = "durableCapturePending";
+  const messages = [{message_id:id+"-"+"a".repeat(64),role:"assistant",text:"Durable replay fixture"}];
+  async function recover(mode) {
+    let reads = 0, revoked;
+    const delivered = [];
+    const stored = {rememberedConversations:[id],durableCaptureConversations:[id],
+      [key]:{conversation:id,sequence:1,messages:mode==="invalid"?[{...messages[0],extra:true}]:messages}};
+    const chrome = {
+      runtime:{id:"extension-id",onMessage:{addListener(){}},sendNativeMessage:async (_,request)=>{
+        delivered.push(request);
+        return {ok:true};
+      }},
+      storage:{local:{
+        getKeys:async()=>Object.keys(stored),
+        get:async selector=>{
+          const data=structuredClone(storedKeys(stored,selector));
+          if(selector===key&&++reads===1&&mode==="revoke")revoked({origins:["https://chatgpt.com/*"]});
+          return data;
+        },
+        remove:async name=>{delete stored[name];},setAccessLevel:async()=>{}
+      }},
+      permissions:{contains:async()=>true,onRemoved:{addListener(fn){revoked=fn;}}},
+      alarms:{get:async()=>true,clear:async()=>{},onAlarm:{addListener(){}}},
+      tabs:{onUpdated:{addListener(){}},query:async()=>[]},action:{onClicked:{addListener(){}}}
+    };
+    vm.runInContext(source("service-worker.js"),runtime({chrome,importScripts(){}}));
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(stored[key],undefined);
+    return {reads,delivered};
+  }
+  const first = await recover("valid");
+  t.diagnostic(`${first.reads} storage reads to replay one queued message after worker restart`);
+  assert.deepEqual(JSON.parse(JSON.stringify(first.delivered)),[{conversation:id,messages}]);
+  assert.equal(first.reads,1);
+  const malformed = await recover("invalid");
+  assert.equal(malformed.reads,1);
+  assert.deepEqual(malformed.delivered,[]);
+  const revoked = await recover("revoke");
+  assert.equal(revoked.reads,2,"an approval change invalidates the saved lookup");
+  assert.deepEqual(revoked.delivered,[]);
+});
+
 test("a stalled native import releases its port and retains the durable FIFO for retry", async () => {
   const state={rememberedConversations:[id],durableCaptureConversations:[id]};
   let receive,alarm,opened=0,disconnected=0,legacy=0;
@@ -2096,7 +2186,7 @@ test("collector waits for stable text, deduplicates copies and retains a failed 
   assert.equal(disconnects, beforeInvalidation + 1);
 });
 
-for(const rowCount of [81,321,641])test(`collector bounds each DOM slice and captures later rows without rescanning an acknowledged prefix (${rowCount} rows)`, async () => {
+for(const rowCount of [81,321,641])test(`collector bounds each DOM slice and captures later rows without rescanning an acknowledged prefix (${rowCount} rows)`, async (t) => {
   let receive, changed, scrolled, removedScroll=false;
   let reads = 0;
   let digests = 0;
@@ -2111,9 +2201,9 @@ for(const rowCount of [81,321,641])test(`collector bounds each DOM slice and cap
     role: "user",
     text: `Rendered fixture ${i}`
   }));
-  const root = {
-    contains: (node) => node === root || rows.includes(node),
-  };
+  const finalRow = rows.at(-1);
+  const innerScroller = {parentElement:finalRow, contains:node=>node===innerScroller||node===innerScroller.firstElementChild};
+  const root = {contains:node=>node===root||node===innerScroller||rows.includes(node)};
   const context = runtime({
     location: {href: url},
     performance: {now: () => now},
@@ -2138,9 +2228,10 @@ for(const rowCount of [81,321,641])test(`collector bounds each DOM slice and cap
         if(selector==="main"){rootChecks++;return root;}
         return null;
       },
-      createTreeWalker() {
+      createTreeWalker(scope) {
         let i = 0;
-        return {currentNode: root, nextNode() { return (this.currentNode = rows[i++]) ?? null; }};
+        const elements = scope === root ? rows : [innerScroller.firstElementChild];
+        return {currentNode:scope, nextNode(){return (this.currentNode=elements[i++])??null;}};
       },
     },
     chrome: {runtime: {
@@ -2157,7 +2248,10 @@ for(const rowCount of [81,321,641])test(`collector bounds each DOM slice and cap
   context.codexFreeCaptureProtocol = {
     ...protocol,
     validText(text) {validations++;return protocol.validText(text);},
+    containingMessage(node){return node===innerScroller?finalRow:null;},
+    messageMarker(node){return node===finalRow?{layout:"legacy",role:node.role,id:node.id}:null;},
     visibleMessage(row) {
+      if (row === innerScroller) return null;
       reads++;
       return row === rows[24] ? {limited: true} : {...row, element: row};
     }
@@ -2220,6 +2314,22 @@ for(const rowCount of [81,321,641])test(`collector bounds each DOM slice and cap
   if(rowCount<=512)assert.equal(digests,afterRescan+1,"changed text must receive a fresh digest");
   else assert.ok(digests>afterRescan,"changed text must receive a fresh digest even with a full cache");
   assert.equal(captures.at(-1)[0].text,"Edited rendered fixture");
+  const beforeInnerScroll = reads;
+  finalRow.text = "Edited after a scroll inside one message";
+  scrolled({target:innerScroller});
+  for(let i=0;timers.length&&i<100;i++)await step();
+  assert.equal(captures.at(-1)[0].text,finalRow.text);
+  t.diagnostic(`inner scroll caused ${reads-beforeInnerScroll} rendered reads across ${rowCount} rows`);
+  assert.equal(reads-beforeInnerScroll,2,"an inner scroll needs only the owner's two observations");
+
+  const nested = {id:"00000000-0000-4000-a000-000000001000",role:"assistant",text:"Nested row revealed inside the scroller"};
+  rows.push(nested);
+  innerScroller.firstElementChild = nested;
+  innerScroller.querySelector = selector => selector===protocol.messageSelector?nested:null;
+  scrolled({target:innerScroller});
+  for(let i=0;timers.length&&i<100;i++)await step();
+  assert.equal(captures.at(-1)[0].text,nested.text,"an independent nested row remains eligible");
+
   const beforeInvalid=captures.length;
   rows[0].text="Invalid\0edit";
   scrolled({target:root});
@@ -2631,6 +2741,47 @@ test("a mounted or edited virtual row is collected without revisiting its loaded
   rows[rows.length - 1] = {...recycled};
   await drain();
   assert.equal(captures.at(-1).text, recycled.text);
+
+  const displaced = {...mounted, id: "10000000-0000-4000-a000-000000000399", text: "Rendered remount beyond a parked clone"};
+  rows.push(displaced);
+  changed([{type:"childList",target:root,addedNodes:[displaced]}]);
+  await step();
+  assert.equal(timers[0].delay,1500);
+  const mask = {wrapper:true, masked:true, nodeType:1};
+  const parked = {...displaced, text:"Hidden parked copy", parentElement:mask,
+    closest:selector=>selector.includes("[hidden]")?mask:null};
+  const separators = Array.from({length:40}, ()=>({wrapper:true,nodeType:1}));
+  const visible = {...displaced};
+  rows.splice(rows.length-1,1,mask,parked,...separators,visible);
+  const query = root.querySelector;
+  let lookups = 0, nearby = 0;
+  root.querySelector = selector => {
+    if (!selector.includes(displaced.id)) return query(selector);
+    lookups++;
+    if (!selector.startsWith("[data-message-author-role=")) return null;
+    return selector.includes(":not(") ? visible : parked;
+  };
+  root.ownerDocument = {createTreeWalker:()=>({root,currentNode:root,
+    nextSibling(){
+      this.currentNode = separators[0];
+      nearby++;
+      return this.currentNode;
+    },
+    nextNode(){
+      this.currentNode = rows[rows.indexOf(this.currentNode)+1];
+      nearby++;
+      return this.currentNode;
+    }
+  })};
+  const remountFrom = captures.length;
+  await drain();
+  t.diagnostic(`parked clone recovery used ${lookups} targeted lookups and ${nearby} nearby visits`);
+  assert.deepEqual(captures.slice(remountFrom).map(({text})=>text),[displaced.text]);
+  assert.equal(lookups,2);
+  assert.equal(nearby,0);
+  assert.deepEqual(coverageReports,[false],"a confirmed remount leaves no coverage gap");
+  root.querySelector = query;
+  delete root.ownerDocument;
 
   const disappeared={...mounted,id:"10000000-0000-4000-a000-000000000270",text:"Unconfirmed virtual row"};
   rows.push(disappeared);

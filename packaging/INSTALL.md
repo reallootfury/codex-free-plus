@@ -79,7 +79,15 @@ explicit browser actions. Do not restart a running bridge to test setup.
 `packaging/workspace_sync.py` exchanges selected source files and explicit
 artifacts over the existing authenticated command connections. It adds no
 listener, background process or dependency. Each call takes an action and
-one JSON object. Use one writer per destination and quiesce external editors
+one JSON object, limited to 128 KiB. Pass small requests as a positional argument
+or use `-` to read UTF-8 JSON from stdin. For example,
+`python -B packaging/workspace_sync.py append -` reads one object through EOF
+and avoids shell argument limits for binary frames.
+For a connector that provides a file-writing tool and a command argument array,
+write the JSON into a new file under `target/workspace-sync/requests/` and pass
+`@target/workspace-sync/requests/example.json` as the payload argument. This
+also keeps large frame data out of the command line.
+Use one writer per destination and quiesce external editors
 for replacements. Do not transfer secrets, live SQLite files or browser
 profiles. The source allowlist and heuristic secret checks are defense in
 depth, not a general secret scanner or a hostile filesystem sandbox.
@@ -90,24 +98,35 @@ depth, not a general secret scanner or a hostile filesystem sandbox.
    baseline and explicit review, not merely the current destination hash.
 2. Form a payload with `path`, `sha256` and `size` from the source
    manifest. Call `prepare` at the source to freeze and verify its bytes.
-3. Call `progress` at the destination. Until that returned offset reaches
-   size, call source `chunk` with the payload plus `offset`; pass the
-   resulting JSON object as `frame` to destination `append` with the
-   original payload. Use the returned offset for the next chunk. The same
-   frame may be replayed if its overlap matches. Do not print binary frame
-   data into the chat; relay it directly between tool calls.
+3. Call `progress` at the destination. Until its offset reaches the size,
+   call `chunks` at the source with the payload and `offset`. Put its returned
+   array in `frames` and call `append-batch` at the destination with the same
+   payload. Use the returned offset for the next batch. The receiver validates
+   each frame and any replayed prefix before writing the new bytes. Use an
+   explicit `limit` of 1–8, or pair `maxReplyBytes` between 12 and 96 KiB with
+   a `limit` up to 64 to pack more compressible frames into the JSON budget.
+   Both endpoints need the updated helper for batches larger than eight.
+   Leave space for the connector's
+   response envelope. Relay frames
+   directly between tools, using stdin or a request file for larger requests. Older checkouts
+   can still use `chunk` and `append` with one `frame` at a time.
 4. Call destination `finish` with the payload and, only for an approved
    update, `expected` equal to the verified baseline hash. Check the
    destination manifest against the source hash. Once every intended
    destination is verified, call `release` at the source to remove the
    frozen snapshot. No source or destination user files are deleted.
 
-Source files are limited to 4 MiB; explicit artifacts under
-`target/workspace-sync/artifacts/` to 64 MiB. Individual chunks are
-8 KiB before compression, chosen to fit bounded MCP responses and Windows
-command arguments. This is a coordinator-mediated exchange, not a direct
-peer network transport or background sync daemon. Large incompressible
-files can be slow; build platform binaries locally whenever possible.
+After a lost completion reply, use `progress` again. It recognizes an
+already published matching file by size and whole-file SHA-256, so a retry
+can confirm completion without retransmitting the artifact.
+
+Source files are limited to 4 MiB, and explicit artifacts under
+`target/workspace-sync/artifacts/` to 64 MiB. Place a BrowserGPT file already
+saved to a source workspace under that artifact directory before relaying it.
+Every frame contains up to 8 KiB before compression. The larger batches are
+opt-in and cap decoded bytes at 512 KiB. The destination synchronizes the
+new bytes once per batch.
+The coordinator relays the frames through the two existing MCP connections.
 There is no automatic propagation of deletions, executable permissions,
 or private conversation archives.
 

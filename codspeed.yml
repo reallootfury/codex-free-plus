@@ -6,12 +6,24 @@ options:
   warmup-time: "1s"
   max-time: "5s"
 benchmarks:
+  - name: workspace-file-relay
+    exec: python3 -B packaging/bench_workspace_sync.py
+  - name: workspace-relay-bounded
+    exec: python3 -B packaging/bench_workspace_sync.py --reply-bytes 12288
+  - name: workspace-relay-compressible
+    exec: python3 -B packaging/bench_workspace_sync.py --compressible --reply-bytes 24576 --batch-limit 64
+  - name: workspace-relay-ack-retry
+    exec: python3 -B packaging/bench_workspace_sync.py --retry
   - name: mcp-catalog-sparse
     exec: python3 -B packaging/bench_mcp_catalog.py --binary target/release/codex-free
   - name: mcp-catalog-substring
     exec: python3 -B packaging/bench_mcp_catalog.py --binary target/release/codex-free --mode substring
   - name: mcp-catalog-common
     exec: python3 -B packaging/bench_mcp_catalog.py --binary target/release/codex-free --mode common
+  - name: mcp-catalog-source-metadata
+    exec: python3 -B packaging/bench_mcp_catalog.py --binary target/release/codex-free --rich-source --mode common --searches 16
+  - name: mcp-catalog-source-filter
+    exec: python3 -B packaging/bench_mcp_catalog.py --binary target/release/codex-free --rich-source --sources 8 --tools 16 --searches 0 --source-searches 128
   - name: mcp-upstream-startup
     exec: python3 -B packaging/bench_mcp_catalog.py --binary target/release/codex-free --sources 8 --tools 16 --searches 1 --startup-delay-ms 120
   - name: mcp-upstream-startup-skewed
