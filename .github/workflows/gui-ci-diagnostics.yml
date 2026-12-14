@@ -1,0 +1,33 @@
+name: Tk GUI diagnostics
+on:
+  push:
+    branches: [fix/native-ci-gui-diagnostics]
+permissions:
+  contents: read
+jobs:
+  tk:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Run the first two GUI tests in one process
+        continue-on-error: true
+        working-directory: packaging
+        run: |
+          python -u -B -c 'import faulthandler, sys, unittest; faulthandler.dump_traceback_later(35, exit=True); unittest.main(module=None, argv=["", "-v", *sys.argv[1:]])' \
+            test_control_panel.PreferenceTests.test_actual_gui_close_and_reopen \
+            test_control_panel.PreferenceTests.test_gui_discovers_connection_and_saves_tunnel_reference
+      - name: Run the stalled test in a fresh process
+        working-directory: packaging
+        run: |
+          python -u -B -c 'import faulthandler, sys, unittest; faulthandler.dump_traceback_later(35, exit=True); unittest.main(module=None, argv=["", "-v", *sys.argv[1:]])' \
+            test_control_panel.PreferenceTests.test_gui_discovers_connection_and_saves_tunnel_reference
