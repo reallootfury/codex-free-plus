@@ -19,15 +19,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Run the first two GUI tests in one process
-        continue-on-error: true
+      - name: Run the complete portable Python suite with isolated Tk fixtures
         working-directory: packaging
-        run: |
-          python -u -B -c 'import faulthandler, sys, unittest; faulthandler.dump_traceback_later(35, exit=True); unittest.main(module=None, argv=["", "-v", *sys.argv[1:]])' \
-            test_control_panel.PreferenceTests.test_actual_gui_close_and_reopen \
-            test_control_panel.PreferenceTests.test_gui_discovers_connection_and_saves_tunnel_reference
-      - name: Run the stalled test in a fresh process
-        working-directory: packaging
-        run: |
-          python -u -B -c 'import faulthandler, sys, unittest; faulthandler.dump_traceback_later(35, exit=True); unittest.main(module=None, argv=["", "-v", *sys.argv[1:]])' \
-            test_control_panel.PreferenceTests.test_gui_discovers_connection_and_saves_tunnel_reference
+        run: python -u -B -m unittest -v test_control_panel test_managed_bridge test_workspace_sync test_development_tools test_desktop_style test_package_windows_installer test_package_unix_installer test_retire_macos_preview test_bench_measure
