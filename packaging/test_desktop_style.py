@@ -116,7 +116,7 @@ class MappedDesktopTests(unittest.TestCase):
     def test_native_states_layout_and_reused_images(self):
         try:
             import tkinter as tk
-            from tkinter import ttk
+            from tkinter import font, ttk
         except ImportError as exc:
             self.skipTest(f"Tk runtime unavailable: {exc}")
         gc.collect()
@@ -204,14 +204,36 @@ class MappedDesktopTests(unittest.TestCase):
                 self.assertTrue(ui["stop_button"].instate(["disabled"]))
                 self.assertTrue(ui["restart_button"].instate(["disabled"]))
                 self.assertFalse(ui["start_button"].instate(["disabled"]))
-                style=ttk.Style(root)
-                style.configure("Title.TLabel",font=("TkDefaultFont",36,"bold"))
-                style.configure(".",font=("TkDefaultFont",16))
+                style = ttk.Style(root)
+                title_font = style.lookup("Title.TLabel", "font")
+                body_font = style.lookup(".", "font")
+                family = font.nametofont("TkDefaultFont", root=root).actual("family")
+                style.configure("Title.TLabel", font=(family, 36, "bold"))
+                style.configure(".", font=(family, 16))
                 ui["select_page"]("Performance")
                 root.update()
-                page=ui["pages"]["Performance"]
-                self.assertGreaterEqual(page.winfo_width(),page.winfo_reqwidth())
-                self.assertTrue(ui["horizontal_scroll"].winfo_manager())
+                page = ui["pages"]["Performance"]
+                horizontal = ui["horizontal_scroll"]
+                self.assertGreaterEqual(page.winfo_width(), page.winfo_reqwidth())
+                self.assertEqual(bool(horizontal.winfo_manager()), ui["page_host"].winfo_width() > canvas.winfo_width())
+                style.configure("Title.TLabel", font=title_font)
+                style.configure(".", font=body_font)
+                root.update()
+                regular_width = page.winfo_width()
+                regular_scroll = bool(horizontal.winfo_manager())
+                original_minimum = page.columnconfigure(0)["minsize"]
+                # Make the current page wider without resizing the root or
+                # remapping the page, then make sure the extent contracts too.
+                page.columnconfigure(0, minsize=max(regular_width, canvas.winfo_width()) + 64)
+                root.update()
+                self.assertGreaterEqual(page.winfo_width(), page.winfo_reqwidth())
+                self.assertGreater(page.winfo_width(), regular_width)
+                self.assertTrue(horizontal.winfo_manager())
+                self.assertLess(canvas.xview()[1], 1)
+                page.columnconfigure(0, minsize=original_minimum)
+                root.update()
+                self.assertEqual(page.winfo_width(), regular_width)
+                self.assertEqual(bool(horizontal.winfo_manager()), regular_scroll)
             finally:
                 root.destroy()
         gc.collect()
