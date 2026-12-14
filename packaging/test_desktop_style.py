@@ -189,10 +189,18 @@ class MappedDesktopTests(unittest.TestCase):
                 root.update()
                 self.assertGreater(canvas.yview()[0],0)
                 canvas.yview_moveto(0)
+                # Native font metrics can put the same Settings control inside
+                # the viewport. Give it a known offscreen position for focus.
+                focus_target = ui["command_button"]
+                focus_target.master.grid_configure(pady=(canvas.winfo_height(), 0))
                 root.update()
-                ui["command_button"].event_generate("<FocusIn>")
+                viewport_bottom = canvas.winfo_rooty() + canvas.winfo_height()
+                self.assertGreaterEqual(focus_target.winfo_rooty(), viewport_bottom)
+                focus_target.event_generate("<FocusIn>")
                 root.update()
-                self.assertGreater(canvas.yview()[0],0)
+                self.assertGreater(canvas.yview()[0], 0)
+                self.assertGreaterEqual(focus_target.winfo_rooty(), canvas.winfo_rooty())
+                self.assertLessEqual(focus_target.winfo_rooty() + focus_target.winfo_height(), viewport_bottom)
                 self.assertTrue(ui["stop_button"].instate(["disabled"]))
                 self.assertTrue(ui["restart_button"].instate(["disabled"]))
                 self.assertFalse(ui["start_button"].instate(["disabled"]))
