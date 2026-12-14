@@ -154,6 +154,7 @@ impl Drop for HeldLock {
         let _ = self.0.unlock();
     }
 }
+const JOURNAL_BUSY: &str = "Journal busy; retry with the SAME recovery key";
 fn gate_lock(file: File, shared: bool) -> Result<HeldLock, String> {
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
@@ -168,7 +169,7 @@ fn gate_lock(file: File, shared: bool) -> Result<HeldLock, String> {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(std::fs::TryLockError::WouldBlock) => {
-                return Err("Journal busy; retry with the SAME recovery key".into());
+                return Err(JOURNAL_BUSY.into());
             }
             Err(e) => return Err(e.to_string()),
         }
@@ -841,25 +842,42 @@ mod tests {
         cfg.memory.dir = Some(dir.path().join("state").to_string_lossy().into_owned());
         cfg.performance.command_journal = true;
         let key = "0123456789abcdef0123456789abcdef";
-        let barrier = std::sync::Barrier::new(8);
-        let count = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..8)
+        let workers = 8;
+        let barrier = std::sync::Barrier::new(workers);
+        let (reserved, existing) = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
                 .map(|_| {
                     scope.spawn(|| {
                         barrier.wait();
-                        matches!(
-                            Journal::admit(&cfg, key, "same").unwrap(),
-                            Admission::New(_)
-                        )
+                        // A durable receipt can outlast the short gate wait on
+                        // a busy native Windows runner. Retry the documented
+                        // busy result with the exact same key and fingerprint.
+                        let deadline = Instant::now() + Duration::from_secs(15);
+                        loop {
+                            match Journal::admit(&cfg, key, "same") {
+                                Err(error) if error == JOURNAL_BUSY && Instant::now() < deadline => {
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                                outcome => return outcome,
+                            }
+                        }
                     })
                 })
                 .collect();
-            handles
-                .into_iter()
-                .map(|h| usize::from(h.join().unwrap()))
-                .sum::<usize>()
+            let (mut reserved, mut existing) = (0, 0);
+            for handle in handles {
+                match handle.join().unwrap().expect("same-key admission failed") {
+                    Admission::New(_) => reserved += 1,
+                    Admission::Existing(record) => {
+                        assert_eq!(record.phase, "admitted");
+                        existing += 1;
+                    }
+                }
+            }
+            (reserved, existing)
         });
-        assert_eq!(count, 1);
+        assert_eq!(reserved, 1);
+        assert_eq!(existing, workers - 1);
     }
     #[test]
     fn admission_duplicate_quota_and_raw_recovery() {
