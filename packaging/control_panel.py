@@ -676,29 +676,31 @@ def build_panel(root, preferences_path=None):
     horizontal_scroll.grid_remove()
     page_canvas.configure(yscrollcommand=lambda a,b:set_scrollbar(page_scroll,a,b),
                           xscrollcommand=lambda a,b:set_scrollbar(horizontal_scroll,a,b))
-    page_host = ttk.Frame(page_canvas, style="Canvas.TFrame", padding=PAGE_INSET)
-    page_host.columnconfigure(0, weight=1)
+    page_host = ttk.Frame(page_canvas, style="Canvas.TFrame")
+    # Keep the canvas item at its natural width. Pinning it prevents Tk from
+    # resizing the window when a child's requested width grows in place.
     page_window = page_canvas.create_window(0, 0, anchor="nw", window=page_host)
-    last_view_width = None
+    last_viewport_width = None
     last_view_bounds = None
     def fit_view():
-        nonlocal layout_timer, last_view_width, last_view_bounds
+        nonlocal layout_timer, last_viewport_width, last_view_bounds
         layout_timer = None
         available = page_canvas.winfo_width()
         if available <= 1:
             return
-        desired = max(available, page_host.winfo_reqwidth())
-        if last_view_width != desired:
-            page_canvas.itemconfigure(page_window, width=desired)
-            last_view_width = desired
+        if last_viewport_width != available:
+            page_host.columnconfigure(0, minsize=available)
+            last_viewport_width = available
+        bounds = page_canvas.bbox(page_window)
+        if not bounds:
+            return
         # Rare high-DPI fallback. Normal window sizes use vertical scroll only.
-        if desired > available:
+        if bounds[2] - bounds[0] > available:
             if not horizontal_scroll.winfo_manager():
                 horizontal_scroll.grid()
         elif horizontal_scroll.winfo_manager():
             horizontal_scroll.grid_remove()
-        bounds = page_canvas.bbox(page_window)
-        if bounds and bounds != last_view_bounds:
+        if bounds != last_view_bounds:
             page_canvas.configure(scrollregion=bounds)
             last_view_bounds = bounds
     def schedule_fit(_event=None):
@@ -770,7 +772,7 @@ def build_panel(root, preferences_path=None):
             pages[shown_page].grid_remove()
             nav[shown_page].configure(style="Nav.TButton")
             nav[shown_page].configure(image=design.icon(shown_page,"nav"))
-        pages[name].grid(row=0, column=0, sticky="ew")
+        pages[name].grid(row=0, column=0, sticky="ew", padx=PAGE_INSET, pady=PAGE_INSET)
         nav[name].configure(style="Selected.Nav.TButton")
         nav[name].configure(image=design.icon(name,"selected"))
         shown_page = name
