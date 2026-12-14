@@ -73,6 +73,8 @@ jobs:
             tools/arch-check -> ../../target/arch-check
           cache-bin: "false"
           cache-workspace-crates: "false"
+          # Later GUI or installer failures need not discard compiled dependencies.
+          cache-on-failure: "true"
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Unit and integration tests with mandatory native asynchronous I/O
         env:
@@ -166,10 +168,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Packaged executable failed --version' }
           $project = New-Item -ItemType Directory -Path (Join-Path $scratch 'workspace')
           $config = Join-Path $scratch 'smoke.json'
-          '{}' | Set-Content -LiteralPath $config -Encoding ascii
+          '{"codexMcp":{"enabled":false}}' | Set-Content -LiteralPath $config -Encoding ascii
           $report = & $binary --work-dir $project.FullName --config $config --check-config
           if ($LASTEXITCODE -ne 0) { throw 'Packaged executable failed its configuration check' }
-          if (-not (($report -join "`n") | ConvertFrom-Json).valid) { throw 'Configuration report was invalid' }
+          # The CLI writes configuration diagnostics before the one-line report.
+          $result = $report | Select-Object -Last 1 | ConvertFrom-Json
+          if ($result.valid -ne $true) { throw 'Configuration report was invalid' }
       - name: Build and verify native Unix installer
         if: runner.os != 'Windows'
         run: python -B packaging/package_unix_installer.py
