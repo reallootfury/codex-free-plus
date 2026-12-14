@@ -2,7 +2,9 @@ import unittest
 import os
 import shlex
 import json
+from functools import wraps
 from pathlib import Path
+import subprocess
 import tempfile
 import sys
 import time
@@ -335,6 +337,42 @@ class ControlPanelTests(unittest.TestCase):
                 capture_registration_args(panel, "bin", "project", "cfg", "edge", "bad", True)
 
 
+def fresh_aqua_interpreter(method):
+    """Run each real Tk fixture in its own macOS process."""
+    @wraps(method)
+    def run(self):
+        case = f"test_control_panel.{type(self).__name__}.{method.__name__}"
+        marker = "CODEX_FREE_TEST_AQUA_CASE"
+        if sys.platform != "darwin" or os.environ.get(marker) == case:
+            return method(self)
+        # Aqua's native event queue can wedge Tk.update() when another test
+        # has already created and destroyed its Tk roots in this process.
+        runner = """
+import faulthandler
+import sys
+import unittest
+
+faulthandler.dump_traceback_later(55, exit=True)
+suite = unittest.defaultTestLoader.loadTestsFromName(sys.argv[1])
+result = unittest.TextTestRunner(verbosity=2).run(suite)
+if not result.wasSuccessful() or result.testsRun != 1:
+    sys.exit(1)
+if result.skipped:
+    print(result.skipped[0][1])
+    sys.exit(77)
+"""
+        child = subprocess.run([sys.executable, "-B", "-c", runner, case],
+                               cwd=Path(__file__).resolve().parent,
+                               env={**os.environ, marker: case}, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               encoding="utf-8", errors="replace", timeout=60)
+        if child.returncode == 77:
+            self.skipTest(child.stdout.rstrip().splitlines()[-1])
+        self.assertEqual(child.returncode, 0, child.stdout)
+
+    return run
+
+
 class PreferenceTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -398,6 +436,7 @@ class PreferenceTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), raw)
         self.assertEqual(list(self.path.parent.iterdir()), [self.path])
 
+    @fresh_aqua_interpreter
     def test_actual_gui_close_and_reopen(self):
         try:
             import tkinter as tk
@@ -531,6 +570,7 @@ class PreferenceTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    @fresh_aqua_interpreter
     def test_gui_manages_real_fixture_and_reviews_command_access(self):
         # Retire any previous Tk fixture cycles on this thread, not a new
         # subprocess worker's allocation-triggered GC.
@@ -797,6 +837,7 @@ class PreferenceTests(unittest.TestCase):
                 child.wait(timeout=5)
             root.destroy()
 
+    @fresh_aqua_interpreter
     def test_gui_inspects_roblox_and_clears_stale_profile_results(self):
         gc.collect()
         try:
@@ -855,6 +896,7 @@ class PreferenceTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    @fresh_aqua_interpreter
     def test_gui_mcp_editor_load_review_save_and_refresh(self):
         gc.collect()
         try:
@@ -911,6 +953,7 @@ class PreferenceTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    @fresh_aqua_interpreter
     def test_gui_discovers_connection_and_saves_tunnel_reference(self):
         gc.collect()
         try:
@@ -1049,6 +1092,7 @@ class PreferenceTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    @fresh_aqua_interpreter
     def test_gui_loads_and_controls_two_owned_profiles(self):
         gc.collect()
         try:
