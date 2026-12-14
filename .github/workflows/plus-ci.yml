@@ -81,6 +81,8 @@ jobs:
           CODEX_FREE_REQUIRE_NATIVE_IO: "1"
         run: cargo test --locked --target-dir target/cargo-ci -j 4
       - name: Optional native Git compatibility
+        env:
+          GIT_PAGER: "cat"
         run: cargo test --locked --features native-git --target-dir target/cargo-ci -j 4
       - name: Architecture accounting parity
         run: cargo test --release --locked --manifest-path tools/arch-check/Cargo.toml --target-dir target/arch-check --lib
@@ -103,6 +105,8 @@ jobs:
       - name: Portable Python regression tests
         timeout-minutes: 5
         working-directory: packaging
+        env:
+          CODEX_FREE_WORKSPACE_SYNC_TEST_BINARY: ${{ github.workspace }}/${{ steps.release_executable.outputs.path }}
         run: python -B -m unittest -v test_control_panel test_managed_bridge test_workspace_sync test_development_tools test_desktop_style test_package_windows_installer test_package_unix_installer test_retire_macos_preview test_bench_measure
       - name: Browser native messaging integration
         if: runner.os != 'Windows'
@@ -139,7 +143,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target/performance-smoke
-          workloads=(mcp-catalog-sparse mcp-catalog-substring mcp-catalog-common
+          workloads=(mcp-catalog-sparse mcp-catalog-substring mcp-catalog-common mcp-catalog-source-metadata mcp-catalog-source-filter
                      mcp-upstream-startup mcp-upstream-startup-skewed mcp-deferred-catalog-first-use)
           for workload in "${workloads[@]}"; do
             python -B packaging/bench_measure.py "$workload" --binary "$RELEASE_BINARY" --trials 1 --warmups 0 \

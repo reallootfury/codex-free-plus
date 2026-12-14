@@ -485,10 +485,22 @@ fn canonical_project_root(path: &Path) -> Result<PathBuf, String> {
 fn clearly_outside_git_worktree(root: &Path) -> bool {
     // Environment overrides can change Git discovery, configuration and
     // worktree selection. Never use the hint in their presence.
-    if std::env::vars_os().any(|(name, _)| name.as_encoded_bytes().starts_with(b"GIT_")) {
+    if git_environment_may_override_repository() {
         return false;
     }
     no_git_markers(root)
+}
+
+#[cfg(any(unix, feature = "native-git"))]
+fn git_environment_may_override_repository() -> bool {
+    std::env::vars_os().any(|(name, _)| git_variable_may_override_repository(name.as_encoded_bytes()))
+}
+
+#[cfg(any(unix, feature = "native-git"))]
+fn git_variable_may_override_repository(name: &[u8]) -> bool {
+    // The bridge sets its own pager for Git commands. An inherited pager
+    // cannot change repository discovery or the objects behind a ref.
+    name.starts_with(b"GIT_") && name != b"GIT_PAGER"
 }
 
 #[cfg(unix)]
@@ -504,6 +516,15 @@ fn no_git_markers(root: &Path) -> bool {
 #[cfg(all(test, unix))]
 mod discovery_hint_tests {
     use super::*;
+    #[test]
+    fn pager_does_not_disable_safe_repository_checks() {
+        assert!(!git_variable_may_override_repository(b"GIT_PAGER"));
+        assert!(!git_variable_may_override_repository(b"PATH"));
+        for name in [b"GIT_DIR".as_slice(), b"GIT_CONFIG_COUNT", b"GIT_OBJECT_DIRECTORY", b"GIT_WORK_TREE"] {
+            assert!(git_variable_may_override_repository(name));
+        }
+    }
+
     #[test]
     fn newly_created_ancestor_markers_disable_negative_hint() {
         let dir = tempfile::tempdir().unwrap();
@@ -714,7 +735,7 @@ fn parse_existing_pair(output: &[u8]) -> Option<CheckpointPair> {
 fn native_existing_pair(root: &Path, refs: &CheckpointRefs) -> Option<CheckpointPair> {
     // Be conservative about discovery overrides and unusual object stores.
     // Native success only recognizes ordinary direct commit references.
-    if std::env::vars_os().any(|(k,_)|k.as_encoded_bytes().starts_with(b"GIT_")) {return None;}
+    if git_environment_may_override_repository() {return None;}
     let git_dir=root.join(".git");
     if !std::fs::symlink_metadata(&git_dir).ok()?.is_dir() {return None;}
     for name in ["commondir","objects/info/alternates","objects/info/http-alternates","refs/replace"] {

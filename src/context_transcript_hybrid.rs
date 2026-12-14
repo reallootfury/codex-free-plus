@@ -20,6 +20,12 @@ fn label_lexical(row: &mut Value, supported: bool) {
     }
 }
 
+fn contains_whole_term(folded: &str, term: &str) -> bool {
+    folded.match_indices(term).any(|(start, text)| {
+        transcript_rank::anchor_boundary(folded, start, start + text.len())
+    })
+}
+
 pub(super) fn complete_literal_page(rows: &[Value], terms: &[String], limit: usize, distinct: bool) -> bool {
     let Some(page) = rows.get(..limit) else { return false; };
     let mut conversations = BTreeSet::new();
@@ -33,9 +39,7 @@ pub(super) fn complete_literal_page(rows: &[Value], terms: &[String], limit: usi
         }
         let Some(excerpt) = row["excerpt"].as_str() else { return false; };
         let folded = excerpt.to_lowercase();
-        terms.iter().all(|term| folded.match_indices(term.as_str()).any(|(start, text)| {
-            transcript_rank::anchor_boundary(&folded, start, start + text.len())
-        }))
+        terms.iter().all(|term| contains_whole_term(&folded, term))
     })
 }
 
@@ -54,10 +58,35 @@ struct Candidate {
 fn excerpt_coverage(row:&Value,terms:&[String])->usize{
     let Some(excerpt)=row["excerpt"].as_str() else{return 0;};
     let folded=transcript_rank::fold_excerpt(excerpt,excerpt.is_ascii());
-    terms.iter().filter(|term|folded.match_indices(term.as_str()).any(|(start,text)|{
-        transcript_rank::anchor_boundary(&folded,start,start+text.len())
-    })).count()
+    terms.iter().filter(|term|contains_whole_term(&folded,term)).count()
 }
+
+fn lexical_phrase_candidate(goal: &str, terms: &[String], ranked: &[(Value, u8)]) -> Option<usize> {
+    let mut eligible = ranked.iter().enumerate().filter(|(_, (row, _))| {
+        row["role"] == "assistant" && row["browser_revision_order_unverified"] != true
+            && row["matched_terms"].as_u64().is_some_and(|n| n >= 3)
+    }).peekable();
+    eligible.peek()?;
+    let goal = transcript_rank::fold_excerpt(goal, goal.is_ascii());
+    let words = goal.split_whitespace();
+    let is_term = |word: &str| terms.binary_search_by(|term| term.as_str().cmp(word)).is_ok();
+    let phrases: BTreeSet<_> = words.clone().zip(words.skip(1)).filter_map(|(left, right)| {
+        // Permit punctuation around a whole phrase, while punctuation
+        // between the two words breaks adjacency.
+        let left = left.trim_start_matches(|c: char| !c.is_alphanumeric());
+        let right = right.trim_end_matches(|c: char| !c.is_alphanumeric());
+        (left != right && is_term(left) && is_term(right)).then(|| format!("{left} {right}"))
+    }).collect();
+    if phrases.is_empty() { return None; }
+    eligible.find_map(|(index, (row, _))| {
+        let excerpt = row["excerpt"].as_str()?;
+        let folded = transcript_rank::fold_excerpt(excerpt, excerpt.is_ascii());
+        (phrases.iter().any(|phrase| contains_whole_term(&folded, phrase))
+            && terms.iter().filter(|term| contains_whole_term(&folded, term)).take(3).count() == 3)
+            .then_some(index)
+    })
+}
+
 fn fuse(semantic:Vec<Value>,terminology:Vec<Value>,lexical:Vec<Value>,required:u64,terms:&[String])->Vec<(Value,u8)>{
     let mut candidates=BTreeMap::<(String,String),Candidate>::new();
     for (lane,rows) in [semantic,terminology,lexical].into_iter().enumerate(){
@@ -190,7 +219,9 @@ pub(crate) fn recall(cfg:&AppConfig,args:&Value)->R<(String,bool)>{
     let strong=lexical.first().is_some_and(|row|anchored||lexical_supported(row, required));
     let mut report=json!({"scope":"hybrid","search_terms":terms,"semantic_status":"not_needed",
         "evidence_status":"retrieved_candidates_not_verified_answers"});
-    if parsed["stem_status"]=="unavailable"{report["stem_status"]=json!("unavailable");}
+    if matches!(parsed["stem_status"].as_str(),Some("unavailable"|"pending_updates")){
+        report["stem_status"]=parsed["stem_status"].clone();
+    }
     // An exact assistant excerpt must support every term on the requested
     // page before avoiding the full semantic scan. A distinct source per
     // slot protects cross-chat recall from one repetitive conversation.
@@ -245,13 +276,13 @@ pub(crate) fn recall(cfg:&AppConfig,args:&Value)->R<(String,bool)>{
         report["ranking"]=json!("reciprocal_rank_fusion");
     }
     let ranked = ranked.unwrap_or_else(|| {
-        let mut seen = terminology.iter().map(identity).collect::<BTreeSet<_>>();
+        // Mixed lanes were fused above. Each remaining lane already has
+        // unique transcript IDs, so there is no overlap to deduplicate.
         let mut ranked: Vec<_> = terminology.into_iter().map(|row| (row, 1)).collect();
-        ranked.extend(lexical.into_iter().filter_map(|mut row| {
-            if !seen.insert(identity(&row)) { return None; }
+        ranked.extend(lexical.into_iter().map(|mut row| {
             let supported=anchored||lexical_supported(&row, required);
-            label_lexical(&mut row, supported);
-            Some((row, u8::from(supported)))
+            if supported { label_lexical(&mut row, true); }
+            (row, u8::from(supported))
         }));
         ranked
     });
@@ -261,7 +292,20 @@ pub(crate) fn recall(cfg:&AppConfig,args:&Value)->R<(String,bool)>{
     // available for exploratory one-term matches.
     let mut ranked=ranked;
     let before=ranked.len();
-    ranked.retain(|(_,support)|*support>0);
+    // When question wording obscures a literal answer, an intact query
+    // phrase plus a third whole term can preserve one inspectable lead.
+    // Existing evidence and exact-identifier behavior take priority.
+    let phrase = if !anchored && ranked.iter().all(|(_, support)| *support == 0) {
+        lexical_phrase_candidate(goal, &terms, &ranked)
+    } else { None };
+    if let Some(index) = phrase {
+        let (mut row, _) = ranked.swap_remove(index);
+        row["match_kind"] = json!("lexical_phrase");
+        ranked.clear();
+        ranked.push((row, 1));
+    } else {
+        ranked.retain(|(_,support)|*support>0);
+    }
     report["weak_candidates_omitted"]=json!(before-ranked.len());
     let mut rows = order_evidence(ranked, diversify);
     let mut clipped=lexical_clipped||semantic_clipped||rows.len()>limit as usize;
@@ -280,6 +324,47 @@ pub(crate) fn recall(cfg:&AppConfig,args:&Value)->R<(String,bool)>{
 mod tests{
     use super::*;
     fn item(id:&str,terms:u64)->Value{json!({"conversation":"test","message_id":id,"matched_terms":terms})}
+
+    #[test]
+    fn shared_phrase_with_another_whole_term_recovers_an_otherwise_empty_page() {
+        let (_root, cfg) = super::super::tests::fixture();
+        let insert = |chat: &str, role: &str, text: &str| {
+            super::super::import(&cfg, chat, &[super::super::Message {
+                message_id: "record".into(), role: role.into(), text: text.into(),
+            }], "now").unwrap();
+        };
+        insert("earlier", "assistant", "The checksum ledger records the packet header once for diagnostics.");
+        insert("scattered", "assistant", "A ledger row names each checksum while the packet retains a marker.");
+        insert("phrase-only", "assistant", "The checksum ledger kept its original color.");
+        insert("substring", "assistant", "The checksum ledgerboard grouped each packet separately.");
+        insert("questions", "user", "Does the checksum ledger save the packet header?");
+        insert("obsolete", "assistant", "The checksum ledger duplicates packet headers before validation.");
+        super::super::policy::declare(&cfg, ("obsolete", "record"), Some(("earlier", "record"))).unwrap();
+
+        let search = |goal: &str, chat: Option<&str>| {
+            let mut args = json!({"scope":"hybrid","goal":goal,"limit":3});
+            if let Some(chat) = chat { args["conversation"] = json!(chat); }
+            serde_json::from_str::<Value>(&recall(&cfg, &args).unwrap().0).unwrap()
+        };
+        let goal = "How did the checksum ledger preserve consistent packet audits during rebuilds?";
+        for chat in [None, Some("earlier")] {
+            let page = search(goal, chat);
+            assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+            assert_eq!(page["messages"][0]["conversation"], "earlier");
+            assert_eq!(page["messages"][0]["match_kind"], "lexical_phrase");
+            assert_eq!(page["messages"][0]["matched_terms"], 3);
+        }
+        for foreign in ["scattered", "phrase-only", "substring", "questions", "obsolete"] {
+            assert_eq!(search(goal, Some(foreign))["messages"], json!([]));
+        }
+        assert_eq!(search(&format!("{goal} PKT123"), None)["messages"], json!([]));
+
+        insert("strong", "assistant", "The checksum ledger validates consistent packet audits during rebuilds.");
+        let page = search(goal, None);
+        assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(page["messages"][0]["conversation"], "strong");
+        assert_eq!(page["messages"][0]["match_kind"], "lexical_coverage");
+    }
 
     #[test]
     fn coherent_lexical_excerpt_precedes_scattered_full_message_matches() {

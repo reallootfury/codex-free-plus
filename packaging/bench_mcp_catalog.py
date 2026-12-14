@@ -13,7 +13,7 @@ import time
 from bench_cold_start import measure
 
 
-def upstream(count, startup_delay_ms):
+def upstream(count, startup_delay_ms, rich_source):
     for line in sys.stdin:
         message = json.loads(line)
         if "id" not in message:
@@ -25,6 +25,12 @@ def upstream(count, startup_delay_ms):
             result = {"protocolVersion": message["params"]["protocolVersion"],
                       "capabilities": {"tools": {}},
                       "serverInfo": {"name": "catalogue-fixture", "version": "1"}}
+            if rich_source:
+                result["serverInfo"]["description"] = "Catalogue of shared read-only fixture records."
+                result["instructions"] = "\n".join(
+                    f"Group {group}: inspect shared records, validate artifact keys and confirm field coverage."
+                    for group in range(24)
+                )
         elif method == "tools/list":
             start = int(message.get("params", {}).get("cursor", 0))
             end = min(start + 1000, count)
@@ -40,7 +46,7 @@ def upstream(count, startup_delay_ms):
         print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
 
 
-def workload(_root, key, port, session, count, searches, mode, sources):
+def workload(_root, key, port, session, count, searches, mode, sources, source_searches):
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json",
                "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-03-26"}
     if session:
@@ -74,12 +80,19 @@ def workload(_root, key, port, session, count, searches, mode, sources):
         inventory, inventory_ms = call(2, "mcp_list_sources", {})
         assert inventory["total"] == sources and len(inventory["sources"]) == sources, inventory
         assert all(source["toolCount"] == count for source in inventory["sources"]), inventory
+        for turn in range(source_searches):
+            query = "shared coverage" if turn % 2 == 0 else "shared absentfixtureword"
+            filtered, elapsed = call(turn + 3, "mcp_list_sources", {"query": query, "limit": 1})
+            expected = sources if turn % 2 == 0 else 0
+            assert filtered["total"] == expected and len(filtered["sources"]) == min(expected, 1), filtered
+            digest.update(json.dumps(filtered, sort_keys=True, separators=(",", ":")).encode())
+            latencies.append(elapsed)
         for turn in range(searches):
             index = (turn * 941 + 5) % count
             query = "shared records" if mode == "common" else f"endpoint{index:05}"
             if mode == "substring":
                 query = f"point{index:05}"
-            details, elapsed = call(turn + 3, "mcp_search_tools", {"query": query, "source": "fixture", "limit": 3})
+            details, elapsed = call(turn + source_searches + 3, "mcp_search_tools", {"query": query, "source": "fixture", "limit": 3})
             latencies.append(elapsed)
             if mode == "common":
                 assert details["total"] == count and len(details["matches"]) == 3, details
@@ -90,12 +103,14 @@ def workload(_root, key, port, session, count, searches, mode, sources):
     finally:
         connection.close()
     print(f"Verified {searches} {mode} searches over {count} tools: {digest.hexdigest()}")
+    if source_searches:
+        print(f"Verified {source_searches} source filters across {sources} sources")
     print(json.dumps({"first_inventory_ms": inventory_ms}))
     if latencies:
         first = latencies[0]
         latencies.sort()
         print(json.dumps({"first_search_ms": first, **{
-            f"p{p}_ms": latencies[(p * searches + 99) // 100 - 1] for p in (50, 95, 99)
+            f"p{p}_ms": latencies[(p * len(latencies) + 99) // 100 - 1] for p in (50, 95, 99)
         }}))
 
 
@@ -104,11 +119,13 @@ def main():
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--tools", type=int, default=10_000)
     parser.add_argument("--searches", type=int, default=256)
+    parser.add_argument("--source-searches", type=int, default=0, help="Filter sources by shared metadata")
     parser.add_argument("--mode", choices=("sparse", "substring", "common"), default="sparse")
     parser.add_argument("--sources", type=int, default=1)
     parser.add_argument("--startup-delay-ms", type=int, default=0, help="Synthetic initialize delay per configured peer")
     parser.add_argument("--first-startup-delay-ms", type=int, help="Override the delay of the first configured peer")
     parser.add_argument("--defer-catalog-startup", action="store_true")
+    parser.add_argument("--rich-source", action="store_true", help="Include shared instructions and source metadata")
     parser.add_argument("--native-only", action="store_true", help="Initialize the bridge without using the private catalogue")
     parser.add_argument("--upstream", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -116,15 +133,18 @@ def main():
             and 0 <= args.searches <= 2048 and 0 <= args.startup_delay_ms <= 1000
             and (args.first_startup_delay_ms is None or 0 <= args.first_startup_delay_ms <= 1000)):
         parser.error("use 1..16 sources, 3..10000 total tools, 0..2048 searches and a 0..1000 ms delay")
+    if not 0 <= args.source_searches <= 2048 or (args.source_searches and not args.rich_source):
+        parser.error("--source-searches takes 0..2048 iterations and requires --rich-source")
     if args.upstream:
-        upstream(args.tools, args.startup_delay_ms)
+        upstream(args.tools, args.startup_delay_ms, args.rich_source)
         return
     if args.binary is None:
         parser.error("--binary is required")
     with tempfile.TemporaryDirectory(prefix="cfplus-catalogue-") as directory:
         def spec(delay):
             return {"command": sys.executable, "args": ["-B", str(Path(__file__).resolve()), "--upstream",
-                    "--tools", str(args.tools), "--startup-delay-ms", str(delay)], "mode": "catalog"}
+                    "--tools", str(args.tools), "--startup-delay-ms", str(delay),
+                    *(["--rich-source"] if args.rich_source else [])], "mode": "catalog"}
 
         fixtures = {f"fixture_{i}": spec(args.startup_delay_ms) for i in range(1, args.sources)}
         first_delay = args.startup_delay_ms if args.first_startup_delay_ms is None else args.first_startup_delay_ms
@@ -132,7 +152,7 @@ def main():
         config = {"mcpServers": fixtures, "performance": {"batchJobs": 4, "adaptiveWorkers": False,
                                                            "deferCatalogStartup": args.defer_catalog_startup}}
         def after_initialize(*params):
-            workload(*params, args.tools, args.searches, args.mode, args.sources)
+            workload(*params, args.tools, args.searches, args.mode, args.sources, args.source_searches)
 
         elapsed = measure(args.binary.resolve(strict=True), fixture_dir=Path(directory), fixture_config=config,
                           after_initialize=None if args.native_only else after_initialize)

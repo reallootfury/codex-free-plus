@@ -59,25 +59,33 @@ def stage_linux(archive, destination, arch):
         if receipt.read_text(encoding="ascii").strip() != f"{checksum}  {archive.name}":
             raise ValueError("Linux release archive checksum mismatch")
         stream.seek(0)
-        with tarfile.open(fileobj=stream, mode="r:gz") as bundle:
-            members = []
+        # Stage each validated entry while the gzip reader moves forward. Keep
+        # the result private until the entire inventory has been checked.
+        with tempfile.TemporaryDirectory(prefix=".linux-payload-", dir=destination.parent) as folder:
+            staged = Path(folder)
             seen = set()
             total = 0
-            for member in bundle:
-                if (member.name not in expected or member.name in seen or not member.isfile()
-                        or member.size < 0 or (total := total + member.size) > MAX_PAYLOAD):
-                    raise ValueError("Unexpected Linux release archive inventory")
-                members.append(member)
-                seen.add(member.name)
+            with tarfile.open(fileobj=stream, mode="r:gz") as bundle:
+                for member in bundle:
+                    name = member.name
+                    if (name not in expected or name in seen or not member.isfile()
+                            or member.size < 0 or (total := total + member.size) > MAX_PAYLOAD):
+                        raise ValueError("Unexpected Linux release archive inventory")
+                    seen.add(name)
+                    path = staged / INSTALL_PATH / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with bundle.extractfile(member) as source, path.open("xb") as target:
+                        shutil.copyfileobj(source, target, length=128 * 1024)
+                    path.chmod(0o755 if name in {"codex-free", "launch_control_panel.sh"} else 0o644)
             if seen != expected:
                 raise ValueError("Incomplete Linux release archive inventory")
             destination.mkdir(exist_ok=False)
-            for member in members:
-                path = destination / INSTALL_PATH / member.name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                with bundle.extractfile(member) as source, path.open("xb") as target:
-                    shutil.copyfileobj(source, target, length=128 * 1024)
-                path.chmod(0o755 if member.name in {"codex-free", "launch_control_panel.sh"} else 0o644)
+            payload = INSTALL_PATH.parent
+            try:
+                (staged / payload).rename(destination / payload)
+            except OSError:
+                destination.rmdir()
+                raise
     control = destination / "DEBIAN"
     control.mkdir()
     (control / "control").write_text(

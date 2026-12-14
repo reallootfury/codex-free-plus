@@ -30,6 +30,10 @@ pub struct ArtifactDestination {
 }
 
 impl ArtifactDestination {
+    pub(super) fn display_path(&self) -> &str {
+        &self.display_path
+    }
+
     pub fn parse(value: &str) -> ArtifactIngressResult<Self> {
         if value.is_empty() || value.contains('\0') || value.ends_with('/') || value.ends_with('\\')
         {

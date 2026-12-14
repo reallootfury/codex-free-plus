@@ -69,6 +69,117 @@ def temporary_installation():
             raise RuntimeError("Temporary test installation was not removed")
 
 
+def verify_native_ingress(rpc, tools, work):
+    for name, file_argument, target_argument in (
+        ("import_host_file", "file", "path"),
+        ("import_host_files", "files", "targets"),
+    ):
+        tool = tools.get(name, {})
+        schema = tool.get("inputSchema", {})
+        properties = schema.get("properties", {})
+        file_schema = schema.get("$defs", {}).get("OpenAIFile", {})
+        file_properties = file_schema.get("properties", {})
+        native_file = properties.get(file_argument, {})
+        target = schema
+        if file_argument == "files":
+            targets = properties.get(target_argument, {})
+            for array in (native_file, targets):
+                if (array.get("type"), array.get("minItems"), array.get("maxItems")) != ("array", 1, 8):
+                    raise RuntimeError("MCP native batch import lost its bounded file or target array")
+            native_file = native_file.get("items", {})
+            target = targets.get("items", {})
+            if set(target.get("required", [])) != {"path"}:
+                raise RuntimeError("MCP native batch import target path is not required")
+        target_properties = target.get("properties", {})
+        if (tool.get("_meta", {}).get("openai/fileParams") != [file_argument]
+                or set(schema.get("required", [])) != {file_argument, target_argument}
+                or native_file.get("$ref") != "#/$defs/OpenAIFile"
+                or file_schema.get("type") != "object"
+                or set(file_schema.get("required", [])) != {"download_url", "file_id"}
+                or set(file_properties) != {"download_url", "file_id", "file_name", "mime_type"}
+                or any(field.get("type") != "string" for field in file_properties.values())
+                or target_properties.get("path", {}).get("type") != "string"
+                or target_properties.get("sha256", {}).get("type") != "string"):
+            raise RuntimeError(f"Unexpected MCP native file contract for {name}")
+
+    filename = "native-import-fixture.bin"
+    sandbox_link = "sandbox:/mnt/data/generated-fixture.bin"
+    incomplete = {"download_url": sandbox_link}
+    sandbox_reference = {"download_url": sandbox_link, "file_id": "file_fixture"}
+    blocked = {"download_url": "https://127.0.0.1:1/file?receipt=synthetic-receipt-value",
+               "file_id": "synthetic-native-file-id"}
+    requests = (
+        ("import_host_file", {"file": incomplete, "path": filename}, "invalid_file_reference"),
+        ("import_host_file", {"file": sandbox_link, "path": filename}, "invalid_file_reference"),
+        ("import_host_file", {"file": sandbox_reference, "path": filename}, "untrusted_file_url"),
+        ("import_host_files", {"files": [incomplete], "targets": [{"path": filename}]},
+         "invalid_file_reference"),
+        ("import_host_files", {"files": [sandbox_link], "targets": [{"path": filename}]},
+         "invalid_file_reference"),
+        ("import_host_files", {"files": [sandbox_reference], "targets": [{"path": filename}]},
+         "untrusted_file_url"),
+        ("import_host_files", {"files": [sandbox_link, sandbox_link], "targets": [{"path": filename}]},
+         "invalid_file_batch"),
+        ("import_host_file", {"file": blocked, "path": filename, "sha256": "invalid"}, "invalid_file_sha256"),
+        ("import_host_files", {"files": [blocked], "targets": [{"path": filename, "sha256": "invalid"}]},
+         "invalid_file_sha256"),
+        ("import_host_files", {"files": [blocked, blocked], "targets": [{"path": filename}, {"path": filename.upper()}]},
+         "invalid_file_batch"),
+    )
+    # The fixtures contain no reachable URL. Each request checks runtime
+    # validation independently of the ChatGPT host's native-file binding.
+    for request_id, (name, arguments, code) in enumerate(requests, 70):
+        result = rpc("tools/call", {"name": name, "arguments": arguments}, request_id)
+        if (not result.get("isError") or not any(
+                item.get("type") == "text" and item.get("text", "").startswith(code + ":")
+                for item in result.get("content", [])) or (work / filename).exists()):
+            raise RuntimeError(f"MCP {name} did not reject {code} without publishing a file")
+
+    # These inputs pass envelope validation and reach the shared import path.
+    # Its default wildcard policy rejects loopback before any download.
+    paths = ("native-import-z.bin", "native-import-a.bin")
+    result = rpc("tools/call", {"name": "import_host_files", "arguments": {
+        "files": [blocked, blocked], "targets": [{"path": path} for path in paths],
+    }}, 80)
+    receipt = result.get("structuredContent", {})
+    rows = [(row.get("path"), row.get("error", {}).get("code")) for row in receipt.get("files", [])]
+    serialized = json.dumps(result)
+    if (result.get("isError") is not True or receipt.get("imported") != 0 or receipt.get("failed") != len(paths)
+            or rows != [(path, "untrusted_file_url") for path in paths]
+            or any((work / path).exists() for path in paths)
+            or any(marker in serialized for marker in ("synthetic-receipt-value", blocked["file_id"]))):
+        raise RuntimeError("MCP native batch import did not preserve ordered, redacted failure receipts")
+    print("PASS native import contracts, malformed envelopes and redacted batch failure receipts via authenticated MCP")
+
+
+def verify_native_egress(rpc, work):
+    path = work / "native-export-fixture.bin"
+    original = b"codex-free export fixture\x00\x80\xff\r\n"
+    path.write_bytes(original)
+    exported = rpc("tools/call", {"name": "export_host_file",
+                   "arguments": {"path": path.name}}, 60)
+    receipt = exported.get("structuredContent", {})
+    expected = {"path": path.name, "name": path.name, "bytes": len(original),
+                "sha256": hashlib.sha256(original).hexdigest(),
+                "mimeType": "application/octet-stream"}
+    links = [item for item in exported.get("content", []) if item.get("type") == "resource_link"]
+    if (exported.get("isError") or any(receipt.get(key) != value for key, value in expected.items())
+            or len(links) != 1 or links[0].get("name") != path.name
+            or links[0].get("mimeType") != expected["mimeType"]):
+        raise RuntimeError("MCP native export receipt or resource link mismatch")
+    uri = links[0].get("uri", "")
+    if not re.fullmatch(r"codex-free://artifact/[A-Za-z0-9_-]+", uri):
+        raise RuntimeError("MCP native export did not return an opaque artifact URI")
+    path.write_bytes(b"changed after export")
+    resource = rpc("resources/read", {"uri": uri}, 61)["contents"]
+    if (len(resource) != 1 or resource[0].get("uri") != uri
+            or resource[0].get("mimeType") != expected["mimeType"]
+            or base64.b64decode(resource[0].get("blob", ""), validate=True) != original):
+        raise RuntimeError("MCP exported snapshot did not preserve exact bytes")
+    path.unlink()
+    print("PASS disposable native file export and exact snapshot via authenticated MCP")
+
+
 def verify_bridge(binary, work):
     work.mkdir()
     key = secrets.token_urlsafe(32)
@@ -162,13 +273,14 @@ def verify_bridge(binary, work):
                 raise RuntimeError("Unexpected installed bridge identity")
             headers["MCP-Protocol-Version"] = result["protocolVersion"]
             rpc("notifications/initialized", {})
-            listed = rpc("tools/list", {}, 3)["tools"]
-            names = {tool["name"] for tool in listed}
-            if not {"read_file", "view_image", "recall", "remember", "run_command"} <= names:
+            tools = {tool["name"]: tool for tool in rpc("tools/list", {}, 3)["tools"]}
+            if not {"read_file", "view_image", "recall", "remember", "run_command"} <= tools.keys():
                 raise RuntimeError("Missing development tools")
-            if any(name.startswith("desktop_assist__") for name in names):
+            verify_native_ingress(rpc, tools, work)
+            verify_native_egress(rpc, work)
+            if any(name.startswith("desktop_assist__") for name in tools):
                 raise RuntimeError("Retired desktop tool still exposed")
-            recall_tool = next(tool for tool in listed if tool["name"] == "recall")
+            recall_tool = tools["recall"]
             if ("handoff_only=true" not in recall_tool["description"]
                     or recall_tool["inputSchema"]["properties"]["handoff_only"]["type"] != "boolean"
                     or "handoff_only" not in recall_tool["inputSchema"]["properties"]["value_offset"]["description"]):

@@ -329,7 +329,8 @@ Structured primitives — cheaper and safer than shelling out for the same job, 
 | `inspect_graph` | Explicitly retain up to 16 dependency-ordered read-only inspection results in the opt-in journal, with per-node recovery keys and bounded resume; historical, not a fresh filesystem snapshot |
 | `read_files` | Read up to 64 file windows with four concurrent readers and a shared response budget; preserves input order, individual errors, and continuation offsets |
 | `write_file` | Write content to a file, creating parent directories if needed |
-| `import_host_file` | Stream one ChatGPT attachment or generated file into a new project-relative path, with bounded size, SHA-256 verification and atomic no-overwrite publication |
+| `import_host_file` | Stream one ChatGPT-authorized file into a new project-relative path with a SHA-256 receipt and optional expected digest |
+| `import_host_files` | Stream up to eight ChatGPT-authorized files in one call and return an ordered receipt or error for each destination |
 | `export_host_file` | Snapshot one project-relative file and return a short-lived, opaque MCP resource that ChatGPT can download without receiving a local path or base64 text |
 | `run_command` | Execute a command in the work directory (allowlist-restricted) |
 | `git_status` | Show git status, parsed into changed files with status codes |
@@ -429,7 +430,7 @@ Multi-project mode adds two project-control tools:
 
 Codex needs the first three for none of these reasons: it puts its agent brief in the system prompt, the OS and shell in an `<environment_context>` message, and `AGENTS.md` straight into the prompt, all before the first turn. An MCP server has none of those channels — it can only expose tools — so the same facts are tool calls here as well as part of the server's `instructions`. It needs `remember` and `recall` for the opposite reason: its context is large and its session state lives in the CLI process, whereas the client here is a chat window that loses the conversation. See [Context and memory](#context-and-memory), [Acting as a Codex agent](#acting-as-a-codex-agent), [Shells and the host](#shells-and-the-host), [AGENTS.md](#agentsmd) and [Skills](#skills).
 
-That is 28 native tools in the default single-project mode and 30 in multi-project mode. Enabling conversation authorization adds the ChatGPT-facing `setup` tool, producing 29 or 31 respectively. Setting `artifactIngress.enabled` to `false` removes `import_host_file`; setting `artifactEgress.enabled` to `false` independently removes `export_host_file`. Each disabled direction reduces the applicable count by one. One or more [catalog-mode MCP upstreams](#catalog-mode-default-for-automatic-imports) add one shared four-tool discovery/call surface regardless of how many transitive tools they contain. Direct mode adds one downstream tool per selected upstream tool; gateway mode adds one downstream dispatcher per upstream server.
+The default single-project mode exposes 53 native tools. Multi-project mode adds two tools, and conversation authorization adds the ChatGPT-facing `setup` tool. `artifactIngress.enabled` controls both import tools, and `artifactEgress.enabled` controls `export_host_file`. Catalog-mode MCP upstreams share four discovery and call tools. Direct mode adds one downstream tool per selected upstream tool, and gateway mode adds one dispatcher per upstream server.
 
 Two deliberate differences from Codex:
 
@@ -778,7 +779,7 @@ The `artifactIngress` block governs [native host-file ingress](#native-host-file
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `enabled` | `true` | Expose `import_host_file`; `false` removes the tool from `tools/list` |
+| `enabled` | `true` | Expose `import_host_file` and `import_host_files` |
 | `maxFileBytes` | `104857600` | Maximum downloaded bytes per file (100 MiB, approximately 104.9 MB), enforced from both declared and streamed size |
 | `requestTimeoutMs` | `120000` | Whole import deadline, including network transfer and publication |
 | `idleTimeoutMs` | `30000` | Maximum wait between response-body chunks; must not exceed `requestTimeoutMs` |
@@ -880,7 +881,13 @@ ChatGPT supplies a temporary authorized native-file value
 Codex Free streams the exact bytes into the active project
 ```
 
-The file argument follows ChatGPT's native file-parameter contract and is marked through `_meta["openai/fileParams"]`; the model does not pass an arbitrary URL. `path` is a required new file path relative to the active project or managed worktree. The destination is invisible until the complete download has passed its size and integrity checks, and an existing file or symlink is never replaced.
+For a BrowserGPT-generated file, ask it to import the artifact into a new project-relative path such as `scratch/report.zip`. If the interface only shows a sandbox download link, download the artifact through the chat and attach it in the conversation that has the Codex Free Plus connector. The host supplies the native file value through `_meta["openai/fileParams"]`. A `sandbox:` link by itself carries no bytes to the bridge.
+
+For multiple files, use `import_host_files` with one `targets` entry for each native file in `files`, in the same order. A target has a `path` and an optional `sha256`. The single-file tool also accepts an optional `sha256`. Provide a digest from the original artifact to verify its bytes before publication. An existing file or symlink is never replaced.
+
+Each batch shares the configured request deadline and download concurrency limit with single-file requests. Every destination is published independently, and receipts distinguish successful imports from failures. Retry only the failed entries.
+
+To send a file already saved in one MCP-connected workspace to another, place it under `target/workspace-sync/artifacts/` in the source checkout and use the checksummed workspace relay. [Workspace relay commands](packaging/INSTALL.md#explicit-mcp-workspace-synchronization)
 
 Source and destination authority are deliberately narrow:
 

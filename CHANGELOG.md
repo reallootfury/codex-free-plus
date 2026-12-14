@@ -12,6 +12,14 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   release builds, installer checks, native I/O gates and both Git variants.
 - Include managed bridge lifecycle tests in CI and preserve LF in the Git
   worktree fixture even with `core.autocrlf=true`.
+- Bound the portable CI test step, isolate macOS Tk fixtures, and reuse compiled
+  dependencies after a later CI check fails.
+- Validate the configuration report from the extracted Windows package.
+- Exercise same-key journal retries in the concurrent reservation test.
+- Keep the desktop viewport and horizontal scrollbar aligned with growth and
+  shrinkage of the visible settings page.
+- Stage Linux installer archives with one gzip pass while checking the full
+  payload inventory and content checksum.
 - Reject ordinary managed server log lines before stripping or regex matching.
   CodSpeed synthetic 101,000-line workload: 61.51 ms to 43.21 ms on macOS.
 
@@ -24,6 +32,17 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   request shares one discovery run across concurrent callers.
 - Native CI exercises catalogue search, eager and on-demand startup, and the
   synthetic engineering recall corpus using the staged release binary.
+- The metadata-rich catalogue workload checks repeated source instructions and
+  tool results at 10,000 tools.
+- `import_host_files` transfers up to eight host-authorized files in one MCP
+  call. Single and batch imports can verify a caller-supplied SHA-256 before publishing.
+- Workspace relay can read and append eight verified frames per call by default.
+  Resumed batches verify their overlap before writing one synchronized suffix.
+  Bounded request files let MCP clients relay large batches through short
+  command arguments.
+  A reply byte budget fits batches to the connector, and a verified destination
+  can confirm completion after a lost receipt.
+  Budgeted batches can opt in to up to 64 frames to reduce calls for compressible files.
 - Desktop managers can keep more than one saved server profile running.
   Each launch retains its own process, configuration and status. Selecting
   another profile keeps previously launched servers available.
@@ -52,15 +71,32 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   batch limits and resource pressure govern the window, with a cap of four.
   Completed peers free connection slots while slower peers keep initializing.
 - Precompute catalogue BM25 weights and use a compact score buffer for broad searches.
+- Tokenize shared upstream metadata once per source during catalogue indexing.
+- Reuse the indexed source words for filtered MCP source lists.
+- Keep review discovery and native reference fast paths available when the
+  only inherited Git environment option is the output pager.
 - Move owned JSON argument maps into forwarded MCP requests and inspect
   borrowed schema data while building the catalogue.
 - Chat Capture 0.10.65 reuses hashes for repeated rendered role and body
   text while retaining each message's original archive identity.
 - Chat Capture 0.10.67 reuses confirmed message sizing when fitting plaintext
   and packed archive frames.
+- Chat Capture 0.10.71 reuses exact message sizing during batch validation and
+  stops validating additional messages once the batch exceeds its size limit.
+- Chat Capture 0.10.72 reads an eligible single queued batch once during cold
+  recovery and revalidates both its contents and current capture approval.
 - Reuse transactional coverage totals for source-ordered transcript pages.
 - Repeat semantic recall queries reuse one embedding in the active local
   helper. Retrieval reads the current archive on every query.
+- Word-form recall keeps indexed, current messages searchable while newer
+  transcript updates are queued.
+- Exact-path recall retains leading and trailing path separators when matching
+  quoted or bare workspace paths. Non-ASCII paths and explicitly rooted numeric
+  paths also require exact locator boundaries.
+- Center fallback excerpts on the quoted whole word when a transcript also
+  contains an earlier substring match.
+- Cross-chat recall recovers equally supported older results when near-duplicate
+  messages from one conversation fill the ranked shortlist.
 - macOS listener polling reuses one file-metadata-validated port snapshot.
   Startup still runs bridge validation and a fresh loopback check.
 - Batch inspection and batched grep reuse the parsed request arguments
@@ -73,6 +109,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rendered wrapper. Separate prose and boxless wrappers retain their checks.
 - Hybrid recall prefers locally coherent excerpts over scattered full-message
   matches in cross-chat multi-term retrieval without changing exact lookups.
+- An otherwise empty hybrid result can return one current assistant excerpt
+  when it contains an exact query phrase and a third distinct query term.
 - Deep line seeking narrows dense buffered newline positions with bulk counts.
 - Batch file reads move the original requests into the workers, avoiding
   a deep JSON clone for each file window.
@@ -85,6 +123,14 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Prevent native modal dialogs from blocking the synthetic macOS GUI check and
+  bound the Python regression step independently of release compilation.
+- Explicitly release the Windows working-memory lock and retry transient file
+  sharing errors during atomic note publication.
+- Chat Capture 0.10.69 uses focused observations for scrolls inside an
+  identified message.
+- Chat Capture 0.10.68 recovers a rendered remount when an earlier hidden
+  copy shares its message identifier.
 - Chat Capture 0.10.64 recovers earlier rendered messages in a nested
   transcript, including a transcript that appears during the first sweep.
 - Chat Capture 0.10.63 detects already-mounted messages that become visible

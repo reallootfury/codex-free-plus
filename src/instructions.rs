@@ -83,7 +83,7 @@ fn configured_agent_brief(config: &AppConfig) -> String {
     }
     let mut host_file_guidance = Vec::new();
     if config.artifact_ingress.enabled {
-        host_file_guidance.push("- Use import_host_file when the user attaches a file or asks you to place a ChatGPT-generated file into the project. Do not reconstruct binary files through write_file or substitute an arbitrary URL.");
+        host_file_guidance.push("- Use import_host_file for one ChatGPT-authorized attachment or generated file. Use import_host_files for several, with a new project-relative target for each file in order. If the host only shows a download link, download and attach the file in this conversation to obtain a native file value.");
     }
     if config.artifact_egress.enabled {
         host_file_guidance.push("- Use export_host_file when the user asks to receive, download, or open a file that exists in the active project. Return the resource from that tool instead of pasting base64 data or merely reporting a local path.");

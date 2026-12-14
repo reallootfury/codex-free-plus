@@ -45,10 +45,6 @@ fn pending(c:&Connection)->R<bool>{
     c.prepare_cached("SELECT EXISTS(SELECT 1 FROM transcript_word_pending)")
         .map_err(err)?.query_row([],|r|r.get(0)).map_err(err)
 }
-pub(super) fn ready(c:&Connection)->R<bool>{
-    Ok(progress(c)?.is_some_and(|(cursor,cutoff)|cursor==cutoff)&&!pending(c)?)
-}
-
 pub(super) fn status(cfg:&AppConfig)->R<Value>{
     let conn=archive::open(cfg,false)?;
     let state=conn.as_ref().map(progress).transpose()?.flatten();
@@ -102,8 +98,8 @@ pub(super) fn build(cfg:&AppConfig,limit:u32)->R<Value>{
         tx.execute("UPDATE transcript_word_progress SET cursor=?1 WHERE singleton=1",[cursor]).map_err(err)?;
     }else if pending(&tx)?{
         // Ordinary triggers keep dirty IDs only. This works with
-        // trusted_schema=OFF and older writers; fallback is unavailable
-        // until postings agree with the real store again.
+        // trusted_schema=OFF and older writers. Recall excludes these
+        // IDs until their postings agree with the real store again.
         let mut stmt=tx.prepare_cached("SELECT p.id,COALESCE(length(CAST(n.body_fold AS BLOB)),0)
           FROM transcript_word_pending p LEFT JOIN transcript_messages n ON n.id=p.id ORDER BY p.id LIMIT ?1").map_err(err)?;
         let mut rows=stmt.query([limit]).map_err(err)?;
@@ -158,19 +154,26 @@ pub(super) fn suitable(terms:&[String],goal:Option<&str>)->bool{
         t.len()>=3&&t.len()<=40&&t.bytes().all(|b|b.is_ascii_alphabetic()))
 }
 pub(super) fn candidates(conn:&Connection,terms:&[String],conversation:Option<&str>,
-    scope:&str,revisions:&str,limit:u64)->R<Option<Vec<i64>>>{
-    if !ready(conn)?{return Ok(None);}
+    scope:&str,revisions:&str,limit:u64)->R<(Option<Vec<i64>>,bool)>{
+    if !progress(conn)?.is_some_and(|(cursor,cutoff)|cursor==cutoff){return Ok((None,false));}
     let phrase=super::transcript_rank::fts_phrase(terms," AND ");
     let exact_sql=format!("SELECT EXISTS(SELECT 1 FROM transcript_fts JOIN transcript_messages n
          ON n.id=transcript_fts.rowid WHERE transcript_fts MATCH ?1 AND {scope}{revisions})");
     let exact:bool=conn.prepare_cached(&exact_sql).map_err(err)?
         .query_row(params![phrase,conversation],|r|r.get(0)).map_err(err)?;
-    if exact{return Ok(None);}
+    if exact{return Ok((None,false));}
+    let dirty=pending(conn)?;
+    // The index was fully built before these recorded updates. Keep
+    // unchanged postings searchable without exposing a stale match
+    // from an edited record or inventing coverage for a new one.
+    let fresh=if dirty{
+        " AND NOT EXISTS(SELECT 1 FROM transcript_word_pending p WHERE p.id=n.id)"
+    }else{""};
     let sql=format!("SELECT n.id FROM transcript_word_fts JOIN transcript_messages n
-        ON n.id=transcript_word_fts.rowid WHERE transcript_word_fts MATCH ?1 AND {scope}{revisions}
+        ON n.id=transcript_word_fts.rowid WHERE transcript_word_fts MATCH ?1 AND {scope}{revisions}{fresh}
         ORDER BY transcript_word_fts.rank ASC,n.id DESC LIMIT ?3");
     let mut stmt=conn.prepare_cached(&sql).map_err(err)?;
     let results=stmt.query_map(params![phrase,conversation,limit+1],|r|r.get(0)).map_err(err)?
         .collect::<rusqlite::Result<Vec<i64>>>().map_err(err)?;
-    Ok((!results.is_empty()).then_some(results))
+    Ok(((!results.is_empty()).then_some(results),dirty))
 }

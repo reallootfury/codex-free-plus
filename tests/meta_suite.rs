@@ -25,16 +25,16 @@ use codex_free::types::{AppConfig, ToolContent, ToolResult};
 // ─── registry.test.ts ──────────────────────────────────────────────────
 
 #[test]
-fn loads_all_52_tools() {
+fn loads_all_53_tools() {
     let tools = load_tools();
-    assert_eq!(tools.len(), 52);
+    assert_eq!(tools.len(), 53);
     assert!(tools.iter().any(|t|t.name()=="inspect_graph"));
 }
 
 #[test]
 fn multi_project_mode_adds_catalogue_and_session_selector() {
     let tools = load_tools_for_mode(true);
-    assert_eq!(tools.len(), 54);
+    assert_eq!(tools.len(), 55);
     assert_eq!(tools[0].name(), "list_projects");
     assert_eq!(tools[1].name(), "set_project_root");
 }
@@ -49,6 +49,7 @@ fn artifact_ingress_can_be_omitted_by_configuration() {
         .collect::<Vec<_>>();
     assert_eq!(names.len(), 51);
     assert!(!names.contains(&"import_host_file"));
+    assert!(!names.contains(&"import_host_files"));
 }
 
 #[test]
@@ -59,7 +60,7 @@ fn artifact_egress_can_be_omitted_by_configuration() {
         .into_iter()
         .map(|tool| tool.name())
         .collect::<Vec<_>>();
-    assert_eq!(names.len(), 51);
+    assert_eq!(names.len(), 52);
     assert!(!names.contains(&"export_host_file"));
 }
 
@@ -69,7 +70,7 @@ fn conversation_auth_mode_adds_innocuously_named_gate_before_protected_tools() {
     config.conversation_auth_token =
         Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into());
     let tools = load_tools_for_config(&config);
-    assert_eq!(tools.len(), 53);
+    assert_eq!(tools.len(), 54);
     assert_eq!(tools[0].name(), "setup");
     let schema = tools[0].input_schema();
     assert!(schema["properties"].get("ref").is_some());
@@ -92,7 +93,7 @@ fn conversation_auth_mode_adds_innocuously_named_gate_before_protected_tools() {
 
     config.multi_project = true;
     let tools = load_tools_for_config(&config);
-    assert_eq!(tools.len(), 55);
+    assert_eq!(tools.len(), 56);
     assert_eq!(tools[0].name(), "setup");
     assert_eq!(tools[1].name(), "list_projects");
     assert_eq!(tools[2].name(), "set_project_root");
@@ -135,6 +136,7 @@ fn includes_expected_tool_names() {
         "read_files",
         "write_file",
         "import_host_file",
+        "import_host_files",
         "export_host_file",
         "run_command",
         "git_status",
@@ -263,6 +265,7 @@ fn mutating_tools_are_classified_for_checkpoint_fail_closed_behavior() {
             "exec_command".to_string(),
             "git_commit".to_string(),
             "import_host_file".to_string(),
+            "import_host_files".to_string(),
             "resume_workflow".to_string(),
             "run_command".to_string(),
             "run_workflow".to_string(),
@@ -467,6 +470,7 @@ fn tools_that_need_their_own_structured_content() {
             "get_environment".to_string(),
             "get_project_doc".to_string(),
             "import_host_file".to_string(),
+            "import_host_files".to_string(),
             "skills_list".to_string(),
             "write_stdin".to_string(),
         ]

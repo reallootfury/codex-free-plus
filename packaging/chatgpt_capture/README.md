@@ -16,6 +16,24 @@ to the extension. Even if no scrollable area is found, version 0.10.1
 finishes a fresh bounded capture sweep before reporting that result.
 Use **Check archive** for the count actually committed.
 
+Version 0.10.71 reuses each message's exact JSON size during batch
+validation. A 720,354-byte multilingual fixture needed 359,744 scalar
+text reads, down from 719,488. Once a batch crosses its existing frame
+limit, the worker skips the remaining messages and rejects the batch.
+
+Version 0.10.70 skips a hidden first message marker when selecting the
+scroll container for earlier-message capture. This lets the companion
+find the visible transcript inside a scrollable page shell.
+
+Version 0.10.69 rechecks the affected message and any nested messages
+after scrolling inside a code block or another message scroller. Scrolling
+the transcript still triggers a full sweep. A 641-row fixture reduced
+rendered-text reads after an inner scroll from 642 to two.
+
+Version 0.10.68 can confirm a remounted message when a hidden copy with
+the same ID appears earlier in the transcript. The collector still
+requires two stable observations of rendered text.
+
 Version 0.10.67 reuses a confirmed message's size classification when
 preparing its plaintext or packed archive frame. An 870,000-byte Unicode
 fixture reduced scalar text reads from 524,290 to 407,145.

@@ -23,6 +23,8 @@ WORKLOADS = {
     "mcp-catalog-sparse": ("bench_mcp_catalog.py", (), True),
     "mcp-catalog-substring": ("bench_mcp_catalog.py", ("--mode", "substring"), True),
     "mcp-catalog-common": ("bench_mcp_catalog.py", ("--mode", "common"), True),
+    "mcp-catalog-source-metadata": ("bench_mcp_catalog.py", ("--rich-source", "--mode", "common", "--searches", "16"), True),
+    "mcp-catalog-source-filter": ("bench_mcp_catalog.py", ("--rich-source", "--sources", "8", "--tools", "16", "--searches", "0", "--source-searches", "128"), True),
     "mcp-upstream-startup": ("bench_mcp_catalog.py", ("--sources", "8", "--tools", "16", "--searches", "1", "--startup-delay-ms", "120"), True),
     "mcp-upstream-startup-skewed": (
         "bench_mcp_catalog.py",

@@ -269,11 +269,11 @@
   }
 
   function firstUnmaskedElement(doc, selector) {
-    const first = doc.querySelector(selector);
+    const first = doc.querySelector?.(selector);
     if (!first || !hasVisibilityMask(first)) return first;
-    // A masked stale root can precede the active timeline. Exclude the
-    // mask and its descendants without loading all matching roots or
-    // requiring a CSS box on the transcript wrapper.
+    // A masked stale copy can precede the active transcript root or row.
+    // Exclude masks and their descendants without loading all matches or
+    // requiring a CSS box on a wrapper.
     return doc.querySelector(selector + unmaskedSuffix);
   }
 
@@ -375,7 +375,7 @@
     ];
     const anchors = new Set();
     for (const selector of selectors) {
-      const element = root.querySelector?.(selector);
+      const element = firstUnmaskedElement(root, selector);
       if (!element || anchors.has(element)) continue;
       anchors.add(element);
       if (element !== previous) yield element;
@@ -551,7 +551,7 @@
 
   globalThis.codexFreeCaptureProtocol = Object.freeze({
     conversationId, isCanonicalConversationId, capturePreferences, encodedSize, messageWireSize, emptyRequestWireSize, requestWireSize,
-    maxFrameBytes, maxLargeFrameBytes, legacyLargeFrameBytes, legacyTextBytes, maxTextBytes, maxMessages, validText, validMessage,
+    maxFrameBytes, maxLargeFrameBytes, legacyLargeFrameBytes, normalTextBytes, legacyTextBytes, maxTextBytes, maxMessages, validText, validMessage,
     revision, revisionHash, revisionFromHash, fitMessage,fitValidatedMessage,messageTier,largeMessage,largeRequest,extendedMessage,extendedRequest,
     visibleMessage, hasVisibleMessageAnchor, messageSelector, messageMarker, containingMessage,
     replacementMessageElements,visibleHistoryInventory,firstUnmaskedElement,hasVisibilityMask

@@ -1,5 +1,6 @@
 //! Progressive disclosure for transitively discovered MCP tools.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::ops::Range;
@@ -33,6 +34,8 @@ const MAX_SEARCH_LIMIT: usize = 50;
 const MAX_DESCRIPTION_CHARS: usize = 500;
 const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.75;
+
+type TermFrequencies<'a> = HashMap<Cow<'a, str>, f64>;
 
 pub(crate) struct CatalogSourceInput {
     pub raw_name: String,
@@ -79,6 +82,7 @@ struct SearchIndex {
     term_postings: HashMap<String, Vec<Posting>>,
     name_trigrams: HashMap<[u8; 3], Vec<usize>>,
     source_ranges: Vec<Range<usize>>,
+    source_tokens: Vec<Box<[String]>>,
 }
 
 enum SearchScores {
@@ -373,11 +377,10 @@ impl Catalog {
         let query_terms = query.map(tokenize).unwrap_or_default();
         let mut sources = Vec::with_capacity(limit.min(self.sources.len()));
         let mut total = 0;
-        for source in self
-            .sources
-            .iter()
-            .filter(|source| source_matches(source, &query_terms))
-        {
+        for (source, tokens) in self.sources.iter().zip(&self.index.source_tokens) {
+            if !query_terms.iter().all(|term| tokens.binary_search(term).is_ok()) {
+                continue;
+            }
             total += 1;
             if sources.len() < limit {
                 sources.push(Self::source_summary(source));
@@ -428,20 +431,31 @@ impl SearchIndex {
         let mut term_postings: HashMap<String, Vec<Posting>> = HashMap::new();
         let mut name_trigrams: HashMap<[u8; 3], Vec<usize>> = HashMap::new();
         let mut source_ranges = Vec::with_capacity(sources.len());
+        let mut source_tokens = Vec::with_capacity(sources.len());
         let mut lengths = Vec::with_capacity(documents.capacity());
 
         for (source_index, source) in sources.iter().enumerate() {
             let start = documents.len();
+            // Source metadata applies to every tool. Decode its words once
+            // and share their storage while building this source's postings.
+            let shared_terms = source_terms(source);
+            if !source.tools.is_empty() {
+                for term in shared_terms.keys() {
+                    term_postings.entry(term.to_string())
+                        .or_insert_with(|| Vec::with_capacity(source.tools.len()));
+                }
+            }
             for (tool_index, tool) in source.tools.iter().enumerate() {
                 let (document, frequencies) =
-                    SearchDocument::new(source_index, tool_index, source, tool);
+                    SearchDocument::new(source_index, tool_index, &shared_terms, tool);
                 let index = documents.len();
                 lengths.push(frequencies.values().sum::<f64>().max(1.0));
                 for (term, frequency) in frequencies {
-                    term_postings.entry(term).or_default().push(Posting {
-                        document: index,
-                        score: frequency,
-                    });
+                    let postings = match term {
+                        Cow::Borrowed(term) => term_postings.get_mut(term).expect("source term initialized"),
+                        Cow::Owned(term) => term_postings.entry(term).or_default(),
+                    };
+                    postings.push(Posting { document: index, score: frequency });
                 }
                 for key in trigrams(&document.normalized_name) {
                     let postings = name_trigrams.entry(key).or_default();
@@ -452,6 +466,11 @@ impl SearchIndex {
                 documents.push(document);
             }
             source_ranges.push(start..documents.len());
+            // Tool ranking and source filtering use the same source text.
+            // Retain its unique tokens for later exact source queries.
+            let mut tokens: Vec<_> = shared_terms.into_keys().map(Cow::into_owned).collect();
+            tokens.sort_unstable();
+            source_tokens.push(tokens.into_boxed_slice());
         }
 
         let document_count = documents.len() as f64;
@@ -477,6 +496,7 @@ impl SearchIndex {
             term_postings,
             name_trigrams,
             source_ranges,
+            source_tokens,
         }
     }
 
@@ -592,28 +612,31 @@ fn postings_in_range<'a, T>(
     &matching[..end]
 }
 
+fn source_terms(source: &CatalogSource) -> TermFrequencies<'static> {
+    let mut frequencies = TermFrequencies::new();
+    add_text(&mut frequencies, &source.id, 1.5);
+    add_text(&mut frequencies, &source.raw_name, 1.5);
+    add_text(&mut frequencies, source.provenance.as_str(), 0.5);
+    add_text(&mut frequencies, &source.transport, 0.5);
+    if let Some(implementation) = &source.implementation {
+        add_text(&mut frequencies, &implementation.name, 0.75);
+        add_optional_text(&mut frequencies, implementation.title.as_deref(), 0.75);
+        add_optional_text(&mut frequencies, implementation.description.as_deref(), 0.5);
+    }
+    add_optional_text(&mut frequencies, source.instructions.as_deref(), 0.4);
+    frequencies
+}
+
 impl SearchDocument {
-    fn new(
+    fn new<'a>(
         source_index: usize,
         tool_index: usize,
-        source: &CatalogSource,
+        shared_terms: &'a TermFrequencies<'_>,
         tool: &CatalogTool,
-    ) -> (Self, HashMap<String, f64>) {
-        let mut term_frequency = HashMap::new();
-        add_text(&mut term_frequency, &source.id, 1.5);
-        add_text(&mut term_frequency, &source.raw_name, 1.5);
-        add_text(&mut term_frequency, source.provenance.as_str(), 0.5);
-        add_text(&mut term_frequency, &source.transport, 0.5);
-        if let Some(implementation) = &source.implementation {
-            add_text(&mut term_frequency, &implementation.name, 0.75);
-            add_optional_text(&mut term_frequency, implementation.title.as_deref(), 0.75);
-            add_optional_text(
-                &mut term_frequency,
-                implementation.description.as_deref(),
-                0.5,
-            );
-        }
-        add_optional_text(&mut term_frequency, source.instructions.as_deref(), 0.4);
+    ) -> (Self, TermFrequencies<'a>) {
+        let mut term_frequency = shared_terms.iter()
+            .map(|(term, &frequency)| (Cow::Borrowed(term.as_ref()), frequency))
+            .collect();
         add_text(&mut term_frequency, &tool.id, 5.0);
         add_text(&mut term_frequency, tool.raw.name.as_ref(), 5.0);
         add_optional_text(&mut term_frequency, tool.raw.title.as_deref(), 4.0);
@@ -638,19 +661,19 @@ impl SearchDocument {
     }
 }
 
-fn add_text(terms: &mut HashMap<String, f64>, text: &str, weight: f64) {
+fn add_text(terms: &mut TermFrequencies<'_>, text: &str, weight: f64) {
     for token in tokenize(text) {
-        *terms.entry(token).or_insert(0.0) += weight;
+        *terms.entry(Cow::Owned(token)).or_insert(0.0) += weight;
     }
 }
 
-fn add_optional_text(terms: &mut HashMap<String, f64>, text: Option<&str>, weight: f64) {
+fn add_optional_text(terms: &mut TermFrequencies<'_>, text: Option<&str>, weight: f64) {
     if let Some(text) = text {
         add_text(terms, text, weight);
     }
 }
 
-fn collect_schema_object_terms(object: &Map<String, Value>, terms: &mut HashMap<String, f64>) {
+fn collect_schema_object_terms(object: &Map<String, Value>, terms: &mut TermFrequencies<'_>) {
     for (key, value) in object {
         match key.as_str() {
             "properties" | "$defs" | "definitions" => {
@@ -682,7 +705,7 @@ fn collect_schema_object_terms(object: &Map<String, Value>, terms: &mut HashMap<
     }
 }
 
-fn collect_schema_terms(value: &Value, terms: &mut HashMap<String, f64>) {
+fn collect_schema_terms(value: &Value, terms: &mut TermFrequencies<'_>) {
     match value {
         Value::Object(object) => collect_schema_object_terms(object, terms),
         Value::Array(values) => {
@@ -757,37 +780,6 @@ fn unique_identifier(base: String, used: &mut HashSet<String>) -> String {
         }
     }
     unreachable!("identifier space exhausted")
-}
-
-fn source_matches(source: &CatalogSource, query_terms: &[String]) -> bool {
-    if query_terms.is_empty() {
-        return true;
-    }
-    let mut searchable = format!(
-        "{} {} {} {}",
-        source.id,
-        source.raw_name,
-        source.provenance.as_str(),
-        source.transport
-    );
-    if let Some(implementation) = &source.implementation {
-        searchable.push(' ');
-        searchable.push_str(&implementation.name);
-        if let Some(title) = &implementation.title {
-            searchable.push(' ');
-            searchable.push_str(title);
-        }
-        if let Some(description) = &implementation.description {
-            searchable.push(' ');
-            searchable.push_str(description);
-        }
-    }
-    if let Some(instructions) = &source.instructions {
-        searchable.push(' ');
-        searchable.push_str(instructions);
-    }
-    let tokens = tokenize(&searchable).into_iter().collect::<HashSet<_>>();
-    query_terms.iter().all(|term| tokens.contains(term))
 }
 
 fn truncate_chars(text: &str, limit: usize) -> String {
