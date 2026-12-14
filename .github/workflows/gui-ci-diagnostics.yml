@@ -1,4 +1,4 @@
-name: Tk GUI diagnostics
+name: Focused desktop and installer validation
 on:
   push:
     branches: [fix/native-ci-gui-diagnostics]
@@ -22,3 +22,101 @@ jobs:
       - name: Run the complete portable Python suite with isolated Tk fixtures
         working-directory: packaging
         run: python -u -B -m unittest -v test_control_panel test_managed_bridge test_workspace_sync test_development_tools test_desktop_style test_package_windows_installer test_package_unix_installer test_retire_macos_preview test_bench_measure
+  windows_installer:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Toolchains
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+      - name: Restore Cargo dependencies and compiled dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: windows-2025-native
+          workspaces: |
+            . -> target/cargo-ci
+            tools/arch-check -> ../../target/arch-check
+          cache-bin: "false"
+          cache-workspace-crates: "false"
+          # Later GUI or installer failures need not discard compiled dependencies.
+          cache-on-failure: "true"
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Release executable
+        id: release_executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target-dir target/cargo-ci -j 4
+          binary=codex-free
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            binary+=.exe
+          fi
+          mkdir -p target/release
+          cp "target/cargo-ci/release/$binary" "target/release/$binary"
+          printf 'path=target/release/%s\n' "$binary" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build native Windows capture launcher
+        if: runner.os == 'Windows'
+        run: cargo build --release --locked --manifest-path packaging/chatgpt_capture/windows-launcher/Cargo.toml
+      - name: Package portable release
+        run: python -B packaging/package_release.py
+      - name: Verify the extracted Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scratch = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          Expand-Archive -LiteralPath target/plus-dist/codex-free-plus-windows-x86_64.zip -DestinationPath $scratch
+          $binary = Join-Path $scratch 'codex-free.exe'
+          & $binary --version
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged executable failed --version' }
+          $project = New-Item -ItemType Directory -Path (Join-Path $scratch 'workspace')
+          $config = Join-Path $scratch 'smoke.json'
+          '{"codexMcp":{"enabled":false}}' | Set-Content -LiteralPath $config -Encoding ascii
+          $report = & $binary --work-dir $project.FullName --config $config --check-config
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged executable failed its configuration check' }
+          # The CLI writes configuration diagnostics before the one-line report.
+          $result = $report | Select-Object -Last 1 | ConvertFrom-Json
+          if ($result.valid -ne $true) { throw 'Configuration report was invalid' }
+      - name: Build per-user Windows setup
+        if: runner.os == 'Windows'
+        run: python -B packaging/package_windows_installer.py
+      - name: Verify Windows installer and uninstaller in runner scratch
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $install = Join-Path $env:RUNNER_TEMP ("cfp install " + [guid]::NewGuid().ToString())
+          $setup = (Resolve-Path target/plus-dist/codex-free-plus-windows-x86_64-setup.exe).Path
+          $process = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=""$install""" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Setup failed: $($process.ExitCode)" }
+          $uninstaller = Join-Path $install 'unins000.exe'
+          try {
+            & (Join-Path $install 'codex-free.exe') --version
+            if ($LASTEXITCODE -ne 0) { throw 'Installed executable failed' }
+            if (-not (Test-Path -LiteralPath (Join-Path $install 'launch_control_panel.cmd'))) { throw 'Missing installed launcher' }
+            python -B packaging/verify_installed_release.py --installed $install
+            if ($LASTEXITCODE -ne 0) { throw 'Installed MCP smoke test failed' }
+          } finally {
+            $process = Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
+            if ($process.ExitCode -ne 0 -or (Test-Path -LiteralPath (Join-Path $install 'codex-free.exe'))) { throw 'Uninstall failed' }
+          }
+      - name: Upload Windows archive and setup
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-free-plus-windows-2025-${{ runner.arch }}
+          path: |
+            target/plus-dist/*.zip
+            target/plus-dist/*.exe
+            target/plus-dist/*.sha256
+          if-no-files-found: error
+          retention-days: 7
