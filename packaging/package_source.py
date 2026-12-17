@@ -65,6 +65,7 @@ UI_SKILL_FILES = {
     ".agents/skills/ui-ux-design/REFERENCES.md",
 }
 REQUIRED = ROOT_FILES - {"codspeed.yml"} | {
+    "docs/REFERENCE.md",
     "src/main.rs", "src/lib.rs", "src/tools/dispatch_read.c",
     "src/review_prism.js", "src/review_prism.LICENSE",
     "macos-app/build.sh", "macos-app/CodexFreeApp.swift",
@@ -85,7 +86,10 @@ REQUIRED = ROOT_FILES - {"codspeed.yml"} | {
     "packaging/chatgpt_capture/windows-launcher/Cargo.lock",
     "packaging/chatgpt_capture/windows-launcher/src/main.rs",
 }
-PUBLIC_DOCS = {"docs/ARCHITECTURE.md", "docs/CONTEXT_AND_MEMORY.md", "docs/LARGE_PROJECTS.md"}
+PUBLIC_DOCS = {
+    "docs/ARCHITECTURE.md", "docs/CONTEXT_AND_MEMORY.md",
+    "docs/LARGE_PROJECTS.md", "docs/REFERENCE.md",
+}
 WINDOWS_RESERVED = re.compile(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]", re.I)
 WINDOWS_FORBIDDEN = re.compile(r'[<>:"\\|?*\x00-\x1f]')
 RETIRED_DESKTOP_NAMES = {"desktop-assist", "desktop-assistant", "codex-free-desktop-assist",

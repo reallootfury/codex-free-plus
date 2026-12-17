@@ -606,7 +606,9 @@ ChatGPT browser capture or automatic retry. Pending turns must be
 recovered or explicitly abandoned after the sender stops; never
 blindly resend the same turn. If archive_pending, use spool-drain
 --conversation host:SESSION --confirm. Recall captured messages
-under spool:host:SESSION. See README for retirement and limits.
+under spool:host:SESSION. See the
+[native text client reference](../docs/CONTEXT_AND_MEMORY.md#native-text-conversation-client)
+for retirement and limits.
 
 ## Building the source
 
