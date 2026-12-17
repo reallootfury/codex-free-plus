@@ -17,6 +17,7 @@ WORKLOADS = {
     "listener-poll": ("bench_listener_poll.py", (), False),
     "managed-events": ("bench_managed_events.py", (), False),
     "connection-inventory": ("bench_connection_inventory.py", ("--mode", "overview-combined", "--trials", "1"), False),
+    "connection-inventory-repeated": ("bench_connection_inventory.py", ("--mode", "overview-cached", "--trials", "12"), False),
     "desktop-connections": ("bench_connection_inventory.py", ("--mode", "desktop-combined", "--trials", "1"), False),
     "mcp-cold-start": ("bench_cold_start.py", ("--samples", "1"), True),
     "mcp-workload": ("bench_mcp_workload.py", (), True),

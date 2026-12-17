@@ -1322,6 +1322,7 @@ def build_panel(root, preferences_path=None):
     connections_cards.grid(row=2, column=0, columnspan=3, sticky="ew")
     connections_cards.columnconfigure(0, weight=1)
     connection_rows = []
+    connection_cache = {}
     rendered_connections = None
     connection_widgets = {}
     def reveal_connection_key(row):
@@ -1426,8 +1427,8 @@ def build_panel(root, preferences_path=None):
         results = queue.Queue(maxsize=1)
         def worker():
             try:
-                results.put(connection_inspection(known, selected) if combined else
-                            {"connections": connection_inventory(known), "inventory": None})
+                results.put(connection_inspection(known, selected, cache=connection_cache) if combined else
+                            {"connections": connection_inventory(known, cache=connection_cache), "inventory": None})
             except (OSError, ValueError, RuntimeError):
                 results.put(None)
         def poll():

@@ -6,6 +6,8 @@ options:
   warmup-time: "1s"
   max-time: "5s"
 benchmarks:
+  - name: manager-connection-overview
+    exec: python3 -B packaging/bench_connection_inventory.py --mode overview-cached --trials 12
   - name: workspace-file-relay
     exec: python3 -B packaging/bench_workspace_sync.py
   - name: workspace-relay-bounded

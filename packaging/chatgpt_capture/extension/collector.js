@@ -574,13 +574,22 @@
     return revision;
   }
 
+  function nextWalkNode(walk) {
+    const {walker} = walk;
+    if (walk.skipSubtree) {
+      walk.skipSubtree = false;
+      if (walker.currentNode.matches?.(protocol.hiddenSelector)) return protocol.nextAfterSubtree(walker);
+    }
+    return walker.nextNode();
+  }
+
   function nextFocused(state) {
     const {root} = state.sweep;
     while (state.focusWalk || state.focus.size) {
       if (state.focusWalk) {
         const {scope, walker} = state.focusWalk;
         if (root.contains(scope) && scope.contains(walker.currentNode)) {
-          const node = walker.nextNode();
+          const node = nextWalkNode(state.focusWalk);
           if (node) return node;
         } else {
           // A queued visible region can be recycled before the focused
@@ -599,6 +608,7 @@
         state.dirty = true;
         continue;
       }
+      if (protocol.hasVisibilityMask(scope)) continue;
       if (subtree) {
         state.focusWalk = {scope, walker: document.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT)};
       }
@@ -609,7 +619,7 @@
 
   function nextFull(sweep) {
     if (sweep.done) return null;
-    const node = sweep.walker.nextNode();
+    const node = nextWalkNode(sweep);
     if (!node) {
       sweep.done = true;
       sweep.traversed = true;
@@ -666,6 +676,15 @@
         : nextFull(state.sweep) ?? nextFocused(state);
       if (!element) break;
       increment(state, "scanned");
+      // Extraction rejects explicit masks for both the element and all
+      // descendants. Advance each matching cursor past a parked subtree
+      // without spending later slices on the excluded transcript. An
+      // attribute change can enqueue the subtree when it becomes visible.
+      if (element.matches?.(protocol.hiddenSelector)) {
+        if (state.sweep.walker?.currentNode === element) state.sweep.skipSubtree = true;
+        if (state.focusWalk?.walker.currentNode === element) state.focusWalk.skipSubtree = true;
+        continue;
+      }
       if (seen?.has(element)) continue;
       // Classify once per walked node; the extraction path reuses the
       // same marker rather than repeating selectors and ID parsing.
@@ -862,7 +881,7 @@
           "data-conversation-transcript", "data-user-message-bubble", "data-user-message-copy",
           "data-assistant-markdown", "data-response-body", "data-markdown-text-style",
           "data-chatgpt-search-unit-key", "data-content-search-unit-key", "data-chatgpt-search-message-ids",
-          "data-message-role", "data-message-complete", "aria-label"]
+          "data-message-role", "data-message-complete", "data-chatgpt-composer", "aria-label"]
       });
       state.emptyRetries = 0;
       schedule(state, 0);
@@ -1166,8 +1185,14 @@
         if (state.observing && records.length) markGap(state);
         return;
       }
-      const root = captureRoot();
-      const active = streaming();
+      // The root and stop-button selectors depend on elements and their
+      // attributes. A bounded batch of character-data-only changes cannot
+      // change either match, and any preceding structural change already
+      // scheduled a full check. Scan and async delivery still revalidate.
+      const textOnly = state.root?.isConnected === true && records.length <= maxMutationRecords &&
+        records.every(record => record.type === "characterData");
+      const root = textOnly ? state.root : captureRoot();
+      const active = textOnly ? state.streaming : streaming();
       // A bounded callback can skip transient rows in an oversized
       // mutation burst. A later full scan cannot certify that history.
       if (root && records.length > maxMutationRecords) markGap(state);

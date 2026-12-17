@@ -934,7 +934,7 @@ test("collector finds real protocol candidates under a role-main fallback and re
   const style={display:"block",visibility:"visible",opacity:"1",contentVisibility:"visible"};
   let receive, now=0;
   const timers=[],captures=[];
-  const wrapper={matches:()=>true,closest:()=>null,checkVisibility:()=>false,
+  const wrapper={matches:selector=>selector==="[data-message-author-role]",closest:()=>null,checkVisibility:()=>false,
     style:{...style,display:"contents"},dataset:{messageAuthorRole:"user",messageId:id}};
   const prose={closest:()=>null,checkVisibility:()=>true,innerText:"Synthetic visible test",
     ownerDocument:{createTreeWalker:()=>{let done=false;return {nextNode:()=>done?null:(done=true,{length:22})};}}};
@@ -972,6 +972,105 @@ test("collector finds real protocol candidates under a role-main fallback and re
     assert.equal(result.diagnostics.submitted,1);
     assert.equal(result.diagnostics.committed,1);
   });
+});
+
+test("collector prunes explicitly masked subtrees and observes rows when unmasked", async (t) => {
+  let receive, mutate, now = 0, visits = 0;
+  const timers = [], captures = [], reports = [];
+  const validSender = {id:"extension-id"};
+  const visible = {id, role:"user", text:"Current visible conversation text"};
+  const branches = ["[hidden]", '[aria-hidden="true"]', "[inert]"].map((mask, index) => ({
+    mask,
+    children:Array.from({length:2048}, (_, i) => i === 2047 ? {
+      id:`20000000-0000-4000-a000-${String(index).padStart(12,"0")}`,
+      role:"user", text:`Parked conversation text ${index}`
+    } : {})
+  }));
+  const root = {children:[{children:branches}, visible]};
+  function mapTree(node, parentElement) {
+    Object.assign(node, {
+      parentElement, nodeType:1,
+      matches(selector) {return selector.split(",").some(term =>
+        term === this.mask || (term === "[data-message-author-role]" && !!this.role));},
+      closest(selector) {
+        for (let item=this; item; item=item.parentElement) if(item.matches(selector)) return item;
+        return null;
+      },
+      contains(target) {
+        for (let item=target; item; item=item.parentElement) if(item===this) return true;
+        return false;
+      }
+    });
+    for (const child of node.children ?? []) mapTree(child, node);
+  }
+  mapTree(root);
+  const context = runtime({
+    location:{href:url}, performance:{now:()=>now}, NodeFilter:{SHOW_ELEMENT:1},
+    crypto:{subtle:{digest:async (_, data)=>createHash("sha256").update(data).digest()}},
+    MutationObserver:class {constructor(callback){mutate=callback;} observe(){} disconnect(){}},
+    setInterval:()=>1, clearInterval(){},
+    setTimeout(fn,delay){const timer={fn,delay};timers.push(timer);return timer;},
+    clearTimeout(timer){if(timer)timer.cancelled=true;},
+    document:{
+      body:{}, visibilityState:"visible", querySelector:selector=>selector==="main"?root:null,
+      createTreeWalker(scope){
+        return {
+          root:scope, currentNode:scope,
+          nextNode(){
+            const node=this.currentNode.children?.[0];
+            if (node) {visits++;return this.currentNode=node;}
+            while (this.currentNode!==scope) {
+              const sibling=this.nextSibling();
+              if (sibling) return sibling;
+              this.parentNode();
+            }
+            return null;
+          },
+          nextSibling(){
+            if (this.currentNode===scope) return null;
+            const siblings=this.currentNode.parentElement.children;
+            const node=siblings[siblings.indexOf(this.currentNode)+1];
+            if (node) {visits++;return this.currentNode=node;}
+            return null;
+          },
+          parentNode(){return this.currentNode===scope?null:(this.currentNode=this.currentNode.parentElement);}
+        };
+      }
+    },
+    chrome:{runtime:{id:validSender.id,onMessage:{addListener:fn=>receive=fn},sendMessage:async event=>{
+      if (event.type==="capture") captures.push(...event.messages);
+      if (event.type==="captureCoverage") reports.push(event.gap);
+      return true;
+    }}}
+  });
+  const protocol=context.codexFreeCaptureProtocol;
+  context.codexFreeCaptureProtocol={...protocol,
+    messageMarker:()=>null,
+    visibleMessage:node=>node.role&&!protocol.hasVisibilityMask(node)?{...node,element:node}:null
+  };
+  vm.runInContext(source("collector.js"),context);
+  async function drain(){
+    for (let i=0;timers.length&&i<100;i++) {
+      const timer=timers.shift();
+      if (timer.cancelled) continue;
+      now+=timer.delay;
+      timer.fn();
+      await new Promise(resolve=>setImmediate(resolve));
+    }
+    assert.equal(timers.length,0);
+  }
+  receive({type:"startRemembered",conversation:id},validSender,ack=>assert.equal(ack,true));
+  await drain();
+  assert.deepEqual(captures.map(message=>message.text),[visible.text]);
+  assert.deepEqual(reports,[false]);
+  t.diagnostic(`initial sweep visited ${visits} nodes across ${branches.length*2048} masked descendants`);
+  assert.equal(visits,5,"the full sweep must skip parked descendants and reach the following visible sibling");
+
+  delete branches[1].mask;
+  mutate([{type:"attributes",attributeName:"aria-hidden",target:branches[1]}]);
+  await drain();
+  assert.deepEqual(captures.map(message=>message.text),[visible.text,"Parked conversation text 1"]);
+  assert.deepEqual(reports,[false],"unmasking is a normal additional observation");
 });
 
 for (const {mask,alternate} of [{mask:"[hidden]",alternate:true},
@@ -2488,6 +2587,7 @@ test("a new stream interrupting confirmed assistant delivery reports uncertain c
 
 test("a mounted or edited virtual row is collected without revisiting its loaded prefix", async (t) => {
   let receive, changed, finishBuffered;
+  let selectorQueries = 0, watchedAttributes;
   let duringDigest;
   let holdNext = false;
   let reads = 0;
@@ -2503,7 +2603,8 @@ test("a mounted or edited virtual row is collected without revisiting its loaded
   }));
   const root = {
     nodeType: 1,
-    contains: (node) => node === root || rows.includes(node),
+    isConnected: true,
+    contains: (node) => node === root || rows.includes(node) || rows.includes(node.parentElement),
     querySelector: (selector) => rows.find((row) => selector.includes(row.id)) ?? null,
   };
   const context = runtime({
@@ -2517,10 +2618,17 @@ test("a mounted or edited virtual row is collected without revisiting its loaded
       update?.();
       return hash;
     }}},
-    MutationObserver: class { constructor(callback) { changed = callback; } observe() {} disconnect() {} },
+    MutationObserver: class {
+      constructor(callback) { changed = callback; }
+      observe(_root, options) { watchedAttributes = options.attributeFilter; }
+      disconnect() {}
+    },
     setInterval() { return 1; }, clearInterval() {}, clearTimeout(timer) { if(typeof timer==="object"&&timer)timer.cancelled=true; },
     setTimeout(fn, delay) { if(delay>=60000){const timer={fn,delay};deliveryTimers.push(timer);return timer;}timers.push({fn, delay}); return 1; },
-    document: {body: {}, visibilityState: "visible", querySelector: (selector) => selector === "main" ? root : null,
+    document: {body: {}, visibilityState: "visible", querySelector(selector) {
+      selectorQueries++;
+      return selector === "main" ? root : null;
+    },
       createTreeWalker(node) {
         walkedScopes.push(node);
         let i = 0;
@@ -2577,7 +2685,15 @@ test("a mounted or edited virtual row is collected without revisiting its loaded
   const tail = rows.at(-1);
   tail.text = "Edited rendered tail";
   const editedFrom = reads;
-  changed([{type: "characterData", target: tail}]);
+  const textEdit = {type:"characterData", target:{nodeType:3, parentElement:tail}};
+  const beforeTextEdits = selectorQueries;
+  for (let i=0;i<128;i++) changed([textEdit]);
+  const textQueryCount = selectorQueries - beforeTextEdits;
+  t.diagnostic(`${textQueryCount} document selector queries for 128 text-only observer callbacks`);
+  assert.equal(textQueryCount,0,"text-only edits must reuse the selected root and streaming state");
+  assert.ok(watchedAttributes.includes("data-chatgpt-composer"),"watch every attribute that can change streaming detection");
+  changed([textEdit,{type:"attributes",attributeName:"data-chatgpt-composer",target:{nodeType:1}}]);
+  assert.ok(selectorQueries>beforeTextEdits,"structural selector changes must still revalidate from the document");
   const editDelay = timers[0]?.delay;
   await drain();
   assert.equal(captures.at(-1).text, tail.text);

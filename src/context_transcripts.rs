@@ -1658,6 +1658,41 @@ fn recall_assistant_evidence(cfg:&AppConfig,goal:&str)->R<(String,bool)>{
     Ok(result)
 }
 
+// An exact conversation has its own ordered row range. For common literals,
+// fill the requested page there without walking cross-chat trigram matches.
+// Bound the probe for rare literals and large messages before using FTS.
+fn scoped_literal_candidates(
+    conn: &Connection,
+    conversation: &str,
+    before: i64,
+    literal: &str,
+    count: usize,
+) -> R<Option<Vec<i64>>> {
+    const PROBE_ROWS: usize = 128;
+    const PROBE_BYTES: usize = 256 * 1024;
+    let mut statement = conn.prepare_cached(
+        "SELECT id,body_fold FROM transcript_messages
+         WHERE conversation=?1 AND id<?2 ORDER BY id DESC LIMIT ?3",
+    ).map_err(err)?;
+    let mut rows = statement.query(params![conversation, before, PROBE_ROWS + 1]).map_err(err)?;
+    let finder = memchr::memmem::Finder::new(literal.as_bytes());
+    let mut remaining = PROBE_BYTES;
+    let mut ids = Vec::with_capacity(count);
+    for _ in 0..PROBE_ROWS {
+        let Some(row) = rows.next().map_err(err)? else { return Ok(Some(ids)); };
+        let body = row.get_ref(1).map_err(err)?.as_bytes().map_err(err)?;
+        let Some(left) = remaining.checked_sub(body.len()) else { return Ok(None); };
+        remaining = left;
+        if finder.find(body).is_some() {
+            ids.push(row.get(0).map_err(err)?);
+            if ids.len() == count {
+                return Ok(Some(ids));
+            }
+        }
+    }
+    Ok(rows.next().map_err(err)?.is_none().then_some(ids))
+}
+
 fn recall_in_role(cfg:&AppConfig,args:&Value,conn:Option<&Connection>,assistant_only:bool)->R<(String,bool)>{
     enabled(cfg)?;
     let conversation=optional_label(args,"conversation")?;
@@ -1786,10 +1821,18 @@ fn recall_in_role(cfg:&AppConfig,args:&Value,conn:Option<&Connection>,assistant_
                 units=json_payload_bytes(&text);
             }
             let stem_used=stem_ids.is_some();
+            let indexed_literal = literal.as_ref()
+                .filter(|s| !alternate && s.chars().take(3).count() == 3);
+            let scoped_ids = if let (Some(chat), Some(needle)) = (conversation, indexed_literal) {
+                scoped_literal_candidates(conn, chat, boundary, needle, (limit + 1) as usize)?
+            } else {
+                None
+            };
+            let scoped_literal = scoped_ids.is_some();
             let sql=if forward.is_some() {
                 format!("SELECT {columns} FROM transcript_messages n
                     WHERE ?1='' AND n.conversation=?2 AND n.id>?3 ORDER BY n.id ASC LIMIT ?4")
-            }else if let Some(ids)=stem_ids{
+            }else if let Some(ids)=scoped_ids.or(stem_ids){
                 phrase=serde_json::to_string(&ids).map_err(err)?;
                 format!("SELECT {columns} FROM json_each(?1) pool JOIN transcript_messages n ON n.id=pool.value ORDER BY pool.key")
             }else if coverage&&alias_terms.is_empty(){
@@ -1806,8 +1849,8 @@ fn recall_in_role(cfg:&AppConfig,args:&Value,conn:Option<&Connection>,assistant_
             }else if !terms.is_empty(){
                 let order=if ranked{"transcript_fts.rank ASC,n.id DESC"}else{"n.id DESC"};
                 format!("SELECT {columns} FROM transcript_fts JOIN transcript_messages n ON n.id=transcript_fts.rowid WHERE transcript_fts MATCH ?1 AND {scope} AND n.id<?3{revisions} ORDER BY {order} LIMIT ?4")
-            }else if !alternate&&literal.as_ref().is_some_and(|s|s.chars().take(3).count()==3){
-                phrase=transcript_rank::fts_phrase(std::slice::from_ref(literal.as_ref().unwrap())," AND ");
+            }else if let Some(needle)=indexed_literal{
+                phrase=transcript_rank::fts_phrase(std::slice::from_ref(needle)," AND ");
                 format!("SELECT {columns} FROM transcript_fts JOIN transcript_messages n ON n.id=transcript_fts.rowid
                     WHERE transcript_fts MATCH ?1 AND {scope} AND n.id<?3 AND instr(n.body_fold,?6)>0 ORDER BY n.id DESC LIMIT ?4")
             }else{
@@ -1818,11 +1861,10 @@ fn recall_in_role(cfg:&AppConfig,args:&Value,conn:Option<&Connection>,assistant_
             let evidence = (coverage_matches.is_some() && !keys_only && terms.len() > 1)
                 .then(|| transcript_rank::EvidenceWindows::new(&terms, goal))
                 .transpose()?;
-            let indexed_literal=terms.is_empty()&&!alternate&&literal.as_ref().is_some_and(|s|s.chars().take(3).count()==3);
-            let mut result=if indexed_literal{
+            let mut result=if indexed_literal.is_some()&&!scoped_literal{
                 stmt.query(params![phrase,conversation,boundary,limit+1,keys_only,literal]).map_err(err)?
             }else{
-                stmt.query(params![if terms.is_empty(){literal.as_deref().unwrap_or("")}else{&phrase},conversation,boundary,limit+1,keys_only]).map_err(err)?
+                stmt.query(params![if terms.is_empty()&&!scoped_literal{literal.as_deref().unwrap_or("")}else{&phrase},conversation,boundary,limit+1,keys_only]).map_err(err)?
             };
             while let Some(row)=result.next().map_err(err)?{
                 if count==limit{more=true;break;}
@@ -2526,17 +2568,24 @@ mod tests{
         }
         for needle in ["ÉTÉ","\"quoted\"","🚀","🚀🚀🚀","i\u{307}st","ος","a+b"," x ","\n","line\nbreak","% _","*","missing","  y"]{
             let folded=needle.to_lowercase();
-            let expected=bodies.iter().enumerate().rev().filter(|(_,b)|b.to_lowercase().contains(&folded))
-                .map(|(i,_)|format!("m{i}")).collect::<Vec<_>>();
-            let mut actual=Vec::new();
-            let mut q=json!({"query":needle,"limit":1,"keys_only":false});
-            loop{
-                let page=read(&cfg,q.clone());
-                for row in page["messages"].as_array().unwrap(){actual.push(row["message_id"].as_str().unwrap().to_owned());}
-                if page["next_before_message"].is_null(){break;}
-                q["before_message"]=page["next_before_message"].clone();
+            for chat in [None, Some("a"), Some("b")] {
+                let expected = bodies.iter().enumerate().rev()
+                    .filter(|(i,b)| chat.is_none_or(|name| name == if i % 2 == 0 { "a" } else { "b" })
+                        && b.to_lowercase().contains(&folded))
+                    .map(|(i,_)| format!("m{i}")).collect::<Vec<_>>();
+                let mut actual = Vec::new();
+                let mut q = json!({"query":needle,"limit":1,"keys_only":false});
+                if let Some(name) = chat { q["conversation"] = json!(name); }
+                loop {
+                    let page = read(&cfg, q.clone());
+                    for row in page["messages"].as_array().unwrap() {
+                        actual.push(row["message_id"].as_str().unwrap().to_owned());
+                    }
+                    if page["next_before_message"].is_null() { break; }
+                    q["before_message"] = page["next_before_message"].clone();
+                }
+                assert_eq!(actual, expected, "needle {needle:?}, conversation {chat:?}");
             }
-            assert_eq!(actual,expected,"needle {needle:?}");
         }
     }
     #[test]
@@ -2901,6 +2950,37 @@ mod tests{
         assert_eq!(scan["messages"].as_array().unwrap().len(),2);
         assert_eq!(read(&cfg,json!({"conversation":"missing","query":"renderer"}))["messages"],json!([]));
         assert_eq!(read(&cfg,json!({"query":"renderer","limit":1}))["messages"][0]["conversation"],"new");
+    }
+    #[test]
+    fn scoped_literal_recall_keeps_older_matches_after_the_probe_budget() {
+        let (_root, cfg) = fixture();
+        let chat = "web-visible:probe-test";
+        import(&cfg, chat, &[
+            message("oldest", "user", "ÉTÉ marker first"),
+            message("older", "assistant", "ÉTÉ marker second"),
+        ], "now").unwrap();
+        let noise = (0..129).map(|i| message(&format!("skip-{i}"), "assistant", "unrelated text"))
+            .collect::<Vec<_>>();
+        import(&cfg, chat, &noise, "now").unwrap();
+        import(&cfg, "another-chat", &[message("other", "assistant", "ÉTÉ marker elsewhere")], "now").unwrap();
+
+        let mut query = json!({"conversation":chat,"query":"ÉTÉ marker","limit":1,"keys_only":false});
+        let page = read(&cfg, query.clone());
+        assert_eq!(page["messages"][0]["message_id"], "older");
+        assert_eq!(page["messages"][0]["excerpt"], "ÉTÉ marker second");
+        assert!(page["messages"][0]["excerpt_contains_literal"].as_bool().unwrap());
+        query["before_message"] = page["next_before_message"].clone();
+        let page = read(&cfg, query);
+        assert_eq!(page["messages"][0]["message_id"], "oldest");
+        assert!(page["next_before_message"].is_null());
+
+        let large = "nested ".repeat(40_000);
+        import(&cfg, chat, &[message("large", "assistant", &large)], "now").unwrap();
+        let page = read(&cfg, json!({"conversation":chat,"query":"ÉTÉ marker","limit":3}));
+        assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(page["messages"][0]["message_id"], "older");
+        assert_eq!(page["messages"][1]["message_id"], "oldest");
+        assert!(page["next_before_message"].is_null());
     }
     #[test]
     fn batched_transcript_reads_match_single_reads_and_fail_atomically(){

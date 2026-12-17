@@ -60,6 +60,41 @@ class DevelopmentToolsTests(unittest.TestCase):
             self.assertIsNotNone(report["inventory"]["issue"])
             self.assertFalse(report["connections"][1]["readable"])
 
+    def test_connection_refresh_cache_rechecks_paths_and_only_reparses_changes(self):
+        from development_tools import connection_inspection, connection_inventory
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            first, second = root / "first.json", root / "second.json"
+            first.write_text('{"mcpServers":{"Alpha":{"command":"private-1"}}}', encoding="utf-8")
+            second.write_text('{"mcpServers":{"Bravo":{"command":"private-2"}}}', encoding="utf-8")
+            paths = [str(first), str(second)]
+            cache = {}
+            initial = connection_inspection(paths, str(first), discover=False, cache=cache)
+            initial["connections"][0]["integrations"].clear()
+            initial["inventory"]["rows"].clear()
+            with patch("development_tools.json.loads", wraps=json.loads) as parse:
+                repeated = connection_inspection(paths, str(first), discover=False, cache=cache)
+                self.assertEqual(parse.call_count, 0)
+                self.assertEqual(repeated["connections"][0]["integrations"], ["Alpha"])
+                self.assertEqual(len(repeated["inventory"]["rows"]), 1)
+
+                replacement = root / "replace.json"
+                replacement.write_text('{"mcpServers":{"Delta":{"command":"private-3"}}}', encoding="utf-8")
+                info = second.stat()
+                os.utime(replacement, ns=(info.st_atime_ns, info.st_mtime_ns))
+                replacement.replace(second)
+                updated = connection_inspection(paths, str(second), discover=False, cache=cache)
+                self.assertEqual(parse.call_count, 1)
+                self.assertEqual(updated["connections"][1]["integrations"], ["Delta"])
+                self.assertEqual(updated["inventory"]["names"], ["Delta"])
+                self.assertNotIn("private-3", repr(cache))
+
+                second.unlink()
+                rows = connection_inventory(paths, discover=False, cache=cache)
+                self.assertFalse(rows[1]["readable"])
+                self.assertNotIn(str(second), cache)
+                self.assertEqual(parse.call_count, 1)
+
     def test_connection_inventory_discovers_standard_nested_mac_config(self):
         from development_tools import connection_inventory, connection_display_name
         with tempfile.TemporaryDirectory() as directory:

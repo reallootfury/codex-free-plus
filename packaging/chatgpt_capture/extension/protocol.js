@@ -554,6 +554,7 @@
     maxFrameBytes, maxLargeFrameBytes, legacyLargeFrameBytes, normalTextBytes, legacyTextBytes, maxTextBytes, maxMessages, validText, validMessage,
     revision, revisionHash, revisionFromHash, fitMessage,fitValidatedMessage,messageTier,largeMessage,largeRequest,extendedMessage,extendedRequest,
     visibleMessage, hasVisibleMessageAnchor, messageSelector, messageMarker, containingMessage,
-    replacementMessageElements,visibleHistoryInventory,firstUnmaskedElement,hasVisibilityMask
+    replacementMessageElements,visibleHistoryInventory,firstUnmaskedElement,hasVisibilityMask,
+    hiddenSelector,nextAfterSubtree
   });
 })();

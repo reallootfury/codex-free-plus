@@ -83,7 +83,7 @@ test("real capture pipeline: "+fixture+" rendered fixture becomes archived messa
   vm.runInContext(source("service-worker.js"),worker);
   const text=durable?"Synthetic pipeline capture fixture 🚀 "+String.fromCharCode(92,34,10).repeat(fixture==="extended-transcript"?699000:300000)+" Final large-message receipt QZ-116":"Synthetic pipeline capture fixture";
   const style={display:"block",visibility:"visible",opacity:"1",contentVisibility:"visible"};
-  const message={matches:()=>true,closest:()=>null,checkVisibility:()=>false,
+  const message={matches:selector=>selector==="[data-message-author-role]",closest:()=>null,checkVisibility:()=>false,
     style:{...style,display:"contents"},dataset:{messageAuthorRole:"user",messageId:id}};
   const prose={closest:()=>null,checkVisibility:()=>true,innerText:text,
     ownerDocument:{createTreeWalker(){let done=false;return {nextNode:()=>done?null:(done=true,{length:text.length})};}}};

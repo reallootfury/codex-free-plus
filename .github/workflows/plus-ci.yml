@@ -149,6 +149,8 @@ jobs:
             python -B packaging/bench_measure.py "$workload" --binary "$RELEASE_BINARY" --trials 1 --warmups 0 \
               > "target/performance-smoke/$workload.json"
           done
+          python -B packaging/bench_measure.py connection-inventory-repeated --trials 1 --warmups 0 \
+            > target/performance-smoke/connection-inventory-repeated.json
           python -B packaging/eval_engineering_recall.py --binary "$RELEASE_BINARY" --check-invariants \
             > target/performance-smoke/engineering-recall.json
       - name: Isolated managed compiler cache smoke test

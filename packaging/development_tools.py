@@ -6,6 +6,7 @@ changes require a separate review and retain an original-file backup.
 """
 import argparse
 import codecs
+from copy import deepcopy
 from functools import lru_cache
 import hashlib
 from itertools import islice
@@ -1089,19 +1090,24 @@ def tunnel_editor(path, request):
     return {"saved": True, "restart_required": True}
 
 
-def connection_inventory(paths, *, discover=True):
+def connection_inventory(paths, *, discover=True, cache=None):
     """One bounded read per local config; never return API keys or references."""
-    return _connection_inspection(paths, discover=discover)["connections"]
+    return _connection_inspection(paths, discover=discover, cache=cache)["connections"]
 
 
-def connection_inspection(paths, selected, *, discover=True):
+def connection_inspection(paths, selected, *, discover=True, cache=None):
     """Reuse the selected configuration read for its local MCP detail report."""
     if not isinstance(selected, str) or not Path(selected).is_absolute():
         raise ValueError("Select an absolute configuration path")
-    return _connection_inspection(paths, discover=discover, selected=os.path.abspath(selected))
+    return _connection_inspection(paths, discover=discover, selected=os.path.abspath(selected), cache=cache)
 
 
-def _connection_inspection(paths, *, discover, selected=None):
+def _connection_file_key(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid,
+            getattr(info, "st_file_attributes", 0), info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _connection_inspection(paths, *, discover, selected=None, cache):
     if not isinstance(paths, (list, tuple)) or len(paths) > 18:
         raise ValueError("Too many connection paths")
     known = dict.fromkeys(os.path.abspath(p) for p in paths if isinstance(p, str) and Path(p).is_absolute())
@@ -1127,21 +1133,45 @@ def _connection_inspection(paths, *, discover, selected=None):
             except OSError:
                 pass
     rows = []
+    # The desktop worker owns this cache. Retain summaries for the current
+    # candidates and detailed MCP rows for at most the selected connection.
+    next_cache = {}
     for filename in candidates:
         path = Path(filename)
+        include_details = filename == selected
+        raw = None
         row = {"path": filename, "tunnel": "", "credential": False,
                "integrations": [], "total": 0, "readable": False}
         try:
             if path.resolve(strict=True) != path:
                 raise ValueError("Linked config")
-            raw, info = config_read(path)
+            if cache is not None:
+                saved = cache.get(filename)
+                # Windows ctime can be creation time. Read through the same
+                # checks and compare content before reusing a parsed summary.
+                if os.name == "nt":
+                    raw, info = config_read(path)
+                    current_key = hashlib.sha256(raw).digest()
+                else:
+                    current_key = _connection_file_key(path.lstat()) if saved is not None else None
+                if saved is not None:
+                    key, summary, details = saved
+                    if current_key == key and (details is not None or not include_details):
+                        if filename in known or summary["tunnel"] or summary["total"]:
+                            rows.append(deepcopy(summary))
+                        if include_details:
+                            inventory = deepcopy(details)
+                        next_cache[filename] = (key, summary, details if include_details else None)
+                        continue
+            if raw is None:
+                raw, info = config_read(path)
             if os.name != "nt" and info.st_uid != os.getuid():
                 raise ValueError("Config belongs to another user")
             config = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
             if not isinstance(config, dict):
                 raise ValueError("Invalid config")
             row["readable"] = True
-            if filename == selected:
+            if include_details:
                 inventory = mcp_inventory_from_config(config, local_names=True)
             tunnel = config.get("openaiTunnel")
             if isinstance(tunnel, dict):
@@ -1156,10 +1186,17 @@ def _connection_inspection(paths, *, discover, selected=None):
                 row["integrations"] = [name for name in islice(servers, 8)
                                        if name.isprintable() and len(name.encode("utf-8", errors="replace")) <= 128
                                        and not any(0xD800 <= ord(c) <= 0xDFFF for c in name)]
+            if cache is not None:
+                key = current_key if os.name == "nt" else _connection_file_key(info)
+                next_cache[filename] = (key, deepcopy(row),
+                                        deepcopy(inventory) if include_details else None)
         except (OSError, ValueError, RuntimeError, TypeError, RecursionError):
             pass
         if filename in known or row["tunnel"] or row["total"]:
             rows.append(row)
+    if cache is not None:
+        cache.clear()
+        cache.update(next_cache)
     return {"connections": rows, "inventory": inventory}
 
 

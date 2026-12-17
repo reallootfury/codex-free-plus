@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-from development_tools import connection_inventory, mcp_inventory, tunnel_editor
+from development_tools import connection_inspection, connection_inventory, mcp_inventory, tunnel_editor
 
 
 def separate(paths):
@@ -24,7 +24,8 @@ def separate(paths):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=("separate", "combined", "overview-separate", "overview-combined", "desktop-separate", "desktop-combined"), required=True)
+    parser.add_argument("--mode", choices=("separate", "combined", "overview-separate", "overview-combined",
+                                           "overview-cached", "desktop-separate", "desktop-combined"), required=True)
     parser.add_argument("--trials", type=int, default=4)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="cf-connection-inventory-") as folder:
@@ -63,9 +64,9 @@ def main():
                 return {"connections": connection_inventory(paths, discover=False),
                         "inventory": mcp_inventory(selected, local_names=True)}
             expected = overview_separate()
-            if args.mode == "overview-combined":
-                from development_tools import connection_inspection
-                operation = lambda: connection_inspection(paths, selected, discover=False)
+            if args.mode in ("overview-combined", "overview-cached"):
+                cache = {} if args.mode == "overview-cached" else None
+                operation = lambda: connection_inspection(paths, selected, discover=False, cache=cache)
             else:
                 operation = overview_separate
             for _ in range(args.trials):
