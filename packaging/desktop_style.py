@@ -197,6 +197,26 @@ class DesktopStyle:
         return self.images[(name,role)]
 
 
+def apply_combobox_palette(root, palette):
+    """Theme native dropdowns, including listboxes Tk already created."""
+    colors = {"background": palette["surface"], "foreground": palette["fg"],
+              "selectBackground": palette["accent"], "selectForeground": palette["on_accent"]}
+    for option, color in colors.items():
+        root.option_add(f"*TCombobox*Listbox.{option}", color)
+
+    # The option database applies only when a widget is created. Tk keeps
+    # an opened combobox's popdown listbox for later use.
+    options = tuple(value for name, color in colors.items() for value in (f"-{name.lower()}", color))
+    pending = root.winfo_children()
+    while pending:
+        widget = pending.pop()
+        pending.extend(widget.winfo_children())
+        if widget.winfo_class() == "TCombobox":
+            listbox = f"{widget}.popdown.f.l"
+            if root.tk.getboolean(root.tk.call("winfo", "exists", listbox)):
+                root.tk.call(listbox, "configure", *options)
+
+
 def set_scrollbar(scrollbar, first, last):
     """Reserve the scroll gutter without painting a full-height idle thumb."""
     position = (float(first),float(last))
@@ -207,6 +227,25 @@ def set_scrollbar(scrollbar, first, last):
     disabled = position[0] <= 0 and position[1] >= 1
     if scrollbar.instate(["disabled"]) != disabled:
         scrollbar.state(["disabled" if disabled else "!disabled"])
+
+
+def configure_table_styles(style, palette, family, scale):
+    """Apply the same legible palette to every native inventory table."""
+    surface, inset, fg, line, selected = (
+        palette[key] for key in ("surface", "inset", "fg", "line", "selected")
+    )
+    # Clam has its own body, empty field, and heading colors. The global
+    # widget palette does not override these defaults.
+    style.configure("Treeview", background=inset, fieldbackground=inset, foreground=fg,
+                    bordercolor=line, lightcolor=line, darkcolor=line, font=(family, 11),
+                    rowheight=round(22 * scale))
+    style.map("Treeview", background=[("selected", selected)], foreground=[("selected", fg)])
+    style.configure("Treeview.Heading", background=surface, foreground=fg,
+                    bordercolor=line, lightcolor=line, darkcolor=line,
+                    font=(family, 11, "bold"), padding=(6, 8))
+    style.map("Treeview.Heading", background=[("pressed", selected), ("active", selected)],
+              foreground=[("pressed", fg), ("active", fg)])
+    style.configure("CommandInventory.Treeview", rowheight=max(26, round(26 * scale)))
 
 
 def update_event_text(widget, previous, current, appended, *, initial=False):

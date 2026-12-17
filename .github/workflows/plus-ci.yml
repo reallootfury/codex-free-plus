@@ -108,6 +108,17 @@ jobs:
         env:
           CODEX_FREE_WORKSPACE_SYNC_TEST_BINARY: ${{ github.workspace }}/${{ steps.release_executable.outputs.path }}
         run: python -B -m unittest -v test_control_panel test_managed_bridge test_workspace_sync test_development_tools test_desktop_style test_package_windows_installer test_package_unix_installer test_retire_macos_preview test_bench_measure
+      - name: Exercise the Linux desktop under Xvfb
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        working-directory: packaging
+        run: |
+          if ! command -v xvfb-run >/dev/null || ! command -v xauth >/dev/null || ! /usr/bin/python3 -c 'import tkinter'; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends xvfb xauth python3-tk
+          fi
+          xvfb-run -a /usr/bin/python3 -B -c 'import tkinter; root = tkinter.Tk(); root.withdraw(); root.destroy()'
+          xvfb-run -a /usr/bin/python3 -B -m unittest -v test_control_panel test_desktop_style
       - name: Browser native messaging integration
         if: runner.os != 'Windows'
         env:

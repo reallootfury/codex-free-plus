@@ -8,8 +8,9 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
-from desktop_style import ICONS, rounded_mask, rounded_data, icon_mask, icon_data, update_event_text
-from control_panel import build_panel, PAGES
+from desktop_style import (ICONS, apply_combobox_palette, rounded_mask, rounded_data,
+                           icon_mask, icon_data, update_event_text)
+from control_panel import build_panel, PANEL_PALETTES, PAGES
 
 
 class RasterTests(unittest.TestCase):
@@ -110,6 +111,47 @@ class RasterTests(unittest.TestCase):
             self.assertIn(255,alpha)
             self.assertNotEqual(icon_data(name,18,"#111111"),icon_data(name,18,"#ffffff"))
         self.assertEqual(icon_mask.cache_info().misses,len(ICONS))
+
+
+class ComboboxThemeTests(unittest.TestCase):
+    def test_existing_combobox_popdown_tracks_theme(self):
+        try:
+            import tkinter as tk
+            from tkinter import ttk
+        except ImportError as exc:
+            self.skipTest(f"Tk runtime unavailable: {exc}")
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        root.withdraw()
+        try:
+            ttk.Style(root).theme_use("clam")
+            frame = ttk.Frame(root)
+            picker = ttk.Combobox(frame, state="readonly")
+            unopened = ttk.Combobox(frame, state="readonly")
+            tk_call = root.tk.call
+            apply_combobox_palette(root, PANEL_PALETTES["Light"])
+            popdown = tk_call("ttk::combobox::PopdownWindow", picker)
+            options = {"background": "surface", "foreground": "fg",
+                       "selectbackground": "accent", "selectforeground": "on_accent"}
+
+            def check_colors(window, theme):
+                for option, role in options.items():
+                    expected = PANEL_PALETTES[theme][role]
+                    self.assertEqual(tk_call(window + ".f.l", "cget", "-" + option), expected)
+
+            check_colors(popdown, "Light")
+            apply_combobox_palette(root, PANEL_PALETTES["Dark"])
+            check_colors(popdown, "Dark")
+            self.assertFalse(root.tk.getboolean(tk_call("winfo", "exists", f"{unopened}.popdown")))
+            new_popdown = tk_call("ttk::combobox::PopdownWindow", unopened)
+            check_colors(new_popdown, "Dark")
+            apply_combobox_palette(root, PANEL_PALETTES["Light"])
+            check_colors(popdown, "Light")
+            check_colors(new_popdown, "Light")
+        finally:
+            root.destroy()
 
 
 class MappedDesktopTests(unittest.TestCase):

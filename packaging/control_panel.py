@@ -29,7 +29,8 @@ from development_tools import (merge_config, desktop_provision_plan, desktop_fai
                                mcp_editor, MCP_EDITOR_FIELDS, connection_inventory, connection_display_name,
                                local_connection_key, connection_inspection)
 from functools import lru_cache
-from desktop_style import DesktopStyle, set_scrollbar, update_event_text
+from desktop_style import (DesktopStyle, apply_combobox_palette, configure_table_styles,
+                           set_scrollbar, update_event_text)
 
 # Desktop UI release; independent of the selected bridge and preference schema.
 PANEL_VERSION = "1.3.31"
@@ -1800,23 +1801,8 @@ def build_panel(root, preferences_path=None):
                   lightcolor=[("disabled", canvas), ("pressed", accent), ("active", accent)],
                   darkcolor=[("disabled", canvas), ("pressed", accent), ("active", accent)])
         style.configure("TSeparator", background=line)
-        # Treeview has its own field and heading colors in clam; setting
-        # the global foreground alone leaves white rows in dark mode.
-        style.configure("CommandInventory.Treeview", background=inset, fieldbackground=inset,
-                        foreground=fg, bordercolor=line, lightcolor=line, darkcolor=line,
-                        font=(family, 11), rowheight=max(26, round(26 * design.scale)))
-        style.map("CommandInventory.Treeview", background=[("selected", selected)],
-                  foreground=[("selected", fg)])
-        style.configure("CommandInventory.Treeview.Heading", background=surface, foreground=fg,
-                        bordercolor=line, lightcolor=line, darkcolor=line, font=(family, 11, "bold"),
-                        padding=(6, 8))
-        style.map("CommandInventory.Treeview.Heading",
-                  background=[("pressed", selected), ("active", selected)],
-                  foreground=[("pressed", fg), ("active", fg)])
-        root.option_add("*TCombobox*Listbox.background", surface)
-        root.option_add("*TCombobox*Listbox.foreground", fg)
-        root.option_add("*TCombobox*Listbox.selectBackground", accent)
-        root.option_add("*TCombobox*Listbox.selectForeground", on_accent)
+        configure_table_styles(style, palette, family, design.scale)
+        apply_combobox_palette(root, palette)
         design.apply(palette)
         brand.configure(image=design.icon("Workspace","selected"))
         for name in pages:

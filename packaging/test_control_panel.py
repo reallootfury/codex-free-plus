@@ -476,14 +476,20 @@ class PreferenceTests(unittest.TestCase):
                 self.assertEqual(style.lookup("TCheckbutton", "indicatorforeground", ("selected",)), colors["on_accent"])
                 self.assertEqual(style.lookup("TCombobox", "fieldbackground", ("readonly", "focus")), colors["inset"])
                 self.assertEqual(style.lookup("Selected.Nav.TButton", "foreground"), colors["accent"])
-                table = ui["inventory_table"]
-                name = table.cget("style") or "Treeview"
-                self.assertEqual(style.lookup(name, "fieldbackground"), colors["inset"])
-                self.assertEqual(style.lookup(name, "background"), colors["inset"])
-                self.assertEqual(style.lookup(name, "foreground"), colors["fg"])
-                self.assertEqual(style.lookup(name + ".Heading", "background"), colors["surface"])
-                self.assertEqual(style.lookup(name + ".Heading", "foreground"), colors["fg"])
-                self.assertGreaterEqual(int(table.cget("height")), 14)
+                for key in ("integration_rows", "integration_overview", "inventory_table"):
+                    with self.subTest(theme=theme, table=key):
+                        name = ui[key].cget("style") or "Treeview"
+                        heading = name + ".Heading"
+                        self.assertEqual(style.lookup(name, "fieldbackground"), colors["inset"])
+                        self.assertEqual(style.lookup(name, "background"), colors["inset"])
+                        self.assertEqual(style.lookup(name, "foreground"), colors["fg"])
+                        self.assertEqual(style.lookup(name, "background", ("selected",)), colors["selected"])
+                        self.assertEqual(style.lookup(name, "foreground", ("selected",)), colors["fg"])
+                        self.assertEqual(style.lookup(heading, "background"), colors["surface"])
+                        self.assertEqual(style.lookup(heading, "foreground"), colors["fg"])
+                        self.assertEqual(style.lookup(heading, "background", ("active",)), colors["selected"])
+                        self.assertEqual(style.lookup(heading, "foreground", ("active",)), colors["fg"])
+            self.assertGreaterEqual(int(ui["inventory_table"].cget("height")), 14)
             ui["select_page"]("Workspace")
             with patch.object(ui["pages"]["Workspace"], "grid", side_effect=AssertionError("Same page must not relayout")):
                 ui["select_page"]("Workspace")
@@ -973,8 +979,15 @@ class PreferenceTests(unittest.TestCase):
                                      "openaiTunnel":{"tunnelId":"tunnel_"+"b"*32,
                                                      "apiKeyRef":"env:FIXTURE_ROBLOX_KEY"}}), encoding="utf-8")
         PreferenceStore(self.path, self.defaults).save({**self.defaults, "config": str(config_path)})
-        from development_tools import connection_inventory
+        from development_tools import connection_inspection, connection_inventory
         ui = build_panel(root, self.path)
+
+        def fixture_inventory(paths, *, cache):
+            return connection_inventory([*paths, str(roblox)], discover=False, cache=cache)
+
+        def fixture_inspection(paths, selected, *, cache):
+            return connection_inspection([*paths, str(roblox)], selected, discover=False, cache=cache)
+
         def wait():
             deadline = time.monotonic() + 5
             while ui["integration_button"].instate(["disabled"]) and time.monotonic() < deadline:
@@ -982,8 +995,7 @@ class PreferenceTests(unittest.TestCase):
                 time.sleep(.02)
             self.assertFalse(ui["integration_button"].instate(["disabled"]))
         try:
-            with patch("control_panel.connection_inventory",
-                       side_effect=lambda paths: connection_inventory([*paths, str(roblox)], discover=False)):
+            with patch("control_panel.connection_inventory", side_effect=fixture_inventory):
                 ui["select_page"]("Profiles")
                 ui["connections_refresh"].invoke()
                 wait()
@@ -1026,9 +1038,7 @@ class PreferenceTests(unittest.TestCase):
             self.assertIn(("Codex-Free-Plus", "0", "No external MCP servers"), overview_values)
             self.assertIn(("Roblox Studio", "1", "Roblox_Studio"), overview_values)
             self.assertNotIn("FIXTURE_ROBLOX_KEY", str(overview_values))
-            from development_tools import connection_inspection
-            with patch("control_panel.connection_inspection",
-                       side_effect=lambda paths, selected: connection_inspection([*paths, str(roblox)], selected, discover=False)), \
+            with patch("control_panel.connection_inspection", side_effect=fixture_inspection), \
                     patch("control_panel.mcp_inventory", side_effect=AssertionError("redundant selected read")):
                 ui["select_page"]("Integrations")
                 ui["integration_overview_button"].invoke()
@@ -1036,8 +1046,7 @@ class PreferenceTests(unittest.TestCase):
                 self.assertEqual([overview.item(item, "values") for item in overview.get_children()], overview_values)
                 self.assertIn("No explicit MCP entries", ui["integration_status"].get())
             ui["select_page"]("Profiles")
-            with patch("control_panel.connection_inventory",
-                       side_effect=lambda paths: connection_inventory([*paths, str(roblox)], discover=False)):
+            with patch("control_panel.connection_inventory", side_effect=fixture_inventory):
                 ui["connections_refresh"].invoke()
                 wait()
             self.assertEqual(cards.winfo_children(), children, "unchanged inventory retains widgets")
