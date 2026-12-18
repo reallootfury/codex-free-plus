@@ -6,6 +6,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## Codex Free Plus 1.3.34
+
 ### Release engineering and desktop performance
 
 - Avoid release LTO for the complete Rust test matrix; retain optimized native
