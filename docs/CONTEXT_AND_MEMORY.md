@@ -1330,9 +1330,9 @@ https://developers.openai.com/siwc/token-sharing-open-source
 
 ## Current capture and recovery guidance
 
-The current browser companion is version 0.10.65. For current installation,
-permissions, capture controls, supported message sizes, queue limits, recovery,
-and troubleshooting, use the [browser companion guide](../packaging/chatgpt_capture/README.md).
+Follow the [browser companion quick start](../packaging/chatgpt_capture/README.md#quick-start)
+to install and verify capture. See the [capture reference](../packaging/chatgpt_capture/REFERENCE.md)
+for permissions, queue limits, and recovery.
 
 - Enable project transcript storage and browser capture explicitly. Temporary
   capture is scoped to the current conversation; remembered capture applies

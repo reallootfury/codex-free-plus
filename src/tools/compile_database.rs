@@ -168,7 +168,7 @@ mod tests {
         let cfg = crate::config::default_config(root.path().to_path_buf());
         std::fs::write(root.path().join("a.c"), "int x;").unwrap();
         std::fs::create_dir(root.path().join("headers")).unwrap();
-        let rows = json!([{"directory":root.path(),"file":"a.c","arguments":["arm-vita-eabi-gcc","-mfloat-abi=hard","-mcpu=cortex-a9","-I","headers","-DSECRET=value","-c","a.c"]},{"directory":root.path(),"file":"../not-in-project.c","command":"cc -c ../not-in-project.c"}]);
+        let rows = json!([{"directory":root.path(),"file":"a.c","arguments":["arm-none-eabi-gcc","-mfloat-abi=hard","-mcpu=cortex-a9","-I","headers","-DSECRET=value","-c","a.c"]},{"directory":root.path(),"file":"../not-in-project.c","command":"cc -c ../not-in-project.c"}]);
         std::fs::write(root.path().join("compile_commands.json"), rows.to_string()).unwrap();
         let v = inspect(&cfg, "compile_commands.json", Some("a.c"), 0, 16).unwrap();
         assert_eq!(v["matching_records"], 1);

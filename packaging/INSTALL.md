@@ -13,13 +13,13 @@ For first-time setup, copy Quickstart from Settings, then run it in Terminal.
 Follow the upstream setup instructions for the native tunnel and connector.
 Stop an existing terminal bridge before starting the managed process.
 
-For an existing source checkout, the macOS manager prefers
-`~/.codex-free/plus-local/mac-settings.json`, then `mac-settings.json` in
-the checkout, then `~/.codex-free/codex.config.json`. Use the actual
-configuration selected in Settings when launching outside the manager. For
-example, from `~/codex-free-plus` with the private macOS configuration:
+To start the bridge from a source checkout, copy the paths shown under
+**Connections → Advanced connection settings → Bridge configuration**. Use your
+selected **Configuration** and **Workspace**. The standard user configuration
+is `~/.codex-free/codex.config.json`. From the source checkout, replace the two
+example paths with your own and run:
 
-    ./target/release/codex-free --config "$HOME/.codex-free/plus-local/mac-settings.json" --work-dir "$PWD" --require-authentication
+    ./target/release/codex-free --config "/absolute/path/to/settings.json" --work-dir "/absolute/path/to/project" --require-authentication
 
 Use an explicit `--port` only if overriding that configuration's development
 port. A missing configuration is not a reason to disable authentication.
@@ -66,13 +66,11 @@ install the system `python3-tk` package; Fedora uses `python3-tkinter`.
 The launcher checks the dependency and does not install packages or change
 the system automatically. A graphical desktop session is required.
 The control center selects the checkout and its release binary by default.
-Keep the existing local configuration. The Context & memory page can copy
-the exact unpacked extension directory
-and register the browser helper directly after you enter the browser-displayed
-extension ID and confirm; copying the registration command is optional.
-No ZIP extraction or manual copying between PCs is required.
-Loading an unpacked extension and granting its optional permissions remain
-explicit browser actions. Do not restart a running bridge to test setup.
+Keep the existing local configuration. In **Memory → Browser companion**,
+use **Copy extension folder** to locate the installed extension and
+**Register browser** after you enter the browser-displayed extension ID.
+Follow the [Chat Capture quick start](https://github.com/reallootfury/codex-free-plus/blob/main/packaging/chatgpt_capture/README.md#quick-start)
+to load the extension and verify its first archive write.
 
 ### Explicit MCP workspace synchronization
 
@@ -121,8 +119,8 @@ already published matching file by size and whole-file SHA-256, so a retry
 can confirm completion without retransmitting the artifact.
 
 Source files are limited to 4 MiB, and explicit artifacts under
-`target/workspace-sync/artifacts/` to 64 MiB. Place a BrowserGPT file already
-saved to a source workspace under that artifact directory before relaying it.
+`target/workspace-sync/artifacts/` to 64 MiB. Before relaying a file from
+ChatGPT, save it under that artifact directory in the source workspace.
 Every frame contains up to 8 KiB before compression. The larger batches are
 opt-in and cap decoded bytes at 512 KiB. The destination synchronizes the
 new bytes once per batch.
@@ -266,13 +264,11 @@ only bounded, curated lifecycle markers, not arbitrary child output.
 Copy Start remains available for terminal use. No extra Python packages are required.
 Tk availability and desktop appearance depend on the system's installation.
 
-The Windows and Linux portable packages also include the browser companion
-under `packaging/chatgpt_capture`. On Windows the ZIP includes the compiled
-`codex-free-capture-launcher.exe` at its root: load the unpacked extension,
-copy the ID displayed by the browser, then follow the companion README,
-passing the absolute path to this launcher. No Rust compiler is needed for
-registration from the portable ZIP. Capture remains disabled until the
-operator enables transcript storage and explicitly selects capture.
+The Windows and Linux portable packages include the browser companion under
+`packaging/chatgpt_capture`. The Windows ZIP also includes the compiled
+`codex-free-capture-launcher.exe` at its root. Use the
+[Chat Capture quick start](https://github.com/reallootfury/codex-free-plus/blob/main/packaging/chatgpt_capture/README.md#quick-start)
+to enable transcript storage, register the helper, and verify a test capture.
 
 ## Performance and security
 
@@ -763,16 +759,10 @@ committed browser message IDs and unverified host-history completeness.
 An unavailable count is not zero. Changing the selected workspace, binary,
 or configuration invalidates the previous summary; run a new health check.
 
-The same draft also contains `codex-free-plus-capture.zip` and its
-checksum. That compact download includes the unpacked browser extension,
-helper installer, native helper, license, and capture instructions. It
-does not contain a bridge binary or your local archive. Extract it, load
-`packaging/chatgpt_capture/extension` from the extracted directory, and
-follow `packaging/chatgpt_capture/README.md` to register the helper with
-your separately installed bridge. Native browser helper registration
-supports macOS, Linux and Windows with the platform-specific helper.
-Windows requires the native capture launcher (included in the Windows
-application distribution); refresh/repoint requires a new registration.
+The same draft also contains `codex-free-plus-capture.zip` and its checksum.
+It includes the extension, helper scripts, and capture guides. Extract the
+ZIP and follow its [Chat Capture quick start](https://github.com/reallootfury/codex-free-plus/blob/main/packaging/chatgpt_capture/README.md#quick-start)
+with the bridge installed for your browser’s operating system.
 
 For a local companion-only bundle, run
 `python3 -B packaging/package_source.py --capture` from the checkout

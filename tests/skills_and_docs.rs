@@ -1062,8 +1062,8 @@ async fn skills_search_pages_keep_the_entire_library_discoverable() {
     for i in 0..75 {
         write_skill(
             &root,
-            &format!("vita-{i:02}"),
-            &format!("---\nname: vita-{i:02}\ndescription: ARM binary analysis\n---\n"),
+            &format!("arm-analysis-{i:02}"),
+            &format!("---\nname: arm-analysis-{i:02}\ndescription: ARM binary analysis\n---\n"),
         );
     }
     write_skill(
@@ -1075,7 +1075,7 @@ async fn skills_search_pages_keep_the_entire_library_discoverable() {
     config.skills.max_prompt_skills = Some(0);
     let brief = build_instructions(&config);
     assert!(brief.contains("76 skills are installed"));
-    assert!(!brief.contains("- vita-00"));
+    assert!(!brief.contains("- arm-analysis-00"));
     let first = SkillsList
         .call(
             json!({"query":"ARM ANALYSIS","limit":50}),
@@ -1097,7 +1097,7 @@ async fn skills_search_pages_keep_the_entire_library_discoverable() {
     let last = last.structured_content.unwrap();
     assert_eq!(last["skills"].as_array().unwrap().len(), 25);
     assert_eq!(last["next_offset"], serde_json::Value::Null);
-    assert_eq!(last["skills"][0]["name"], "vita-50");
+    assert_eq!(last["skills"][0]["name"], "arm-analysis-50");
 }
 
 #[tokio::test]

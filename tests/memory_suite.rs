@@ -738,12 +738,12 @@ async fn working_batch_is_atomic_and_invalid_values_cannot_erase_notes(){
 async fn recall_filters_and_pages_notes_without_returning_values_when_requested(){
     let root=TempDir::new().unwrap();
     let config=make_config(&root);
-    assert!(remember(&config,"alpha","Vita linker",NOW).ok);
-    assert!(remember(&config,"beta","Vita runtime",NOW).ok);
+    assert!(remember(&config,"alpha","Release linker",NOW).ok);
+    assert!(remember(&config,"beta","Release runtime",NOW).ok);
     assert!(remember(&config,"gamma","Mac setup",NOW).ok);
-    let result=Recall.call(json!({"query":"vita","limit":1,"keys_only":true,"include_plan":false}),&config,&SessionState::new()).await;
+    let result=Recall.call(json!({"query":"release","limit":1,"keys_only":true,"include_plan":false}),&config,&SessionState::new()).await;
     let text=result.joined_text();
-    assert!(text.contains("alpha")&&text.contains("next_offset=1")&&!text.contains("Vita linker")&&!text.contains("beta"),"{text}");
+    assert!(text.contains("alpha")&&text.contains("next_offset=1")&&!text.contains("Release linker")&&!text.contains("beta"),"{text}");
 }
 
 #[tokio::test]

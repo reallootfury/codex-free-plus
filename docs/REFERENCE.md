@@ -865,7 +865,7 @@ ChatGPT supplies a temporary authorized native-file value
 Codex Free streams the exact bytes into the active project
 ```
 
-For a BrowserGPT-generated file, ask it to import the artifact into a new project-relative path such as `scratch/report.zip`. If the interface only shows a sandbox download link, download the artifact through the chat and attach it in the conversation that has the Codex Free Plus connector. The host supplies the native file value through `_meta["openai/fileParams"]`. A `sandbox:` link by itself carries no bytes to the bridge.
+For a file generated in ChatGPT, ask ChatGPT to import it into a new project-relative path such as `scratch/report.zip`. If you only see a sandbox download link, download the file, then attach it in the conversation that uses the Codex Free Plus connector. The host supplies the native file value through `_meta["openai/fileParams"]`.
 
 For multiple files, use `import_host_files` with one `targets` entry for each native file in `files`, in the same order. A target has a `path` and an optional `sha256`. The single-file tool also accepts an optional `sha256`. Provide a digest from the original artifact to verify its bytes before publication. An existing file or symlink is never replaced.
 

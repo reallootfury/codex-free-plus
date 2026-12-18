@@ -75,12 +75,13 @@ Discover the installed REA tools in the bridge's MCP catalogue and fetch the
 matching schema before calling an operation. If your workflow also calls REA
 through the shell, permit its launcher in your command configuration.
 
-The public OpenAI documentation MCP is registered in the same catalogue, as
-documented at <https://developers.openai.com/learn/docs-mcp>. Existing build,
-ELF inspection, debugger, archive, shader, and Android tool allowances
-are preserved; JDK diagnostic commands are also permitted for Java-heavy
-projects such as Eaglercraft. An allowlist entry permits a command but does not
-install its executable or prove support for a target.
+You can add the public OpenAI documentation MCP to the same catalogue.
+[OpenAI documentation MCP setup](https://developers.openai.com/learn/docs-mcp)
+
+For language-specific work, install the toolchain for your project and
+configure its commands individually. For example, a Java project may use
+JDK diagnostic tools. Check the command configuration before running build,
+ELF inspection, debugger, archive, shader, or Android tools.
 
 Review the REA process's filesystem permissions and configure a writable
 directory for its temporary Ghidra projects. It runs with the host account's

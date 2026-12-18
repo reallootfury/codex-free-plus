@@ -14,8 +14,13 @@ ROOT = Path(__file__).resolve().parents[1]
 ARCHIVE_ROOT = "codex-free-plus"
 ARCHIVE_NAME = ARCHIVE_ROOT + "-source.zip"
 CAPTURE_ROOT = ARCHIVE_ROOT + "-capture"
-CAPTURE_REQUIRED = {
-    "LICENSE", "packaging/chatgpt_capture/README.md",
+CAPTURE_DOCS = {
+    "packaging/chatgpt_capture/README.md",
+    "packaging/chatgpt_capture/CHANGELOG.md",
+    "packaging/chatgpt_capture/REFERENCE.md",
+}
+CAPTURE_REQUIRED = CAPTURE_DOCS | {
+    "LICENSE",
     "packaging/chatgpt_capture/install_native_host.py",
     "packaging/chatgpt_capture/native_host.py",
     "packaging/chatgpt_capture/windows-launcher/Cargo.toml",
@@ -140,7 +145,7 @@ def is_source(name):
     if parts[2] == "windows-launcher":
         return name in CAPTURE_REQUIRED
     if len(parts) == 3:
-        return suffix in {".py", ".mjs"} or name == "packaging/chatgpt_capture/README.md"
+        return suffix in {".py", ".mjs"} or name in CAPTURE_DOCS
     return len(parts) == 4 and parts[2] == "extension" and (
         suffix in {".js", ".html", ".css"} or parts[3] == "manifest.json"
     )

@@ -2114,11 +2114,10 @@ struct MainView: View {
                         TextField("Absolute executable path", text: $controller.executable)
                         Button("Browse…") { controller.choose(\.executable, directory: false) }
                     }
-                    Divider().gridCellUnsizedAxes(.horizontal)
-                    Menu("Quick workspaces") {
-                        Button("Bedrock for Mac") { controller.project = controller.paths.home.appendingPathComponent("bedrock-mac").path }
-                        Button("mcbe-macos") { controller.project = controller.paths.home.appendingPathComponent("mcbe-macos").path }
-                        Button("Bridge development") { controller.project = controller.paths.root.path }
+                    let checkout = controller.paths.checkout
+                    if FileManager.default.fileExists(atPath: checkout.appendingPathComponent("Cargo.toml").path) {
+                        Divider().gridCellUnsizedAxes(.horizontal)
+                        Button("Use bridge source checkout") { controller.project = checkout.path }
                     }
                 }.padding(8).disabled(controller.active || controller.maintenanceBusy)
             }

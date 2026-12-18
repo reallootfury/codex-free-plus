@@ -4,30 +4,51 @@ Codex Free Plus connects ChatGPT to a project on your computer through MCP.
 ChatGPT can search and edit project files, run permitted commands, and show
 you what changed. You choose the workspace and the tools it can use.
 
-[Downloads](https://github.com/reallootfury/codex-free-plus/releases) · [Install by platform](packaging/INSTALL.md) · [Technical reference](docs/REFERENCE.md)
+[Latest release](https://github.com/reallootfury/codex-free-plus/releases/latest) · [Install by platform](packaging/INSTALL.md) · [Technical reference](docs/REFERENCE.md)
 
 ## Quick start
 
-1. **Install.** Check the downloads for a build that matches your system. For
-   other platforms, follow the [source build instructions](packaging/INSTALL.md#building-the-source).
-2. **Run Quickstart.** The macOS app has a Quickstart command in Settings. From
-   a terminal with `codex-free` on your path, run `codex-free quickstart`.
-   From a source checkout, run:
+### 1. Install and open Codex Free Plus
 
-   ```bash
-   cargo run --release --locked -- quickstart
-   ```
+Download the installer for your system from the latest release.
 
-3. **Connect ChatGPT.** Pick a project in Quickstart, then follow its instructions
-   to configure an OpenAI Secure MCP Tunnel and add a developer-mode connector in
-   ChatGPT. Keep the local bridge running while you use the connector.
+| System | What to open |
+| --- | --- |
+| macOS | Choose the Apple Silicon (`arm64`) or Intel (`x86_64`) DMG. Open it, drag **Codex Free Plus** into **Applications**, then open the app. |
+| Windows x64 | Run the Setup EXE, then open **Codex Free Plus** from the Start menu. Follow the launcher’s Python/Tk prompt if it appears. |
+| Debian or Ubuntu, including WSL | In the Linux terminal, open the download folder and run `sudo apt install ./codex-free-plus-linux-x86_64.deb`. On ARM64 use `codex-free-plus-linux-arm64.deb`. Open **Codex Free Plus** from the app menu or run `codex-free-plus`. Without a graphical desktop, run `codex-free quickstart` instead. |
+
+For other Linux distributions, portable archives, or building from source,
+follow the [platform guide](packaging/INSTALL.md). To install the browser
+extension, follow the [Chat Capture quick start](packaging/chatgpt_capture/README.md#quick-start).
+
+### 2. Connect it to ChatGPT
+
+1. In the desktop app, choose your project folder and open **Settings**. Choose
+   **Copy Quickstart Command** on macOS or **Copy Quickstart** on Windows or
+   Linux. Paste the command into Terminal or PowerShell and run it. If you
+   already ran `codex-free quickstart`, continue with the wizard.
+2. Follow Quickstart’s links to create an OpenAI Secure MCP Tunnel and enter its
+   tunnel ID and runtime API key. Agree to start the bridge, leave the terminal
+   open, and wait for `OpenAI Secure MCP Tunnel: ready`.
+3. In ChatGPT web, open **Settings → Security and login** and enable
+   **Developer mode**. In a managed workspace, check **Settings → Apps →
+   Advanced Settings** after your admin grants access.
+4. Open **Plugins**, click **+**, and choose **Add custom MCP server**.
+   Choose **Tunnel** and select the tunnel you just created. Review the tools
+   found by the scan, then create the connector. [OpenAI setup guide](https://developers.openai.com/api/docs/guides/custom-mcp-server) ·
    [Connection details](docs/REFERENCE.md#connecting-to-chatgpt)
-4. **Start a chat.** Enable the connector and say:
 
-   > Call get_agent_brief and follow it for the rest of this chat.
+### 3. Verify your first chat
 
-   If your connection serves multiple projects, select the project first.
-   [Multi-project setup](docs/REFERENCE.md#multi-project-mode)
+Open a new chat. From the **+** menu, choose **Developer mode** and select your
+connector. If Quickstart printed a conversation authorization instruction,
+follow it first. If the connector serves multiple projects, select yours first.
+
+> Call get_agent_brief, tell me which project you’re connected to, and follow its instructions in this chat.
+
+When ChatGPT returns the local project details, the connection is ready.
+[Multi-project setup](docs/REFERENCE.md#multi-project-mode)
 
 ## What you can do
 
@@ -45,7 +66,7 @@ chat, select the same project and ask it to `recall` the handoff and saved notes
 
 The optional browser companion archives rendered messages from ChatGPT tabs you
 enable. Recall can search the messages that reach your project archive.
-[Browser capture setup](packaging/chatgpt_capture/README.md)
+[Browser capture setup](packaging/chatgpt_capture/README.md#quick-start)
 
 ## Documentation
 
