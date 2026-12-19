@@ -22,6 +22,18 @@ For other Linux distributions, portable archives, or building from source,
 follow the [platform guide](packaging/INSTALL.md). To install the browser
 extension, follow the [Chat Capture quick start](packaging/chatgpt_capture/README.md#quick-start).
 
+#### Terminal-only option
+
+Download a release and run the [Quickstart command for your platform](packaging/INSTALL.md#terminal-only-setup)
+in Terminal or PowerShell. To build from source with Git, Rust, and your
+platform's build tools installed, run these commands.
+
+```sh
+git clone https://github.com/reallootfury/codex-free-plus.git
+cd codex-free-plus
+cargo run --release --locked -- quickstart
+```
+
 ### 2. Connect it to ChatGPT
 
 1. In the desktop app, choose your project folder and open **Settings**. Choose

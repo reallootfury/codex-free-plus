@@ -5,6 +5,33 @@ project, not an OpenAI subscription or an official OpenAI product. It does not
 grant access to paid ChatGPT services, waive service limits, or include accounts,
 tunnel credentials or a hosted service.
 
+## Terminal-only setup
+
+1. Download the ZIP or tarball for your operating system and CPU from the
+   [latest release](https://github.com/reallootfury/codex-free-plus/releases/latest).
+2. Extract it and open a terminal in the folder that contains the app or
+   executable. Run the command for your platform.
+
+   | System | Quickstart command |
+   | --- | --- |
+   | macOS | `"./Codex Free Plus.app/Contents/Resources/codex-free" quickstart` |
+   | Windows PowerShell | `.\codex-free.exe quickstart` |
+   | Linux or WSL | `./codex-free quickstart` |
+
+   If you installed the Linux DEB, run `codex-free quickstart` from any
+   terminal. If you installed from a macOS DMG, open a terminal in the app's
+   parent folder. If you used Windows Setup, open PowerShell in the install
+   folder. Use the same platform command shown above.
+3. In Quickstart, choose your project folder and follow the tunnel and
+   connector instructions. Leave the terminal open while the bridge is
+   running. In ChatGPT, enable your connector in a new chat and ask it to
+   call `get_agent_brief`. The returned project details confirm the connection.
+
+The standalone bridge runs without Python. Install any system development
+tools separately as needed. From a source checkout, you can use the
+[optional tool provisioning commands](#optional-developer-tool-provisioning).
+[Build from source](#building-the-source)
+
 ## macOS (native application)
 
 Extract the matching Apple Silicon or Intel archive. Move **Codex Free Plus.app**
@@ -130,21 +157,9 @@ or private conversation archives.
 
 ### Portable distributions for new installations
 
-Extract the archive to a folder you own. Open a terminal in that folder.
-
-Windows PowerShell:
-
-    .\codex-free.exe quickstart
-
-Linux:
-
-    ./codex-free quickstart
-
-Quickstart configures your own project scope, configuration and supported
-authentication. Retain your own generated credential files privately.
-The standalone server does not need Python. Platform-specific developer tools
-and the secure tunnel runtime must be installed/configured separately when
-needed.
+Extract the Windows or Linux portable archive to a folder you own. Follow
+the [Terminal-only setup](#terminal-only-setup) to configure the bridge before
+using the optional control panel. Keep your generated credential files private.
 
 Optional cross-platform control panel (requires Python 3 with Tk installed):
 
